@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=网络
+Comment=Wi-Fi 与网络管理
+Exec=wjz-network
+Icon=network-wireless-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

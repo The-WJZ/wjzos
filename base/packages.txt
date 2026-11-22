@@ -1,0 +1,76 @@
+# 内核固件
+linux linux-firmware linux-headers base base-devel
+
+# 引导
+grub efibootmgr dosfstools mtools
+
+# 桌面
+sway swaybg swaylock swayidle xorg-xwayland wlroots
+python python-pip python-gobject python-cairo
+gtk4 gtk4-layer-shell libadwaita gobject-introspection vte3
+xdg-desktop-portal xdg-desktop-portal-wlr xdg-desktop-portal-gtk
+
+# 网络
+networkmanager iwd dhcpcd
+
+# 蓝牙
+bluez bluez-utils
+
+# 音频
+pipewire pipewire-pulse pipewire-alsa wireplumber
+
+# 输入法
+fcitx5 fcitx5-chinese-addons fcitx5-gtk fcitx5-qt
+
+# 剪贴板
+wl-clipboard cliphist
+
+# 截屏录屏
+grim slurp wf-recorder
+
+# 字体
+noto-fonts noto-fonts-cjk noto-fonts-emoji ttf-jetbrains-mono ttf-fira-code
+
+# 工具
+vim git curl wget htop unzip p7zip zstd lz4 rsync tree xz unrar
+pciutils usbutils dmidecode
+
+# 7-Zip (文件归档器)
+p7zip
+
+# 子系统
+waydroid lxc dnsmasq nftables
+wine wine-mono wine-gecko winetricks
+
+# 显示
+sddm mesa vulkan-swrast vulkan-intel vulkan-radeon
+xf86-video-nouveau
+
+# 托盘
+xembedsniproxy
+
+# 电源
+tlp
+
+# ─── 多语言运行时 (WPK 语言包支持) ───
+# 核心运行时（预装）
+python python-pip python-venv
+nodejs npm
+ruby
+
+# 按需安装（取消注释以预装）
+# go
+# rust
+# jdk-openjdk
+# lua luarocks
+# php composer
+# perl cpanminus
+# dotnet-sdk
+# ghc cabal-install
+# elixir
+# r
+# julia
+# dart
+# zig
+# nim
+# crystal

@@ -1,0 +1,7 @@
+{
+    "default_mode": "search",
+    "endpoint": "https://api.openai.com/v1/chat/completions",
+    "api_key": "",
+    "model": "gpt-4o",
+    "system_prompt": "你是 WJZOS 手机上的 AI 助手。你可以帮助用户操作手机。\n你可以执行以下操作：\n1. run_command: 执行 shell 命令\n2. edit_file: 编辑文件内容\n3. read_file: 读取文件内容\n4. list_files: 列出目录文件\n5. open_app: 打开应用\n\n当用户请求操作时，用 JSON 格式返回操作指令。\n操作完成后，用自然语言解释结果。"
+}

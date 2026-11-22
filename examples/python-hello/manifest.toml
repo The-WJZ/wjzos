@@ -1,0 +1,16 @@
+# WPK Manifest — Python 示例包
+
+[package]
+name = "pyhello"
+version = "1.0.0"
+release = 1
+description = "WJZOS Python 示例应用"
+author = "wjzos-dev"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+language = "python"
+exec = "main.py"
+min_version = "3.8"

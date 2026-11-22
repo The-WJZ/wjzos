@@ -1,0 +1,654 @@
+/*
+ * console.c — WJZOS 内核文本控制台
+ *
+ * 两种后端:
+ *   - 图形模式: GRUB 通过 multiboot2 framebuffer tag 给出的线性帧缓冲,
+ *     用 8x16 ASCII 字模 / 16x16 GB2312 字模逐字贴图 (支持中文)。
+ *   - 文本模式: 传统 VGA 文本模式 (0xB8000, 80x25, 每字符 2 字节),
+ *     作为没有帧缓冲时的后备。中文退化为 CP437 制表符或 '?'。
+ *
+ * 输出同时写屏幕和串口: 屏幕给用户看, 串口给调试用 (模拟器 -serial)。
+ */
+
+#include "WJZKernel.h"
+#include "fb.h"
+#include "font.h"
+#include "cursor.h"
+#include <stdint.h>
+#include <stdarg.h>
+#include <string.h>
+
+/* main.c 中的串口输出 (非 static, 供这里镜像一份日志) */
+extern void serial_putc(char c);
+
+/* ═══════════════════════════════════════════════════════════════
+ *  模式与几何
+ * ═══════════════════════════════════════════════════════════════ */
+
+#define CELL_W  8
+#define CELL_H  16              /* 字模高度 */
+#define ROW_H   18              /* 行距: 16 + 2, 否则汉字上下行会贴在一起 */
+#define ROW_OFF 1               /* 字形在行内的垂直偏移 */
+
+static int g_gfx;               /* 1 = 图形帧缓冲, 0 = VGA 文本 */
+static int g_y0 = 0;            /* 顶部留白 (标签栏高度); 文本从这行以下开始 */
+static int g_cx = 0;
+static int g_cy = 0;
+static int g_cols = 80;
+static int g_rows = 25;
+static int g_fg = COL_LIGHTGRAY;
+static int g_bg = COL_BLACK;
+
+/* VGA 16 色 -> 0x00RRGGBB */
+static const uint32_t g_pal[16] = {
+    0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
+    0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+    0x555555, 0x5555FF, 0x55FF55, 0x55FFFF,
+    0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
+};
+
+static uint32_t pal_of(int idx) {
+    return g_pal[idx & 0x0F];
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  VGA 文本模式后端
+ * ═══════════════════════════════════════════════════════════════ */
+
+#define VGA_MEM       ((volatile uint16_t *)0xB8000)
+#define VGA_COLS      80
+#define VGA_ROWS      25
+#define VGA_CRTC_IDX  0x3D4
+#define VGA_CRTC_DAT  0x3D5
+
+static uint16_t blank_cell(void) {
+    return (uint16_t)(((g_bg << 4) | (g_fg & 0x0F)) << 8) | ' ';
+}
+
+static void move_cursor(void) {
+    uint16_t pos = (uint16_t)(g_cy * VGA_COLS + g_cx);
+    outb(VGA_CRTC_IDX, 0x0E);                 /* Cursor Location High */
+    outb(VGA_CRTC_DAT, (uint8_t)((pos >> 8) & 0xFF));
+    outb(VGA_CRTC_IDX, 0x0F);                 /* Cursor Location Low  */
+    outb(VGA_CRTC_DAT, (uint8_t)(pos & 0xFF));
+}
+
+static void vga_put_glyph(uint8_t ch) {
+    VGA_MEM[g_cy * VGA_COLS + g_cx] =
+        (uint16_t)(((g_bg << 4) | (g_fg & 0x0F)) << 8) | ch;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  UTF-8 -> CP437 (仅文本模式回退用)
+ * ═══════════════════════════════════════════════════════════════ */
+
+static uint32_t s_utf8_cp;
+static int      s_utf8_need;
+
+static uint8_t utf8_map(uint32_t cp) {
+    static const struct { uint32_t u; uint8_t c; } t[] = {
+        {0x2500,0xC4},{0x2502,0xB3},{0x250C,0xDA},{0x2510,0xBF},
+        {0x2514,0xC0},{0x2518,0xD9},{0x251C,0xC3},{0x2524,0xB4},
+        {0x252C,0xC2},{0x2534,0xC1},{0x253C,0xC5},
+        {0x2550,0xCD},{0x2551,0xBA},{0x2554,0xC9},{0x2557,0xBB},
+        {0x255A,0xC8},{0x255D,0xBC},{0x2560,0xCC},{0x2563,0xB9},
+        {0x2566,0xCB},{0x2569,0xCA},{0x256C,0xCE},
+        {0x2591,0xB0},{0x2592,0xB1},{0x2593,0xB2},
+        {0x2588,0xDB},{0x2584,0xDC},{0x258C,0xDD},{0x2580,0xDF},
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++)
+        if (t[i].u == cp) return t[i].c;
+    return '?';
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  滚动
+ * ═══════════════════════════════════════════════════════════════ */
+
+/* 攒够这么多行再一次性滚动 (见 scroll_if_needed) */
+#define FLUSH_LINES 20
+
+static void flush_pending(void);        /* 实现放在字符绘制之后 */
+static void pend_reset(void);
+
+static void scroll_if_needed(void) {
+    if (g_cy < g_rows) return;
+
+    if (g_gfx) {
+        /* 图形模式: 先不滚, 把这几行攒着。
+         *
+         * 每滚一行都要把整个控制台区域 (1024x744x4 ≈ 3MB) 往上搬一遍;
+         * 逐行滚就意味着连续 N 行输出要搬 N 次 3MB —— 长输出"每刷一行
+         * 卡一下"的根源就是这个。攒够 FLUSH_LINES 行一次滚完, 同样的
+         * 位移只需要搬一趟, 单位成本直接除以行数。 */
+        if (g_cy - g_rows + 1 >= FLUSH_LINES) flush_pending();
+        return;
+    }
+
+    /* VGA 文本模式: 搬的是 80x25 个 u16 (几 KB), 逐行滚没有代价 */
+    for (int i = 0; i < (VGA_ROWS - 1) * VGA_COLS; i++)
+        VGA_MEM[i] = VGA_MEM[i + VGA_COLS];
+    uint16_t blank = blank_cell();
+    for (int i = 0; i < VGA_COLS; i++)
+        VGA_MEM[(VGA_ROWS - 1) * VGA_COLS + i] = blank;
+    g_cy = g_rows - 1;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  字符输出
+ * ═══════════════════════════════════════════════════════════════ */
+
+static void gfx_draw_cell(int cx, int cy, const uint8_t *g8) {
+    WJZKernel_fb_blit_1bpp((uint32_t)(cx * CELL_W),
+                           (uint32_t)(g_y0 + cy * ROW_H + ROW_OFF),
+                           g8, 8, 16, pal_of(g_fg), pal_of(g_bg));
+}
+
+static void gfx_draw_cjk(int cx, int cy, const uint8_t *g16) {
+    WJZKernel_fb_blit_1bpp((uint32_t)(cx * CELL_W),
+                           (uint32_t)(g_y0 + cy * ROW_H + ROW_OFF),
+                           g16, 16, 16, pal_of(g_fg), pal_of(g_bg));
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  待显示的行 (只在图形模式下用)
+ *
+ *  光标越过最后一行之后, 新写的行先存进这里, 不立刻画到屏幕;
+ *  等攒够 FLUSH_LINES 行 (或者要读键盘之前) 才一次性:
+ *    · 把控制台区域往上搬 k 行
+ *    · 把缓冲里的 k 行画到最后 k 行
+ *  这样"每行一次全屏搬运"就变成"每 k 行一次"。
+ * ═══════════════════════════════════════════════════════════════ */
+
+#define PEND_MAX 32
+#define COLS_MAX 256
+
+static uint16_t s_pend_cp[PEND_MAX][COLS_MAX];   /* 码点; 0 = 空格, 0xFFFF = 汉字右半格 */
+static uint8_t  s_pend_col[PEND_MAX][COLS_MAX];  /* (bg << 4) | fg */
+static int      s_pend_len[PEND_MAX];            /* 这一行写到第几格 */
+
+static void pend_reset(void) {
+    for (int r = 0; r < PEND_MAX; r++) {
+        s_pend_len[r] = 0;
+        memset(s_pend_cp[r], 0, sizeof(s_pend_cp[r]));
+    }
+}
+
+static void pend_put(int row, int col, uint16_t cp) {
+    if (row < 0 || row >= PEND_MAX || col < 0 || col >= COLS_MAX) return;
+    s_pend_cp[row][col]  = cp;
+    s_pend_col[row][col] = (uint8_t)((g_fg & 0x0F) | ((g_bg & 0x0F) << 4));
+    if (col + 1 > s_pend_len[row]) s_pend_len[row] = col + 1;
+}
+
+static void pend_clear_cell(int row, int col) {
+    if (row < 0 || row >= PEND_MAX || col < 0 || col >= COLS_MAX) return;
+    s_pend_cp[row][col] = 0;
+    /* 擦的是行尾的格子, 就把行长度收回去 */
+    if (col + 1 == s_pend_len[row]) s_pend_len[row] = col;
+}
+
+/* 把缓冲里的第 prow 行画到屏幕 y 像素处 */
+static void pend_draw_row(int prow, uint32_t y) {
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    uint32_t w = fb ? fb->width : (uint32_t)(g_cols * CELL_W);
+    uint32_t bg_rgb = pal_of(g_bg);
+
+    /* 把整行底刷成背景色: 否则短行覆盖不了上一屏残留在这一行的字。
+     * 背景是纯黑时可以省掉: 滚动搬空出来的那几行本来就被填成了黑,
+     * 而 12~20 行整行重刷是一笔不小的逐像素开销。 */
+    if (bg_rgb != 0)
+        WJZKernel_fb_fill(0, y, w, (uint32_t)ROW_H, bg_rgb);
+
+    int len = s_pend_len[prow];
+    for (int cx = 0; cx < len && cx < g_cols; cx++) {
+        uint16_t cp = s_pend_cp[prow][cx];
+        if (cp == 0 || cp == 0xFFFF) continue;
+
+        uint8_t col = s_pend_col[prow][cx];
+        uint32_t fg = pal_of(col & 0x0F);
+        uint32_t bg = pal_of((col >> 4) & 0x0F);
+        uint32_t x  = (uint32_t)(cx * CELL_W);
+
+        if (cp < 0x80) {
+            const uint8_t *g = WJZKernel_font_ascii((uint8_t)cp);
+            if (!g) g = WJZKernel_font_ascii('?');
+            if (g) WJZKernel_fb_blit_1bpp(x, y + ROW_OFF, g, 8, 16, fg, bg);
+        } else {
+            const uint8_t *g = WJZKernel_font_cjk(cp);
+            if (g) WJZKernel_fb_blit_1bpp(x, y + ROW_OFF, g, 16, 16, fg, bg);
+        }
+    }
+}
+
+/* 把攒着的行一次画到屏幕上 (光标回到最后一行) */
+static void flush_pending(void) {
+    if (!g_gfx) return;
+    if (g_cy < g_rows) return;
+
+    int k = g_cy - g_rows + 1;
+    if (k > PEND_MAX) k = PEND_MAX;         /* 保险: 不该发生 */
+    if (k <= 0) return;
+
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    uint32_t w = fb ? fb->width : (uint32_t)(g_cols * CELL_W);
+    uint32_t h = fb ? (uint32_t)(fb->height - g_y0) : (uint32_t)(g_rows * ROW_H);
+
+    int cur = WJZKernel_cursor_is_visible();
+    if (cur) WJZKernel_cursor_hide();
+
+    if (k >= g_rows) {
+        /* 攒的行数比整屏还多: 屏幕上的内容全过期了, 直接重画最后 g_rows 行 */
+        WJZKernel_fb_fill(0, (uint32_t)g_y0, w,
+                          (uint32_t)(g_rows * ROW_H), pal_of(g_bg));
+        int first = k - g_rows;
+        for (int i = 0; i < g_rows; i++)
+            pend_draw_row(first + i, (uint32_t)(g_y0 + i * ROW_H));
+    } else {
+        /* 一次搬 k 行, 再把新的 k 行贴到底部 */
+        WJZKernel_fb_scroll_up_region((uint32_t)g_y0, h, (uint32_t)(k * ROW_H));
+        for (int i = 0; i < k; i++)
+            pend_draw_row(i, (uint32_t)(g_y0 + (g_rows - k + i) * ROW_H));
+    }
+
+    if (cur) WJZKernel_cursor_show();
+
+    pend_reset();
+    g_cy = g_rows - 1;
+}
+
+void WJZKernel_console_flush(void) {
+    flush_pending();
+}
+
+/* 写一个 8x16 ASCII 格并前进一格 */
+static void put_ascii(uint8_t ch) {
+    if (g_gfx) {
+        if (g_cy < g_rows) {
+            const uint8_t *g = WJZKernel_font_ascii(ch);
+            if (!g) g = WJZKernel_font_ascii('?');
+            if (g) gfx_draw_cell(g_cx, g_cy, g);
+        } else {
+            pend_put(g_cy - g_rows, g_cx, (uint16_t)ch);
+        }
+    } else {
+        vga_put_glyph(ch);
+    }
+    g_cx++;
+    if (g_cx >= g_cols) { g_cx = 0; g_cy++; }
+}
+
+/* 输出一个 Unicode 码点 */
+static void put_codepoint(uint32_t cp) {
+    if (cp < 0x80) { put_ascii((uint8_t)cp); return; }
+
+    /* 全角空格在字模里没有点阵 (空白字模会被生成器跳过), 直接占两格 */
+    if (cp == 0x3000 || cp == 0x00A0) { put_ascii(' '); put_ascii(' '); return; }
+
+    if (g_gfx) {
+        const uint8_t *g = WJZKernel_font_cjk(cp);
+        if (g) {
+            /* 16x16 汉字占两格, 不跨行拆分 */
+            if (g_cx + 2 > g_cols) { g_cx = 0; g_cy++; }
+            if (g_cy < g_rows) {
+                gfx_draw_cjk(g_cx, g_cy, g);
+            } else {
+                int prow = g_cy - g_rows;
+                pend_put(prow, g_cx, (uint16_t)cp);
+                pend_put(prow, g_cx + 1, 0xFFFF);
+            }
+            g_cx += 2;
+            if (g_cx >= g_cols) { g_cx = 0; g_cy++; }
+            return;
+        }
+        put_ascii('?');
+        return;
+    }
+
+    put_ascii(utf8_map(cp));
+}
+
+static void do_backspace(void) {
+    if (g_cx > 0) {
+        g_cx--;
+    } else if (g_cy > 0) {
+        g_cy--;
+        g_cx = g_cols - 1;
+    }
+    if (g_gfx) {
+        if (g_cy < g_rows) {
+            const uint8_t *sp = WJZKernel_font_ascii(' ');
+            if (sp) gfx_draw_cell(g_cx, g_cy, sp);
+        } else {
+            pend_clear_cell(g_cy - g_rows, g_cx);
+        }
+    } else {
+        VGA_MEM[g_cy * VGA_COLS + g_cx] = blank_cell();
+    }
+}
+
+static void do_tab(void) {
+    int n = 8 - (g_cx & 7);
+    while (n-- > 0) put_ascii(' ');
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  对外接口
+ * ═══════════════════════════════════════════════════════════════ */
+
+void WJZKernel_console_init(void) {
+    g_cx = 0;
+    g_cy = 0;
+    g_fg = COL_LIGHTGRAY;
+    g_bg = COL_BLACK;
+
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    if (fb && fb->valid && fb->bpp >= 24 && WJZKernel_font_init() == 0) {
+        g_gfx  = 1;
+        g_cols = (int)(fb->width / CELL_W);
+        g_rows = (int)(fb->height / ROW_H);
+        if (g_cols < 1) g_cols = 1;
+        if (g_rows < 1) g_rows = 1;
+    } else {
+        g_gfx  = 0;
+        g_cols = VGA_COLS;
+        g_rows = VGA_ROWS;
+    }
+
+    WJZKernel_console_clear();
+}
+
+void WJZKernel_console_clear(void) {
+    WJZKernel_cursor_hide();
+
+    g_cx = 0;
+    g_cy = 0;
+
+    pend_reset();
+
+    if (g_gfx) {
+        WJZKernel_FB *fb = WJZKernel_fb_get();
+        uint32_t w = fb ? fb->width : (uint32_t)(g_cols * CELL_W);
+        uint32_t h = fb ? fb->height : (uint32_t)(g_rows * CELL_H);
+        WJZKernel_fb_fill(0, (uint32_t)g_y0, w, h - (uint32_t)g_y0, pal_of(g_bg));
+    } else {
+        uint16_t blank = blank_cell();
+        for (int i = 0; i < VGA_COLS * VGA_ROWS; i++)
+            VGA_MEM[i] = blank;
+        move_cursor();
+    }
+
+    WJZKernel_cursor_show();
+}
+
+void WJZKernel_console_set_color(int fg, int bg) {
+    g_fg = fg & 0x0F;
+    g_bg = bg & 0x0F;
+}
+
+static void console_putc_raw(char c) {
+    unsigned char u = (unsigned char)c;
+
+    if (c == '\n') serial_putc('\r');
+    serial_putc(c);
+
+    if (u >= 0x80) {
+        if (s_utf8_need > 0) {
+            if ((u & 0xC0) == 0x80) {
+                s_utf8_cp = (s_utf8_cp << 6) | (u & 0x3F);
+                if (--s_utf8_need == 0) {
+                    put_codepoint(s_utf8_cp);
+                    scroll_if_needed();
+                    if (!g_gfx) move_cursor();
+                }
+            } else {
+                s_utf8_need = 0;
+                put_codepoint('?');
+                scroll_if_needed();
+                if (!g_gfx) move_cursor();
+            }
+        } else if ((u & 0xE0) == 0xC0) { s_utf8_cp = u & 0x1F; s_utf8_need = 1; }
+          else if ((u & 0xF0) == 0xE0) { s_utf8_cp = u & 0x0F; s_utf8_need = 2; }
+          else if ((u & 0xF8) == 0xF0) { s_utf8_cp = u & 0x07; s_utf8_need = 3; }
+          else {
+              put_codepoint('?');
+              scroll_if_needed();
+              if (!g_gfx) move_cursor();
+          }
+        return;
+    }
+
+    switch (c) {
+    case '\n':
+        g_cx = 0;
+        g_cy++;
+        break;
+
+    case '\r':
+        g_cx = 0;
+        break;
+
+    case '\b':
+        do_backspace();
+        break;
+
+    case '\t':
+        do_tab();
+        break;
+
+    default:
+        if (u < 32) break;
+        put_ascii(u);
+        break;
+    }
+
+    scroll_if_needed();
+    if (!g_gfx) move_cursor();
+}
+
+void WJZKernel_console_putc(char c) {
+    /* 指针是直接画在帧缓冲上的: 写字符前先把它下面的背景还原,
+     * 写完再放回去, 否则文字会被指针盖住/指针会被文字擦花。
+     *
+     * 但只在"这一格真的会盖住指针"时才做 —— 指针基本停在屏幕中间,
+     * 文字从底部往上刷, 每字符都 hide+show 等于每个字符白画两遍圆,
+     * 长输出 (python 一屏一屏地打) 时这是最贵的一笔开销。 */
+    if (g_gfx) {
+        int hid = 0;
+        /* 光标在屏幕之外 (那几行还攒在缓冲里) 时根本没有像素交互 */
+        if (g_cy < g_rows && WJZKernel_cursor_is_visible() &&
+            WJZKernel_cursor_overlaps_rect(g_cx * CELL_W,
+                                           g_y0 + g_cy * ROW_H,
+                                           CELL_W * 2, ROW_H)) {
+            WJZKernel_cursor_hide();
+            hid = 1;
+        }
+        console_putc_raw(c);
+        if (hid) WJZKernel_cursor_show();
+    } else {
+        console_putc_raw(c);
+    }
+}
+
+void WJZKernel_console_puts(const char *s) {
+    if (!s) return;
+    while (*s) WJZKernel_console_putc(*s++);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  printf: 支持 %s %c %d %i %u %x %p %%  以及宽度/左对齐/补零
+ *
+ *  va_arg 的类型必须和格式符实际接收的类型一致。以前无条件用
+ *  va_arg(ap, uint64_t) 去读 %u, 而调用方传的是 32 位 unsigned,
+ *  变参寄存器的高 32 位是未定义的 —— 会打印出随机值。
+ *  现在按 l/ll/z 修饰符区分 32/64 位。
+ * ═══════════════════════════════════════════════════════════════ */
+
+static void put_unsigned(uint64_t v, int base, int width, char pad, int left) {
+    char tmp[24];
+    int  n = 0;
+    const char *digits = "0123456789abcdef";
+
+    if (v == 0) tmp[n++] = '0';
+    while (v) {
+        tmp[n++] = digits[v % (uint64_t)base];
+        v /= (uint64_t)base;
+    }
+
+    int len = n;                          /* 必须先记住真实长度 */
+    if (left) {
+        while (n > 0) WJZKernel_console_putc(tmp[--n]);
+        for (int i = len; i < width; i++) WJZKernel_console_putc(' ');
+    } else {
+        while (n < width && n < (int)sizeof(tmp)) tmp[n++] = pad;
+        while (n > 0) WJZKernel_console_putc(tmp[--n]);
+    }
+}
+
+void WJZKernel_console_printf(const char *fmt, ...) {
+    if (!fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+
+    for (const char *p = fmt; *p; p++) {
+        if (*p != '%') {
+            WJZKernel_console_putc(*p);
+            continue;
+        }
+        p++;
+        if (*p == '\0') break;
+
+        /* 标志: '-' 左对齐, '0' 补零 */
+        int  left = 0;
+        char pad  = ' ';
+        while (*p == '-') { left = 1; p++; }
+        if (*p == '0') { pad = '0'; p++; }
+
+        int width = 0;
+        while (*p >= '0' && *p <= '9') { width = width * 10 + (*p - '0'); p++; }
+
+        /* 长度修饰: l/ll/z 表示 64 位 */
+        int is_long = 0;
+        while (*p == 'l' || *p == 'z') { is_long = 1; p++; }
+        while (*p == 'h') p++;
+
+        switch (*p) {
+        case 's': {
+            const char *s = va_arg(ap, const char *);
+            if (!s) s = "(null)";
+            int len = (int)strlen(s);
+            if (!left) { for (int i = len; i < width; i++) WJZKernel_console_putc(pad); }
+            while (*s) WJZKernel_console_putc(*s++);
+            if (left)  { for (int i = len; i < width; i++) WJZKernel_console_putc(' '); }
+            break;
+        }
+        case 'c': {
+            char c = (char)va_arg(ap, int);
+            if (!left) { for (int i = 1; i < width; i++) WJZKernel_console_putc(pad); }
+            WJZKernel_console_putc(c);
+            if (left)  { for (int i = 1; i < width; i++) WJZKernel_console_putc(' '); }
+            break;
+        }
+        case 'd':
+        case 'i': {
+            int64_t v = is_long ? va_arg(ap, int64_t) : (int64_t)va_arg(ap, int);
+            if (v < 0) { WJZKernel_console_putc('-'); v = -(v + 1) + 1; }
+            put_unsigned((uint64_t)v, 10, width, pad, left);
+            break;
+        }
+        case 'u': {
+            uint64_t v = is_long ? va_arg(ap, uint64_t)
+                                 : (uint64_t)va_arg(ap, unsigned int);
+            put_unsigned(v, 10, width, pad, left);
+            break;
+        }
+        case 'x':
+        case 'X': {
+            uint64_t v = is_long ? va_arg(ap, uint64_t)
+                                 : (uint64_t)va_arg(ap, unsigned int);
+            put_unsigned(v, 16, width, pad, left);
+            break;
+        }
+        case 'p': {
+            void *pv = va_arg(ap, void *);
+            put_unsigned((uint64_t)pv, 16, 16, '0', 0);
+            break;
+        }
+        case '%':
+            WJZKernel_console_putc('%');
+            break;
+        default:
+            WJZKernel_console_putc('%');
+            WJZKernel_console_putc(*p);
+            break;
+        }
+    }
+    va_end(ap);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  光标位置 (供 shell 行编辑使用)
+ * ═══════════════════════════════════════════════════════════════ */
+
+void WJZKernel_console_get_cursor(int *x, int *y) {
+    if (x) *x = g_cx;
+    if (y) *y = g_cy;
+}
+
+void WJZKernel_console_set_cursor(int x, int y) {
+    /* 攒着没画的行先落屏, 否则光标坐标会和屏幕内容对不上 */
+    flush_pending();
+
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= g_cols) x = g_cols - 1;
+    if (y >= g_rows) y = g_rows - 1;
+    g_cx = x;
+    g_cy = y;
+    if (!g_gfx) move_cursor();
+}
+
+/*
+ * 顶部留白: 标签栏占了屏幕最上面 BAR_H 像素, 控制台的文字、清屏、
+ * 滚动都要从这条线以下开始, 否则会把标签栏擦掉。
+ * VGA 文本模式没有像素概念, 直接忽略 (返回 0)。
+ */
+void WJZKernel_console_set_top_inset(int px) {
+    if (px < 0) px = 0;
+    if (!g_gfx) { g_y0 = 0; return; }
+
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    int h = fb ? (int)fb->height : g_rows * ROW_H;
+    g_y0 = px;
+    g_rows = (h - g_y0) / ROW_H;
+    if (g_rows < 1) { g_rows = 1; g_y0 = h - ROW_H; if (g_y0 < 0) g_y0 = 0; }
+}
+
+int WJZKernel_console_top_inset(void) {
+    return g_y0;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  字符读取: 从键盘事件队列取一个 ASCII 字符
+ * ═══════════════════════════════════════════════════════════════ */
+
+char WJZKernel_console_getchar(void) {
+    /* 要等人敲键盘了: 把攒着的输出一次性刷到屏幕上。
+     * 命令的输出也是这样才被看见的 —— 攒行只影响"多快看到", 不影响顺序。 */
+    flush_pending();
+
+    for (;;) {
+        WJZKernel_input_event_t ev;
+        if (WJZKernel_input_read(&ev) != 0) continue;
+        if (ev.type != WJZKERNEL_EVENT_KEY) {
+            if (ev.type == WJZKERNEL_EVENT_MOUSE) {
+                WJZKernel_cursor_move(ev.mouse.dx, ev.mouse.dy);
+                WJZKernel_term_mouse(ev.mouse.buttons);   /* 标签栏点击 */
+            }
+            continue;
+        }
+        if (!ev.key.pressed) continue;
+        if (ev.key.ch == 0) continue;          /* 修饰键 / 未映射的键 */
+        return ev.key.ch;
+    }
+}

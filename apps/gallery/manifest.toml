@@ -1,0 +1,12 @@
+[package]
+name = "wjz-gallery"
+version = "1.0.0"
+release = 1
+description = "图片与视频管理"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-gallery"

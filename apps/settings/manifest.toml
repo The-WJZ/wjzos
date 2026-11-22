@@ -1,0 +1,14 @@
+# WPK Manifest — WJZOS Settings
+
+[package]
+name = "wjz-settings"
+version = "1.0.0"
+release = 1
+description = "WJZOS 系统设置"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-settings"

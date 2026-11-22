@@ -1,0 +1,14 @@
+# WPK Manifest — WJZOS Clock
+
+[package]
+name = "wjz-clock"
+version = "1.0.0"
+release = 1
+description = "WJZOS 时钟与秒表"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-clock"

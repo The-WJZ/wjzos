@@ -1,0 +1,16 @@
+
+# Rust
+desktop/crates/*/target/
+target/
+wjz-settings.json
+# ── 构建产物 / 测试产物 (2026-11-22 加) ──
+*.o
+*.elf
+*.bin
+*.iso
+*.cpio
+*.ext2
+*.log
+*.err
+*.ppm
+build-test/*.png

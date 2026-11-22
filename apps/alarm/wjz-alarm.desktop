@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=闹钟
+Comment=闹钟与定时器
+Exec=wjz-alarm
+Icon=alarm-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

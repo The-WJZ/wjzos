@@ -1,0 +1,12 @@
+[package]
+name = "wjz-bluetooth"
+version = "1.0.0"
+release = 1
+description = "蓝牙设备管理"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-bluetooth"

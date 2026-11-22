@@ -1,0 +1,765 @@
+/*
+ * kernel/main.c — WJZOS 微内核入口
+ *
+ * 启动序列：
+ * 1. 初始化内存管理
+ * 2. 初始化 VFS
+ * 3. 挂载虚拟文件系统 (devfs, procfs, sysfs, tmpfs)
+ * 4. 初始化设备驱动
+ * 5. 初始化调度器
+ * 6. 启动 init 进程
+ * 7. 进入调度循环
+ */
+
+#include "WJZKernel.h"
+#include "net.h"
+#include "fb.h"
+#include "cursor.h"
+#include <stdint.h>
+#include <string.h>
+/* 启动信息 (由 bootloader 传递) */
+typedef struct {
+    uint64_t mem_base;
+    uint64_t mem_size;
+    uint64_t initrd_base;
+    uint64_t initrd_size;
+    char     cmdline[256];
+} WJZKernel_boot_info_t;
+
+static WJZKernel_boot_info_t g_boot;
+
+/* ═══════════════════════════════════════════════════════════════
+ *  x86 端口 I/O: outb/inb/outw/inw/outl/inl 统一在 WJZKernel.h
+ * ═══════════════════════════════════════════════════════════════ */
+
+/* ═══════════════════════════════════════════════════════════════
+ *  串口调试输出
+ * ═══════════════════════════════════════════════════════════════ */
+
+#define COM1 0x3F8
+
+/* ═══════════════════════════════════════════════════════════════
+ *  串口是否存在 (真机排障)
+ *
+ *  坑: 没有 16550 硬件时 inb(COM1+5) 可能恒返回 0x00, 而
+ *  serial_putc 原先用 while(!(inb(COM1+5) & 0x20)); 等 THRE,
+ *  bit5 永远为 0 -> 死循环 -> 内核卡死在 kernel_main 开头
+ *  (真机实测: 屏幕停在白色 'M' 阶段标记, 永远不出横幅)。
+ *  QEMU 必然模拟 16550, 所以这个问题在仿真里永远测不出来。
+ *
+ *  对策: init 时用回环模式自检一次, 没硬件就彻底跳过串口。
+ *  最坏情况只是失去调试输出, 绝不能拖垮启动。
+ * ═══════════════════════════════════════════════════════════════ */
+static int g_serial_ready = 0;
+
+static void serial_init(void) {
+    /* x86 串口初始化 */
+    outb(COM1 + 1, 0x00);  /* 禁用中断 */
+    outb(COM1 + 3, 0x80);  /* 启用 DLAB */
+    outb(COM1 + 0, 0x03);  /* 波特率低字节 38400 */
+    outb(COM1 + 1, 0x00);  /* 波特率高字节 */
+    outb(COM1 + 3, 0x03);  /* 8N1 */
+    outb(COM1 + 2, 0xC7);  /* FIFO */
+    outb(COM1 + 4, 0x0B);  /* IRQ 启用 */
+
+    /* 回环自检: 置 MCR 回环位, 写进去读得回来才算有真硬件。
+     * 不存在的端口读回 0x00/0xFF, 都 != 0xAE。 */
+    outb(COM1 + 4, 0x1E);
+    outb(COM1, 0xAE);
+    g_serial_ready = (inb(COM1) == 0xAE);
+    outb(COM1 + 4, 0x0B);
+}
+
+void serial_putc(char c) {
+    if (!g_serial_ready) return;
+    /* 带超时的等待: 硬件状态异常时也不能把内核拖死 */
+    for (int i = 0; i < 100000; i++) {
+        if (inb(COM1 + 5) & 0x20) break;
+    }
+    outb(COM1, c);
+}
+
+/* 内核日志: 同时上屏 + 串口。
+ *
+ * 原先这里只写串口, 导致真机上 (串口硬件常缺失) 屏幕从阶段标记
+ * 之后一片空白, 后续排障完全没线索。console_putc 内部已经会镜像
+ * 一份到串口, 所以这里只调它即可, 不要再单独 serial_putc 一遍。
+ * console 未 init 也没关系: g_cx/g_cy 静态初值就是 (0,0), 直接写
+ * 0xB8000。
+ */
+static void kprint(const char *s) {
+    while (*s) WJZKernel_console_putc(*s++);
+}
+
+static void kprint_hex(uint64_t val) {
+    const char *hex = "0123456789abcdef";
+    for (int i = 60; i >= 0; i -= 4)
+        WJZKernel_console_putc(hex[(val >> i) & 0xf]);
+}
+
+/* 十进制输出 (parse_multiboot2 打印 MB 数用) */
+static void kprint_dec(uint64_t val) {
+    char tmp[21];
+    int  n = 0;
+    if (val == 0) { WJZKernel_console_putc('0'); return; }
+    while (val > 0 && n < (int)sizeof(tmp)) {
+        tmp[n++] = (char)('0' + (val % 10));
+        val /= 10;
+    }
+    while (n > 0) WJZKernel_console_putc(tmp[--n]);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  Devfs — 设备文件系统
+ * ═══════════════════════════════════════════════════════════════ */
+
+/* /dev/null */
+static WJZKernel_ssize_t devnull_read(void *f, void *buf, WJZKernel_size_t cnt,
+                                      WJZKernel_off_t off) {
+    (void)f; (void)buf; (void)cnt; (void)off;
+    return 0;
+}
+static WJZKernel_ssize_t devnull_write(void *f, const void *buf, WJZKernel_size_t cnt) {
+    (void)f; (void)buf;
+    return cnt;
+}
+
+/* /dev/zero */
+static WJZKernel_ssize_t devzero_read(void *f, void *buf, WJZKernel_size_t cnt,
+                                      WJZKernel_off_t off) {
+    (void)f; (void)off;
+    memset(buf, 0, cnt);
+    return cnt;
+}
+
+/* /dev/urandom */
+static WJZKernel_ssize_t devurandom_read(void *f, void *buf, WJZKernel_size_t cnt,
+                                         WJZKernel_off_t off) {
+    (void)f; (void)off;
+    /* 简单 PRNG (后续替换为硬件随机数) */
+    static uint64_t seed = 0;
+    uint8_t *p = buf;
+    for (WJZKernel_size_t i = 0; i < cnt; i++) {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        p[i] = (seed >> 33) & 0xFF;
+    }
+    return cnt;
+}
+
+static WJZKernel_vfs_ops_t devfs_ops = {
+    .read = devnull_read,
+    .write = devnull_write,
+};
+
+/* ═══════════════════════════════════════════════════════════════
+ *  Procfs — 进程文件系统
+ * ═══════════════════════════════════════════════════════════════ */
+
+/* /proc/self/exe → 当前进程可执行路径 */
+/* /proc/[pid]/status → 进程状态 */
+/* /proc/[pid]/cmdline → 命令行 */
+/* /proc/meminfo → 内存信息 */
+/* /proc/stat → CPU 信息 */
+
+static WJZKernel_ssize_t proc_meminfo_read(void *f, void *buf, WJZKernel_size_t cnt,
+                                           WJZKernel_off_t off) {
+    (void)f;
+    /* 从内核内存管理器获取真实数据 (声明在 WJZKernel.h) */
+    uint64_t total_kb = WJZKernel_mm_total_pages() * 4;
+    uint64_t free_kb = WJZKernel_mm_free_pages_count() * 4;
+    char tmp[256];
+    int len = snprintf(tmp, sizeof(tmp),
+        "MemTotal:       %lu kB\n"
+        "MemFree:        %lu kB\n"
+        "MemAvailable:   %lu kB\n",
+        total_kb, free_kb, free_kb + free_kb / 4);
+
+    /* 按 offset 切片, 到尾返回 0 (否则读循环不结束) */
+    if (off < 0 || off >= len) return 0;
+    if ((uint64_t)cnt > (uint64_t)(len - off)) cnt = (WJZKernel_size_t)(len - off);
+    memcpy(buf, tmp + off, cnt);
+    return (WJZKernel_ssize_t)cnt;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  multiboot2 信息区解析
+ *
+ *  boot.S 把 GRUB 递来的两个寄存器存进了全局变量:
+ *      eax -> multiboot_magic (multiboot2 引导时应为 0x36D76289)
+ *      ebx -> multiboot_info  (信息区指针)
+ *  但全仓从来没有人读过它们, 于是 g_boot 一直是全 0, mm_init(0, 0)
+ *  拿到 0 页内存 —— 整个分配器是死的: 建不了文件节点、建不了进程栈,
+ *  终端能起来但 8 条命令全报错。
+ *
+ *  信息区格式:
+ *      [u32 total_size][u32 reserved] 然后一串 8 字节对齐的 tag
+ *      每个 tag: [u32 type][u32 size][payload...], type=0 表示结束
+ *    type 1 = 基本内存信息: [u32 mem_lower(KB)][u32 mem_upper(KB)]
+ *             mem_upper 是**从 1MB 开始**的内存量, 正好对应
+ *             mm_init(mem_base=1MB, mem_size=mem_upper*1024)
+ *    type 6 = 内存映射表 (更精确, 逐段给出可用/保留区域), 作为兜底
+ * ═══════════════════════════════════════════════════════════════ */
+
+extern uint32_t multiboot_magic;
+extern void *multiboot_info;
+
+#define MB2_MAGIC          0x36D76289u
+#define MB1_MAGIC          0x2BADB002u
+#define MB2_TAG_END        0
+#define MB2_TAG_BASIC_MEM  1
+#define MB2_TAG_MODULE     3
+#define MB2_TAG_MMAP       6
+#define MB2_MMAP_AVAILABLE 1
+
+#define MAX_MEM_REGIONS    16
+
+static WJZKernel_mem_region_t g_mem_regions[MAX_MEM_REGIONS];
+static int g_mem_region_count;
+
+/* 收一段可用内存: 裁掉低 1MB 和 4GB 以上的部分 (页表只 identity map
+ * 了 4GB), 太碎的段丢掉。返回收进来的字节数。 */
+static uint64_t add_mem_region(uint64_t base, uint64_t len) {
+    if (!len || base >= 0x100000000ULL) return 0;
+    if (base < 0x100000) {
+        uint64_t cut = 0x100000 - base;
+        if (cut >= len) return 0;
+        base += cut;
+        len -= cut;
+    }
+    if (len > 0x100000000ULL - base) len = 0x100000000ULL - base;
+    if (len < (1ULL << 20)) return 0;
+
+    if (g_mem_region_count < MAX_MEM_REGIONS) {
+        g_mem_regions[g_mem_region_count].base = base;
+        g_mem_regions[g_mem_region_count].size = len;
+        g_mem_region_count++;
+    }
+    return len;
+}
+
+/* 收尾: 兜底 + 统计总量。两种 bootloader 解析完都调它。 */
+static void finish_mem_regions(void) {
+    if (g_mem_region_count == 0) add_mem_region(0x100000, 64ULL * 1024 * 1024);
+    if (g_mem_region_count == 0) {
+        /* 连 1MB 以上的可用区都没有: 直接给个最小值, 别让分配器空转 */
+        g_mem_regions[0].base = 0x100000;
+        g_mem_regions[0].size = 32ULL * 1024 * 1024;
+        g_mem_region_count = 1;
+    }
+    uint64_t sum = 0;
+    for (int i = 0; i < g_mem_region_count; i++) sum += g_mem_regions[i].size;
+    g_boot.mem_base = g_mem_regions[0].base;
+    g_boot.mem_size = sum;
+}
+
+/* 开机日志里的内存报告 (console 初始化之后才能打) */
+static void report_memory(void) {
+    kprint("[内核] 启动协议 ");
+    kprint(multiboot_magic == MB1_MAGIC ? "Multiboot 1 (QEMU -kernel)\n"
+                                        : "Multiboot 2 (GRUB)\n");
+    kprint("[内核] 内存: 可用 ");
+    kprint_dec(g_boot.mem_size / (1024 * 1024));
+    kprint(" MB (");
+    kprint_dec((uint64_t)g_mem_region_count);
+    kprint(" 个可用区段)\n");
+    /* 每个区段都打出来: 真机排障时能直接看出内存图对不对 */
+    for (int i = 0; i < g_mem_region_count; i++) {
+        kprint("[内核]   区段 ");
+        kprint_hex(g_mem_regions[i].base);
+        kprint(" + ");
+        kprint_dec(g_mem_regions[i].size / (1024 * 1024));
+        kprint(" MB\n");
+    }
+}
+
+static void parse_multiboot2(void) {
+    g_mem_region_count = 0;
+    if (multiboot_magic != MB2_MAGIC || multiboot_info == 0) {
+        add_mem_region(0x100000, 64ULL * 1024 * 1024);
+        finish_mem_regions();
+        return;
+    }
+
+    uint8_t *info  = (uint8_t *)multiboot_info;
+    uint32_t total = *(uint32_t *)info;
+    uint8_t *tag   = info + 8;                   /* 头部 8 字节 */
+    uint8_t *limit = info + total;
+
+    uint64_t upper_kb = 0;                       /* type 1 */
+    uint64_t m_base = 0, m_size = 0;             /* type 6 里最大的段 */
+
+    while (tag + 8 <= limit) {
+        uint32_t type = *(uint32_t *)tag;
+        uint32_t size = *(uint32_t *)(tag + 4);
+
+        if (type == MB2_TAG_END) break;
+        if (size < 8) break;                     /* 坏 tag, 别越界 */
+
+        if (type == MB2_TAG_BASIC_MEM && size >= 16) {
+            upper_kb = *(uint32_t *)(tag + 12);
+        } else if (type == MB2_TAG_MODULE && size >= 16) {
+            /* type 3: [u32 mod_start][u32 mod_end][u32 cmdline][u32 reserved]
+             * 第一个 module 就是 initrd (grub.cfg 里的 module2 行)。
+             * 以前这个 tag 根本没人看, 于是 initrd 永远是"打出来没人加载"。 */
+            if (g_boot.initrd_base == 0) {
+                uint32_t mstart = *(uint32_t *)(tag + 8);
+                uint32_t mend   = *(uint32_t *)(tag + 12);
+                if (mstart && mend > mstart) {
+                    g_boot.initrd_base = mstart;
+                    g_boot.initrd_size = (uint64_t)(mend - mstart);
+                }
+            }
+        } else if (type == MB2_TAG_MMAP && size >= 16) {
+            uint32_t entry_size = *(uint32_t *)(tag + 8);
+            if (entry_size >= 24) {
+                uint8_t *e    = tag + 16;
+                uint8_t *eend = tag + size;
+                while (e + entry_size <= eend) {
+                    uint64_t base = *(uint64_t *)e;
+                    uint64_t len  = *(uint64_t *)(e + 8);
+                    uint32_t kind = *(uint32_t *)(e + 16);
+                    if (kind == MB2_MMAP_AVAILABLE) {
+                        uint64_t got = add_mem_region(base, len);
+                        if (got > m_size) { m_base = base; m_size = got; }
+                    }
+                    e += entry_size;
+                }
+            }
+        }
+        tag += (size + 7u) & ~7u;                /* 8 字节对齐推进 */
+    }
+
+    /* 没有内存映射表 (太老的 bootloader) 就退回 type 1 的总量 */
+    if (g_mem_region_count == 0 && upper_kb > 0)
+        add_mem_region(0x100000, upper_kb * 1024ULL);
+
+    finish_mem_regions();
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  Multiboot 1 启动信息 (QEMU -kernel 走这条)
+ *
+ *  QEMU 只实现了 Multiboot 1, 所以内核里两个头都留着: GRUB 用
+ *  multiboot2 命令加载, QEMU 找 0x1BADB002 那个头。这里把 MB1 的
+ *  信息区翻译成和 MB2 一样的内部表示 (内存区段 + 帧缓冲)。
+ *
+ *  MB1 信息区字段偏移 (Multiboot 1.6 规范):
+ *      0 flags      4 mem_lower   8 mem_upper(KB, 从 1MB 起)
+ *      44 mmap_length  48 mmap_addr
+ *      88 framebuffer_addr(u64)  96 pitch  100 width  104 height
+ *      108 bpp      109 type(1=RGB)  110 color_info[6]
+ *  mmap 每项: u32 size, u64 base, u64 len, u32 type (size 不含自身 4 字节)
+ * ═══════════════════════════════════════════════════════════════ */
+
+static void parse_multiboot1(void) {
+    g_mem_region_count = 0;
+
+    if (multiboot_info == 0) {
+        add_mem_region(0x100000, 64ULL * 1024 * 1024);
+        finish_mem_regions();
+        return;
+    }
+
+    const uint8_t *info = (const uint8_t *)multiboot_info;
+    uint32_t flags = *(const uint32_t *)(info + 0);
+
+    /* bit 6: mmap 可用 */
+    if (flags & (1u << 6)) {
+        uint32_t mlen = *(const uint32_t *)(info + 44);
+        uint32_t maddr = *(const uint32_t *)(info + 48);
+        const uint8_t *p = (const uint8_t *)(uintptr_t)maddr;
+
+        if (p && mlen > 0 && mlen < (1u << 20)) {
+            uint32_t off = 0;
+            while (off + 4 <= mlen) {
+                uint32_t esz = *(const uint32_t *)(p + off);
+                if (esz < 20 || off + 4 + esz > mlen) break;
+                uint64_t base = *(const uint64_t *)(p + off + 4);
+                uint64_t elen = *(const uint64_t *)(p + off + 12);
+                uint32_t type = *(const uint32_t *)(p + off + 20);
+                if (type == 1) add_mem_region(base, elen);
+                off += esz + 4;
+            }
+        }
+    }
+
+    /* bit 0: mem_lower/mem_upper 有效 */
+    if (g_mem_region_count == 0 && (flags & 1u)) {
+        uint32_t upper_kb = *(const uint32_t *)(info + 8);
+        if (upper_kb) add_mem_region(0x100000, (uint64_t)upper_kb * 1024ULL);
+    }
+
+    finish_mem_regions();
+
+    /* bit 3: mods_count/mods_addr —— QEMU -kernel 也能带 initrd。
+     * 每项 16 字节: [u32 mod_start][u32 mod_end][u32 string][u32 reserved] */
+    if (flags & (1u << 3)) {
+        uint32_t count = *(const uint32_t *)(info + 20);
+        uint32_t addr  = *(const uint32_t *)(info + 24);
+
+        if (count && addr) {
+            const uint32_t *m = (const uint32_t *)(uintptr_t)addr;
+            if (m[1] > m[0]) {
+                g_boot.initrd_base = m[0];
+                g_boot.initrd_size = (uint64_t)(m[1] - m[0]);
+            }
+        }
+    }
+
+    /* bit 12: 有帧缓冲信息 (我们在 MB1 头里请求了 1024x768x32) */
+    if (flags & (1u << 12)) {
+        uint64_t fbaddr = *(const uint64_t *)(info + 88);
+        uint32_t pitch  = *(const uint32_t *)(info + 96);
+        uint32_t w      = *(const uint32_t *)(info + 100);
+        uint32_t h      = *(const uint32_t *)(info + 104);
+        uint8_t  bpp    = info[108];
+        uint8_t  type   = info[109];
+
+        if (type == 1) {                 /* 1 = direct RGB */
+            WJZKernel_fb_init_raw(fbaddr, pitch, w, h, bpp,
+                                  info[110], info[111],   /* red pos/size */
+                                  info[112], info[113],   /* green */
+                                  info[114], info[115]);  /* blue */
+        }
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  真机排障: 进入 C 代码后的阶段标记 (白底 = 已进 kernel_main)
+ *  与 boot.S 里的 STAGE 宏配套, 屏幕停在哪个颜色即死在哪一步。
+ * ═══════════════════════════════════════════════════════════════ */
+static void stage_marker(unsigned short bar, unsigned short ch) {
+    volatile unsigned short *v = (volatile unsigned short *)0xB8000;
+    for (int i = 0; i < 80; i++) v[i] = bar;
+    v[0] = ch;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  内核主函数
+ * ═══════════════════════════════════════════════════════════════ */
+
+void kernel_main(void) {
+    stage_marker(0x7F20, 0x7F4D);   /* 白 + 'M': 已进 kernel_main */
+
+    /* 先就位帧缓冲, 再清屏: 两种 bootloader 的信息格式不同。
+     *   Multiboot 1: QEMU `-kernel` (它只实现了 MB1)
+     *   Multiboot 2: GRUB (framebuffer tag type 8)
+     * MB1 的内存图/帧缓冲一起在 parse_multiboot1 里解析, 因为帧缓冲
+     * 必须赶在 console_init 之前。 */
+    if (multiboot_magic == MB1_MAGIC) {
+        parse_multiboot1();
+    } else {
+        WJZKernel_fb_init_from_multiboot2(multiboot_info);
+    }
+
+    /* 先把屏幕清干净, 否则开机日志会和 SeaBIOS/iPXE 的残留文字叠在一起 */
+    WJZKernel_console_init();
+
+    /* 顶部标签栏必须在任何开机日志之前就位, 否则头几行会被栏压住 */
+    WJZKernel_term_init();
+
+    /* ── 阶段 0: 串口调试 ── */
+    serial_init();
+    kprint("\n");
+    kprint("==========================================\n");
+    kprint("          WJZOS v0.1.3  自制微内核\n");
+    kprint("==========================================\n");
+    kprint("\n");
+
+    /* ── 阶段 0: 中断与定时器 (必须在任何 irq_register / sti 之前) ── */
+    kprint("[内核] 初始化中断与定时器...\n");
+    WJZKernel_idt_init();
+    WJZKernel_timer_init();
+
+    /* ── 阶段 1: 内存管理 ── */
+    kprint("[内核] 解析启动信息...\n");
+    /* MB1 的解析在进 kernel_main 时已经做过了 (帧缓冲要先就位),
+     * 这里只补 MB2 的内存图。 */
+    if (multiboot_magic != MB1_MAGIC) parse_multiboot2();
+    report_memory();
+
+    kprint("[内核] 初始化内存管理...\n");
+    kprint("[内核] 内存: 页数 ");
+    kprint_dec(g_boot.mem_size / WJZKERNEL_PAGE_SIZE);
+    kprint("\n");
+
+    /* initrd 是 bootloader 直接放进可用内存里的: 必须在建空闲链之前
+     * 登记保留区, 否则每个 1MB 块的链头会写在 initrd 数据上, 之后
+     * 这些页还可能被当空闲发出去 —— 解包时读到的是别人的内容。 */
+    if (g_boot.initrd_base && g_boot.initrd_size) {
+        kprint("[内核] 保留 initrd: ");
+        kprint_hex(g_boot.initrd_base);
+        kprint(" + ");
+        kprint_dec(g_boot.initrd_size / 1024);
+        kprint(" KB\n");
+        WJZKernel_mm_reserve(g_boot.initrd_base, g_boot.initrd_size);
+    }
+
+    /* 按启动信息里的可用区段建链: 真机内存图有空洞, 不能盲写 */
+    WJZKernel_mm_init_regions(g_mem_regions, g_mem_region_count);
+    kprint("[内核] 内存: 就绪\n");
+
+    /* ── 阶段 2: VFS ── */
+    kprint("[内核] 初始化虚拟文件系统...\n");
+    WJZKernel_vfs_init();
+
+    /* 挂载虚拟文件系统 */
+    /* 先把 ramfs 挂到根目录。find_mount 按最长前缀匹配, 所以 /dev
+     * /proc /sys /tmp 这些更长的前缀仍会优先命中各自的文件系统。
+     * 以前根目录没有挂载点, 任何以 / 开头但不匹配子挂载点的路径
+     * 都会 find_mount 返回 NULL 而打不开。 */
+    kprint("[内核] 挂载 ramfs 到根目录\n");
+    WJZKernel_vfs_mount("ramfs", "/", NULL);
+
+    kprint("[内核] 挂载 devfs...\n");
+    WJZKernel_vfs_mount("devfs", "/dev", NULL);
+
+    kprint("[内核] 挂载 procfs...\n");
+    WJZKernel_vfs_mount("procfs", "/proc", NULL);
+
+    kprint("[内核] 挂载 sysfs...\n");
+    WJZKernel_vfs_mount("sysfs", "/sys", NULL);
+
+    kprint("[内核] 挂载 tmpfs...\n");
+    WJZKernel_vfs_mount("tmpfs", "/tmp", NULL);
+
+    /* ── initrd: 解包到 ramfs ──
+     * 必须在驱动初始化之前: 后面几个驱动会吃掉不少内存页, 早点把
+     * 文件落盘更稳; 而且 /bin 里有东西之后 shell 才能 run 得起来。 */
+    if (g_boot.initrd_base && g_boot.initrd_size) {
+        kprint("[内核] 解包 initrd (");
+        kprint_dec(g_boot.initrd_size / 1024);
+        kprint(" KB) ...\n");
+        int nfiles = WJZKernel_initrd_load(g_boot.initrd_base, g_boot.initrd_size);
+        if (nfiles <= 0)
+            kprint("[内核] initrd: 没有解出文件\n");
+    } else {
+        kprint("[内核] initrd: 启动信息里没有 module\n");
+    }
+
+    /* ── 阶段 3: 设备驱动 ── */
+    kprint("[内核] 初始化设备驱动...\n");
+    WJZKernel_display_t display;
+    if (WJZKernel_display_init(&display) == 0) {
+        kprint("[内核] 显示: 正常\n");
+        WJZKernel_FB *fbx = WJZKernel_fb_get();
+        if (fbx && fbx->valid) {
+            kprint("[内核] 显示模式: ");
+            kprint_dec(fbx->width);
+            kprint("x");
+            kprint_dec(fbx->height);
+            kprint("x");
+            kprint_dec(fbx->bpp);
+            kprint("\n");
+        } else {
+            kprint("[内核] 显示模式: VGA 文本\n");
+        }
+    } else {
+        kprint("[内核] 显示: 初始化失败 (仅串口)\n");
+    }
+
+    WJZKernel_input_init();
+    kprint("[内核] 输入: 正常\n");
+
+    /* PS/2 之外再挂一层 USB HID: 虚拟机 (QEMU/UTM) 把键盘鼠标接在 USB 上,
+     * 没有这一层就是"能进系统但一个字也打不进去"。失败不致命。 */
+    WJZKernel_usb_init();
+
+    /* 网卡 + 协议栈。没网卡不致命: 浏览器和终端都能照常使用。 */
+    {
+        int nrc = WJZKernel_net_init();
+        if (nrc == 0) {
+            kprint("[内核] 网络: ");
+            kprint(WJZKernel_nic_name());
+            kprint(" ");
+            kprint(WJZKernel_net_mac_str());
+            kprint(" (");
+            kprint(WJZKernel_net_ip_str());
+            kprint(")\n");
+        } else {
+            kprint("[内核] 网络: 没有可用网卡\n");
+        }
+    }
+
+    /* ── 块设备 + 磁盘文件系统 ──
+     * virtio-blk 是虚拟机自己的块设备 (QEMU -drive if=virtio)。
+     * 认到磁盘且里面有 ext2 → 自动挂到 /mnt, 这样 `ls /mnt` 就是在
+     * 读真正的磁盘, 而不是内存文件系统。 */
+    {
+        int rc = WJZKernel_virtio_blk_init();
+        if (rc == 0) {
+            kprint("[内核] 块设备: virtio-blk, ");
+            kprint_dec(WJZKernel_blk_capacity() / 2);
+            kprint(" KB\n");
+
+            int prc = WJZKernel_ext2_probe();
+            if (prc == 0) {
+                if (WJZKernel_vfs_mount("ext2", "/mnt", NULL) == 0)
+                    kprint("[内核] 磁盘: ext2 已挂载到 /mnt\n");
+                else
+                    kprint("[内核] 磁盘: ext2 挂载失败\n");
+            } else {
+                kprint("[内核] 磁盘: 不是 ext2 (或不支持的块大小), 未挂载\n");
+            }
+        } else {
+            kprint("[内核] 块设备: 没有 virtio-blk (");
+            kprint_dec((unsigned long)(-rc));
+            kprint(")\n");
+        }
+    }
+
+    /* ── 阶段 4: 调度器 + 特权级 ── */
+    kprint("[内核] 初始化调度器...\n");
+    WJZKernel_sched_init();
+
+    /* TSS 必须在任何用户任务之前装好: 环 3 -> 环 0 的栈切换靠它 */
+    kprint("[内核] 装载 TSS 与环 3 段描述符...\n");
+    WJZKernel_cpu_init();
+
+    /* 把正在执行的内核代码登记成 0 号任务, 这样 shell 被切走后还能
+     * 被切回来 (调度的单位不再是"有没有任务", 而是"谁在用 CPU")。 */
+    kprint("[内核] 注册 0 号内核任务...\n");
+    WJZKernel_task_register_kernel("内核终端");
+    kprint("[内核] 用户态: 就绪 (int 0x80)\n");
+
+    /* ── 阶段 5: 内核终端 ──
+     * shell 跑在 0 号任务里。它不被抢占 (内核态临界区多), 只有在
+     * 主动等待 (例如 user 演示) 时才会切出去。 */
+    kprint("[内核] 启动内核终端...\n");
+    WJZKernel_cursor_init();
+
+    /* 输入法 (libchewing): 要在控制台/字体就绪之后, 进 shell 之前。
+     * 失败不致命 —— 终端照样能用, 只是 Ctrl+Space 打不开中文。 */
+    if (WJZKernel_ime_init() == 0) kprint("[内核] 输入法: 就绪 (Ctrl+Space)\n");
+    else                             kprint("[内核] 输入法: 不可用\n");
+
+    WJZKernel_shell();
+
+    /* shell 意外返回 */
+    kprint("[内核] 终端意外退出!\n");
+    WJZKernel_power_action(WJZKERNEL_POWER_POWEROFF);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  系统调用入口 (int 0x80)
+ * ═══════════════════════════════════════════════════════════════ */
+
+/* 由 boot.S 中的 IDT 设置触发。
+ *
+ * 返回值: 下一个任务该用的栈指针。没切换时原样返回 regs; 退出或让出
+ * CPU 时返回别的任务的帧, boot.S 接着出栈 + iretq 就完成了切换。 */
+uint64_t syscall_handler(uint64_t *regs) {
+    uint64_t self_rsp = (uint64_t)(uintptr_t)regs;
+
+    WJZKernel_task_t *task = WJZKernel_task_current();
+    if (!task) return self_rsp;
+
+    /* Linux 兼容任务: 转发到 Linux syscall 翻译层 */
+    if (task->is_linux_elf && task->linux_syscall_handler) {
+        ((void (*)(uint64_t *))task->linux_syscall_handler)(regs);
+        return self_rsp;
+    }
+
+    /* WJZOS 原生 syscall */
+    /* 索引必须与 boot.S syscall_entry 的 push 顺序一致: 那里 rax 最先 push、
+     * r15 最后 push, 所以栈上从 rsp (低地址) 起依次是
+     * r15,r14,r13,r12,r11,r10,r9,r8,rbp,rdi,rsi,rdx,rcx,rbx,rax。
+     * 因此 rax=14, rdi=9, rsi=10, rdx=11, r10=5。 */
+    uint64_t n = regs[14];  /* rax = syscall number */
+    uint64_t a = regs[9];   /* rdi */
+    uint64_t b = regs[10];  /* rsi */
+    uint64_t c = regs[11];  /* rdx */
+    uint64_t d = regs[5];   /* r10 */
+
+    switch (n) {
+    case WJZKERNEL_SYS_WRITE: {   /* 0: 写控制台 (用户演示用) */
+        char buf[128];
+        int want = (c < sizeof(buf) - 1) ? (int)c : (int)sizeof(buf) - 1;
+        int len = WJZKernel_user_read_buf(b, buf, want);
+        if (len > 0) WJZKernel_console_puts(buf);
+        regs[14] = (uint64_t)(len < 0 ? -1 : len);
+        break;
+    }
+
+    case WJZKERNEL_SYS_YIELD:     /* 3: 主动让出 CPU */
+        return WJZKernel_sched_switch(self_rsp);
+
+    case 1:  /* EXIT */
+        WJZKernel_task_exit(task, (int)a);
+        /* 自己已经变成僵尸, 不能再回到环 3 —— 立刻切走。
+         * (页表和内核栈由父进程 wait 时回收) */
+        return WJZKernel_sched_switch(self_rsp);
+
+    case 2: {  /* TASK_CREATE
+                * 注意: 绝不能把用户给的指针原样交给 task_create ——
+                * task_create 内部会当内核指针去解引用, 用户传个
+                * 0x400000 (内核直映射区) 就等于让内核读自己的内存。
+                * argv/envp 目前在 task_create 里是 TODO(未传递),
+                * 所以这里只把 path 拷进内核缓冲, 其余交 NULL。 */
+        char pathbuf[256];
+        int plen = WJZKernel_user_read_string(a, pathbuf, (int)sizeof(pathbuf));
+        if (plen < 0 || plen == 0) {
+            regs[14] = 0;              /* 路径非法: 返回 NULL */
+            break;
+        }
+        regs[14] = (uint64_t)(uintptr_t)WJZKernel_task_create(pathbuf, NULL, NULL);
+        break;
+    }
+
+    case 9: {  /* VFS_OPEN */
+        char pathbuf[256];
+        int plen = WJZKernel_user_read_string(b, pathbuf, (int)sizeof(pathbuf));
+        if (plen < 0 || plen == 0) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+            break;
+        }
+        regs[14] = WJZKernel_vfs_open(pathbuf, (int)c, (WJZKernel_mode_t)d);
+        break;
+    }
+
+    case 10: /* VFS_CLOSE */
+        regs[14] = WJZKernel_vfs_close((WJZKernel_fd_t)a);
+        break;
+
+    case 11: /* VFS_READ: 整段校验后再让 vfs 往里写 */
+        if (c == 0) { regs[14] = 0; break; }
+        if (c > 64ULL * 1024 * 1024) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        if (!WJZKernel_user_range_ok(b, c)) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        regs[14] = WJZKernel_vfs_read((WJZKernel_fd_t)a, (void *)(uintptr_t)b,
+                                     (WJZKernel_size_t)c);
+        break;
+
+    case 12: /* VFS_WRITE: 同理, 校验通过才让 vfs 去读这段用户内存 */
+        if (c == 0) { regs[14] = 0; break; }
+        if (c > 64ULL * 1024 * 1024) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        if (!WJZKernel_user_range_ok(b, c)) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        regs[14] = WJZKernel_vfs_write((WJZKernel_fd_t)a, (const void *)(uintptr_t)b,
+                                      (WJZKernel_size_t)c);
+        break;
+
+    case 21: { /* TIME_GET */
+        struct timespec ts;
+        WJZKernel_timer_realtime(&ts);
+        if (WJZKernel_user_write_buf(b, (const char *)&ts, (int)sizeof(ts)) < 0) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+            break;
+        }
+        regs[14] = 0;
+        break;
+    }
+
+    case 27: /* POWER */
+        WJZKernel_power_action((int)a);
+        break;
+
+    case 28: /* TASK_SELF */
+        regs[14] = task->pid;
+        break;
+
+    default:
+        regs[14] = WJZKERNEL_ERR_NOSYS;
+        break;
+    }
+
+    return self_rsp;
+}

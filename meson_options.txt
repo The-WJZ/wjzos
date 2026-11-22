@@ -1,0 +1,7 @@
+# WJZOS 构建选项
+
+option('native_compositor',
+  type: 'boolean',
+  value: false,
+  description: '构建自研合成器 (不依赖 wlroots)，而非基于 wlroots 的版本',
+)

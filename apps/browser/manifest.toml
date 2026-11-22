@@ -1,0 +1,12 @@
+[package]
+name = "wjz-browser"
+version = "1.0.0"
+release = 1
+description = "网页浏览"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-browser"

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=专注模式
+Name[en]=Focus Mode
+Comment=窗口拦截和专注模式
+Comment[en]=Window Blocker and Focus Mode
+Exec=wjz-winblocker
+Icon=preferences-system-privacy-symbolic
+Terminal=false
+Categories=Utility;Monitor;
+StartupWMClass=com.thewjz.winblocker
+X-WJZ-PackageName=The-wjz
+X-WJZ-Developer=The-wjz

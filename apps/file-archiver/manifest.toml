@@ -1,0 +1,14 @@
+# WPK Manifest — WJZOS 文件归档器 (7-Zip)
+
+[package]
+name = "wjz-file-archiver"
+version = "1.0.0"
+release = 1
+description = "7-Zip 文件压缩与解压"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-file-archiver"

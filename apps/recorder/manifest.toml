@@ -1,0 +1,12 @@
+[package]
+name = "wjz-recorder"
+version = "1.0.0"
+release = 1
+description = "音频录制"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-recorder"

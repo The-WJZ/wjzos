@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=计算器
+Name[en]=Calculator
+Comment=科学计算器
+Comment[en]=Scientific Calculator
+Exec=wjz-calc
+Icon=accessories-calculator-symbolic
+Terminal=false
+Categories=Utility;Calculator;
+StartupWMClass=com.thewjz.calc
+X-WJZ-PackageName=The-wjz
+X-WJZ-Developer=The-wjz

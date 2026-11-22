@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=终端
+Name[en]=Terminal
+Comment=终端模拟器
+Comment[en]=Terminal Emulator
+Exec=wjz-terminal
+Icon=utilities-terminal-symbolic
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=com.thewjz.terminal
+X-WJZ-PackageName=The-wjz
+X-WJZ-Developer=The-wjz

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=应用时光机
+Name[en]=App Time Machine
+Comment=回退应用到历史版本
+Comment[en]=Rollback apps to any historical version
+Exec=wjz-time-machine
+Icon=document-open-recent-symbolic
+Terminal=false
+Categories=System;Utility;
+StartupWMClass=com.thewjz.time-machine
+X-WJZ-PackageName=The-wjz
+X-WJZ-Developer=The-wjz

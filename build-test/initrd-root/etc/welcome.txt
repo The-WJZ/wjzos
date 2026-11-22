@@ -1,0 +1,2 @@
+WJZOS initrd 里的第一个文本文件。
+能 cat 出来就说明 cpio 解包正常。

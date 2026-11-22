@@ -1,0 +1,12 @@
+[package]
+name = "wjz-alarm"
+version = "1.0.0"
+release = 1
+description = "闹钟与定时器"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-alarm"

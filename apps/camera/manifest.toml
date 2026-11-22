@@ -1,0 +1,12 @@
+[package]
+name = "wjz-camera"
+version = "1.0.0"
+release = 1
+description = "拍照与录像"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-camera"

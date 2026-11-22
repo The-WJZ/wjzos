@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=应用商店
+Name[en]=App Store
+Comment=浏览和安装应用
+Comment[en]=Browse and Install Apps
+Exec=wjz-store
+Icon=system-software-install-symbolic
+Terminal=false
+Categories=System;PackageManager;
+StartupWMClass=com.thewjz.store
+X-WJZ-PackageName=The-wjz
+X-WJZ-Developer=The-wjz

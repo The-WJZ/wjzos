@@ -1,0 +1,44 @@
+{
+  "touch_border_threshold": 40.0,
+  "tap_to_click": true,
+  "pointer_accel": 0.3,
+  "cursor_size": 24.0,
+
+  "output": {
+    "auto_power": true,
+    "dpms_timeout_sec": 300,
+    "lock_timeout_sec": 600
+  },
+
+  "input": {
+    "touchpad": {
+      "tap_to_click": true,
+      "natural_scroll": true,
+      "dwt": true,
+      "pointer_accel": 0.3
+    },
+    "touch": {
+      "map_to_output": "*"
+    },
+    "pointer": {
+      "accel_profile": "flat",
+      "pointer_accel": 0
+    }
+  },
+
+  "gestures": {
+    "edge_swipe": true,
+    "edge_width_px": 24,
+    "swipe_threshold_px": 80,
+    "long_press_ms": 500,
+    "double_tap_ms": 300
+  },
+
+  "decoration": {
+    "border_width": 2,
+    "gaps_inner": 4,
+    "gaps_outer": 0,
+    "focused_color": "#7eb8ff",
+    "unfocused_color": "#1a1a24"
+  }
+}

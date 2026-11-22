@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=相册
+Comment=图片与视频管理
+Exec=wjz-gallery
+Icon=image-x-generic-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

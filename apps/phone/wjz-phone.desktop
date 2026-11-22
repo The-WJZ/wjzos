@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=电话
+Comment=拨号与通话
+Exec=wjz-phone
+Icon=call-start-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

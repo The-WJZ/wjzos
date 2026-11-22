@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=截屏
+Comment=截屏与录屏
+Exec=wjz-screenshot
+Icon=applets-screenshooter-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

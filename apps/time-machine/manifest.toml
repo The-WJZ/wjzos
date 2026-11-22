@@ -1,0 +1,12 @@
+[package]
+name = "wjz-time-machine"
+version = "1.0.0"
+release = 1
+description = "应用时光机 — 回退应用到历史版本"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-time-machine"

@@ -1,0 +1,16 @@
+# WPK Manifest — Go 示例包
+
+[package]
+name = "gohello"
+version = "1.0.0"
+release = 1
+description = "WJZOS Go 示例应用"
+author = "wjzos-dev"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+language = "go"
+exec = "main.go"
+min_version = "1.21"

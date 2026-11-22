@@ -1,0 +1,49 @@
+set $mod Mod4
+font pango:Noto Sans CJK SC 11
+default_border pixel 2
+gaps inner 4
+gaps outer 0
+
+client.focused           #7eb8ff #1a1a24 #e8e6e3 #7eb8ff #7eb8ff
+client.focused_inactive  #333344 #12121c #8a8a9a #333344 #333344
+client.unfocused         #1a1a24 #0c0c14 #5a5a6a #1a1a24 #1a1a24
+
+exec_always wjzos-shell
+exec_always xembedsniproxy
+exec_always fcitx5 -d --replace
+exec_always wl-paste --type text --watch cliphist store
+exec_always wl-paste --type image --watch cliphist store
+
+output * bg #08080c solid_color
+
+input type:touchpad {
+    tap enabled
+    natural_scroll enabled
+    dwt enabled
+    pointer_accel 0.3
+}
+input type:touch { map_to_output * }
+input type:pointer { accel_profile flat; pointer_accel 0 }
+
+bindsym $mod+Return exec wjzos-terminal
+bindsym $mod+q kill
+bindsym $mod+Shift+e exec swaymsg exit
+bindsym $mod+f fullscreen toggle
+bindsym $mod+Shift+s exec grim -g "$(slurp)" - | wl-copy
+bindsym $mod+v exec cliphist list | wofi --dmenu | cliphist decode | wl-copy
+
+for_window [app_id="org.wjzos.settings"]  floating enable, resize set 400 700
+for_window [app_id="org.wjzos.terminal"]  floating enable, resize set 700 450
+for_window [app_id="org.wjzos.calc"]      floating enable, resize set 320 480
+for_window [app_id="org.wjzos.clock"]     floating enable, resize set 360 500
+for_window [app_id="org.wjzos.store"]     floating enable, resize set 500 700
+for_window [app_id="Waydroid"]            fullscreen enable
+
+exec pipewire
+exec pipewire-pulse
+
+exec swayidle -w \
+    timeout 300 'swaymsg "output * power off"' \
+    resume 'swaymsg "output * power on"' \
+    timeout 600 'swaylock -f -c 08080c' \
+    before-sleep 'swaylock -f -c 08080c'

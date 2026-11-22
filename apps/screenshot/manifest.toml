@@ -1,0 +1,12 @@
+[package]
+name = "wjz-screenshot"
+version = "1.0.0"
+release = 1
+description = "截屏与录屏"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-screenshot"

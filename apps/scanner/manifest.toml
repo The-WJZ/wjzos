@@ -1,0 +1,12 @@
+[package]
+name = "wjz-scanner"
+version = "1.0.0"
+release = 1
+description = "扫码器 - 无图标应用，仅搜索/控制中心可打开"
+author = "The-wjz"
+license = "MIT"
+arch = "x86_64"
+type = "native"
+# 注意：此应用故意不设置图标，属于系统级无图标应用
+# 防止恶意软件效仿：系统会标记所有无图标应用，用户可在"权限管理"中查看
+no_icon = true

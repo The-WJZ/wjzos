@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=文件
+Name[en]=Files
+Comment=文件管理器
+Comment[en]=File Manager
+Exec=wjz-files
+Icon=system-file-manager-symbolic
+Terminal=false
+Categories=System;FileManager;
+StartupWMClass=com.thewjz.files
+X-WJZ-PackageName=The-wjz
+X-WJZ-Developer=The-wjz

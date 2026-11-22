@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=文件归档器
+Comment=7-Zip 压缩与解压
+Exec=wjz-file-archiver
+Icon=package-x-generic-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;Archiving;
+MimeType=application/x-7z-compressed;application/zip;application/x-tar;application/gzip;application/x-xz;application/x-bzip2;

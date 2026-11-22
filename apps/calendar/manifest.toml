@@ -1,0 +1,12 @@
+[package]
+name = "wjz-calendar"
+version = "1.0.0"
+release = 1
+description = "日程管理"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-calendar"

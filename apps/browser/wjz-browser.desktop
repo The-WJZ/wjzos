@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=浏览器
+Comment=网页浏览
+Exec=wjz-browser
+Icon=web-browser-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

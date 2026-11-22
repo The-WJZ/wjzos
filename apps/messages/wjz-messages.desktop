@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=短信
+Comment=短信收发
+Exec=wjz-messages
+Icon=mail-send-receive-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

@@ -1,0 +1,12 @@
+[package]
+name = "wjz-weather"
+version = "1.0.0"
+release = 1
+description = "天气预报"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-weather"

@@ -1,0 +1,12 @@
+[package]
+name = "wjz-code-editor"
+version = "1.0.0"
+release = 1
+description = "代码编辑器 — 编辑已安装应用的源代码"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-code-editor"

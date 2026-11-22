@@ -1,0 +1,11 @@
+[app]
+name = "ISO 构建器"
+package = "wjz-iso-builder"
+version = "1.0.0"
+description = "选择应用并构建定制 ISO 镜像"
+author = "The-wjz"
+category = "system"
+
+[permissions]
+filesystem = true
+process = true

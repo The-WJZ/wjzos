@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=天气
+Comment=天气预报
+Exec=wjz-weather
+Icon=weather-clear-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

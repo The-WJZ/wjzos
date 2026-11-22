@@ -1,0 +1,14 @@
+# WPK Manifest — WJZOS Calculator
+
+[package]
+name = "wjz-calc"
+version = "1.0.0"
+release = 1
+description = "WJZOS 计算器"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-calc"

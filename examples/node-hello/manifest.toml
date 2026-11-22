@@ -1,0 +1,16 @@
+# WPK Manifest — Node.js 示例包
+
+[package]
+name = "nodehello"
+version = "1.0.0"
+release = 1
+description = "WJZOS Node.js 示例应用"
+author = "wjzos-dev"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+language = "node"
+exec = "main.js"
+min_version = "18.0"

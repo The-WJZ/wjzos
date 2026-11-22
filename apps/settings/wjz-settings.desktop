@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=设置
+Name[en]=Settings
+Comment=系统设置
+Comment[en]=System Settings
+Exec=wjz-settings
+Icon=preferences-system-symbolic
+Terminal=false
+Categories=System;Settings;
+StartupWMClass=com.thewjz.settings
+X-WJZ-PackageName=The-wjz
+X-WJZ-Developer=The-wjz

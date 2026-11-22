@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=相机
+Comment=拍照与录像
+Exec=wjz-camera
+Icon=camera-photo-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

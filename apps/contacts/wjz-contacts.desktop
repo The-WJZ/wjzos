@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=联系人
+Comment=通讯录管理
+Exec=wjz-contacts
+Icon=x-office-address-book-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

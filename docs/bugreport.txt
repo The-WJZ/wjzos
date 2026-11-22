@@ -1,0 +1,659 @@
+================================================================================
+WJZOS 静态 Bug 扫描 + 修复报告
+日期: 2026-10-07
+方法: 纯静态分析 (本机无法编译, 按用户指令全程未编译)
+工具: PowerShell + .NET Regex — 定义集合 vs 调用集合求差
+================================================================================
+
+【一】已修复 — 第一批 (6 项)
+--------------------------------------------------------------------------------
+ 1. g_current 链接错误      task.c:22  去掉 static
+                            (sched.c:148 用 extern 引用, 与 static 冲突)
+ 2. serial_putc 链接错误    main.c:50  去掉 static
+                            (vfs.c 用 extern 调用)
+ 3. inb/outb 未定义         统一进 WJZKernel.h:27-53 (6 个 static inline)
+                            删除 main.c / drivers/display.c 里的 3 份重复实现
+                            (drivers/input.c:48,158 调用但从未定义)
+ 4. strncpy 无实现          klib.c 补
+ 5. strcpy 无实现           klib.c 补 (vfs.c:264 调用)
+ 6. WJZKernel_mm_total_pages / WJZKernel_mm_free_pages_count 无定义
+                            mm.c 补 2 个 getter (main.c /proc/meminfo 调用)
+
+【二】已修复 — 第二批 (补齐全部缺失实现, 12 项)
+--------------------------------------------------------------------------------
+新增文件:
+  WJZKernel/idt.c      IDT 填充 + interrupt_handler 分发 + irq_register
+                       + 8259 PIC 初始化/EOI
+  WJZKernel/timer.c    PIT 100Hz + monotonic/realtime + sleep + timer_add/remove
+                       + power_action (ACPI 关机 / 键盘控制器复位重启)
+  WJZKernel/device.c   device_register / device_find 设备链表
+  WJZKernel/drivers/i2c.c   i2c_read  骨架 (失败时清零 buf)
+  WJZKernel/drivers/usb.c   usb_read  骨架 (返回 0)
+
+修改文件:
+  WJZKernel/mm.c       补 WJZKernel_mmap / WJZKernel_munmap
+                       + free_virt_range() 回收物理页
+  WJZKernel/vfs.c      补 WJZKernel_vfs_stat / WJZKernel_vfs_ioctl
+  WJZKernel/drivers/input.c  删除局部 extern irq_register (改用头文件原型)
+  WJZKernel/WJZKernel.h      补 idt_init / irq_register / timer_init /
+                             timer_fire / i2c_read / usb_read 原型
+  WJZKernel/Makefile, WJZKernel/meson.build   源列表加 5 个新文件
+  linux-compat/virtfs.c     补 wjz_hal_battery_pct / _charging 弱定义
+
+安全设计 (失败路径不会解析未初始化数据):
+  i2c_read 失败 → memset(buf,0,len), 否则 input.c 的 touch_isr 会把栈垃圾
+                  当成触摸点 (num_points 读到随机值)
+  usb_read 返回 0 → input.c 的 `if (len < 2) return` 直接退出
+  timer_sleep 在 PIT 未启动时退化为忙等, 不会永久死循环
+
+【三】已修复 — 第三批 (3 个既有逻辑错误, 非链接问题)
+--------------------------------------------------------------------------------
+ 7. boot.S: setup_page_tables 在 32 位模式被调用却落在 .code64 区域
+    后果: 32 位模式执行 64 位编码, REX 前缀 0x48 被当 dec/inc 解析,
+          指令整体错位 → 页表实际填错, 分页一开就崩
+    修法: 加 .code32/.code64 包裹, 寄存器改回 32 位 (%rax→%eax 等)
+
+ 8. boot.S: 缺 256 个 ISR stub
+    后果: isr_common 末尾 `add $16,%rsp` 期望栈上已有 int_no+error_code,
+          但没有任何 stub 压这两个值 → iretq 用错帧
+    修法: 生成 isr_0..isr_255 (error 向量 8,10,11,12,13,14,17,21,29,30
+          只压 int_no, 其余先压伪 error code) + isr_stub_table[256]
+
+ 9. main.c: syscall_handler 寄存器索引全错
+    boot.S 的 push 顺序 (rax 最先, r15 最后) 使栈上 rsp→r15=regs[0],
+    因此 rax=14, rdi=9, rsi=10, rdx=11, r10=5;
+    原代码写的是 0/7/6/2/8 → 系统调用号和参数全部错位
+    已修正读取 5 处 + 写回 8 处 (regs[0]= → regs[14]=)
+
+【四】已修复 — 第四批 (4 项, 本轮)
+--------------------------------------------------------------------------------
+10. ipc.c WJZKernel_shm_detach 引用计数逻辑错误 (严重)
+    原代码: for 循环给**所有** ref_count>0 的槽位各减一次。
+    后果: 系统里同时存在 >=2 个共享内存段时互相错减, 别处正在使用的段
+          被过早释放, 其物理页回收后会被重新分配 → UAF/数据串味。
+    而且注释写了"查找对应的虚拟地址"却根本没做, addr 算出来没用上。
+    修法:
+      - 提取 SHM_VIRT_BASE 宏 (attach/detach 共用同一规则)
+      - detach 用 addr 反算 id: id = (virt - SHM_VIRT_BASE) / PAGE_SIZE
+      - 只减反查到的那个槽位的 ref_count
+      - 找不到槽位返回 WJZKERNEL_ERR_INVAL
+      - 解映射长度改用 g_shm[slot].size (原来硬编码 PAGE_SIZE)
+
+11. linux-compat: task->linux_syscall_handler 从未赋值 (严重)
+    main.c:221 的分支 `if (is_linux_elf && linux_syscall_handler)` 因为
+    字段永远是 NULL 而成为死代码, Linux ELF 程序一条系统调用都发不出去。
+    修法: elf_loader.c 加 static linux_syscall_trampoline(uint64_t *regs),
+          把通用寄存器帧适配成 linux_syscall_translate 的 7 参数签名,
+          返回值写回 regs[14] (rax); 在 linux_elf_load() 设置
+          task->linux_syscall_handler = 该 trampoline。
+          linux_elf_load_dynamic() 最终也调 linux_elf_load(), 故覆盖两个入口。
+    寄存器映射 (与 x86_64 Linux syscall ABI 一致):
+      nr = regs[14] (rax)   a0 = regs[9]  (rdi)   a1 = regs[10] (rsi)
+      a2 = regs[11] (rdx)   a3 = regs[5]  (r10)   a4 = regs[7]  (r8)
+      a5 = regs[6]  (r9)    ret → regs[14] (rax)
+    linux_syscall_translate 已在 linux_compat.h:31 声明, elf_loader.c
+    第 9 行已 include 该头。
+
+12. sched_tick 接入时钟中断 (带保护, 见第六节 A 项说明)
+    idt.c 新增:
+      - static volatile int g_irq_depth + WJZKernel_in_interrupt()
+      - interrupt_handler 进出各配对维护 (两条互斥分支各一处 --)
+    WJZKernel.h: 加 int WJZKernel_in_interrupt(void); 原型
+    sched.c:     sched_tick 在统计之后加 `if (WJZKernel_in_interrupt()) return;`
+    timer.c:     timer_isr 追加 WJZKernel_sched_tick()
+    效果: g_tick_count 与 current->cpu_time_ns 现在会真实推进
+          (此前 sched_tick 全仓无人调用, 是纯死代码)。
+    安全性: 中断路径只做计数, 不碰任务队列, 不触发 yield。
+
+13. (设计澄清, 非改动) WJZKernel_vmm_unmap 不回收物理页是**正确**的
+    见第六节 C 项 —— 前一版报告把它列为"泄漏"是误判, 已撤销。
+
+14. 新增 console.c —— 内核控制台 (VGA 文本模式 0xB8000 / 80x25)
+    光标 (CRTC 0x0E/0x0F)、滚屏、16 色、printf (%s %c %d %u %x %p,
+    支持 - 左对齐 / 0 补零 / 宽度 / l ll z → 64 位)、getchar。
+    putc 同时镜像到 serial_putc, 屏幕与 -serial stdio 两边都能看。
+
+15. 新增 shell.c —— 内核终端 (20 条命令)
+    行编辑 (退格 / Ctrl-C / Ctrl-D / Tab)、分词、路径规范化 (. ..)、
+    相对路径接 cwd; 命令: help clear echo info mem uptime date ps ls cd
+    pwd cat mkdir touch rm mount sleep version reboot poweroff。
+    关键: 所有**用户可见字符串一律 ASCII**。VGA 文本模式一个字节就是
+    一个字形, 中文 UTF-8 是 3 字节, 屏幕上会被拆成 3 个乱码字形。
+    要显示中文得先给 VGA 挂自定义字体 (归 UI 阶段)。中文日志仍可走
+    kprint → 串口, 串口不受影响。
+
+16. display.c: set_mode 不再在文本模式下改写 g_fb_bpp
+    原代码无条件写 g_fb_bpp=32, 而 fb_putchar 有 `bpp != 16 就 return`
+    的守卫 → 光标推进但显存一个字节没写 → 屏幕表现就像卡死。
+    现在 g_fb_addr == 0xB8000 (文本模式) 时不碰 bpp。
+    fb_puts 同时补了 \n / \r 处理 (原先不换行, 长输出全挤在一行)。
+
+17. input.c: 两处修复, 任一存在键盘都读不出字符
+    · kbd_isr 把 ASCII 码存进 ev.key.ch (含 Shift 上档表、Ctrl → 控制
+      字符)。原实现只填 keycode, 终端拿不到可打印字符。
+    · input_read 尾部是 `sti; hlt; cli` —— cli 之后带着 IF=0 返回,
+      中断从此再也进不来, 第二个键起死锁。改为 sti; hlt (hlt 在
+      IF=1 下被中断唤醒, 返回前 CPU 本来就是开中断状态)。
+
+18. vfs.c: vfs_mount 的 3 个缺陷
+    · g_mount_count++ 原在 fstype 校验**之前** → 校验失败也自增,
+      且 ops 保持未初始化的野值, find_mount 之后命中即崩溃。
+      现在 ++ 移到校验之后, 并 memset 整个挂载点 + mountpoint 截断。
+    · 挂载成功后调 WJZKernel_vfs_mkdir(mountpoint) 在 ramfs 里建同名
+      目录节点, 否则 ls / 看不到 /proc /dev /sys /tmp (那些路径在
+      ramfs 里根本不存在, 而 listdir 走的是 ramfs_lookup)。
+
+19. main.c: kernel_main 挂 ramfs 到 "/"
+    根目录原**没有任何挂载点**, find_mount 对任何路径都返回 NULL,
+    于是 vfs_open("/") 以及所有未被子挂载覆盖的路径全部打不开。
+    顺序: ramfs / → devfs /dev → procfs /proc → sysfs /sys → tmpfs /tmp。
+
+20. main.c: 阶段 6 由死路改为 console_init + shell
+    原代码最后调 WJZKernel_sched_run(), 而它的上下文切换是占位注释
+    (见【八】A), 一进去就停在原地, 什么都看不到。init 任务现在只入队
+    不运行, 并在代码里注明原因。同时 WJZKernel.h 补了
+    mm_total_pages / mm_free_pages_count 两个原型 (原先只有 main.c 用
+    函数内 extern 顶着, shell.c 也要用, 收进头文件)。
+
+【五】新增的初始化调用 (第二批期间)
+--------------------------------------------------------------------------------
+  kernel_main 早期 (main.c:149-152) 新增:
+      WJZKernel_idt_init();      填 IDT + lidt + 初始化 PIC
+      WJZKernel_timer_init();    配置 PIT + 注册 IRQ0 + sti
+  必要性: boot.S 的 `_start` 里 `lidt idt_pointer` 加载的是全 0 的空 IDT,
+  在此之前任何中断都会 triple fault; 原代码从不初始化 IDT 也不 sti。
+
+【六】复核: 前一版报告的 2 处误判 (已撤销)
+--------------------------------------------------------------------------------
+ 误判 1 [撤销] "vmm_unmap 只清 PTE 不回收物理页 → 泄漏"
+   复核结论: 不回收是正确的。物理页的生命周期由调用方管理 —
+     · ipc.c shm: 由 ref_count 管, 减到 0 时调 mm_free_pages()
+       (多任务映射同一物理页, unmap 时若擅自回收会立刻 UAF)
+     · mm.c munmap: 由新增的 free_virt_range() 负责回收
+   两处调用方都正确, vmm_unmap 本身无需改变。
+   注: shm 那边的问题是 ref_count 减错了对象 (见第 10 项), 不是页泄漏。
+
+ 误判 2 [修正理由] "sched_tick 接进中断会 triple fault"
+   原理由 (上下文切换会让 iretq 用错帧) 是错的 —— 真实原因是:
+   sched.c:175  WJZKernel_sched_yield() 末尾执行 `__asm__("int $0x20")`,
+   而 timer_isr 正跑在向量 32 上。在中断里调 yield → 再触发 0x20 →
+   interrupt_handler 重入 → 再 yield → 无限递归撞穿栈。
+   `int` 是软件中断, 不受 IF 影响, 即使 cli 也拦不住。
+   另注: sched.c:157-164 的上下文切换是 `/* ... */` 占位注释,
+   真正的栈/寄存器切换代码并不存在 —— 抢占调度本身尚未实现。
+   现在的处理: 第 12 项的 WJZKernel_in_interrupt() 保护, 中断里只统计。
+
+【七】验证结果
+--------------------------------------------------------------------------------
+  定义计数 (应各=1): interrupt_handler, irq_register, i2c_read, usb_read,
+    WJZKernel_idt_init, _timer_init, _timer_fire, _timer_monotonic_ns,
+    _timer_realtime, _timer_sleep_ns, _power_action, _mmap, _munmap,
+    _vfs_stat, _vfs_ioctl, _device_register, _device_find,
+    _mm_total_pages, _mm_free_pages_count, strcpy, strncpy,
+    WJZKernel_in_interrupt, linux_syscall_trampoline,
+    WJZKernel_sched_tick, WJZKernel_shm_detach   —— 25/25 全部 OK。
+
+  严格扫描 (定义集合不含头文件原型, 避免漏报):
+    内核域 0 个未定义符号。
+    剩 3 条报告项均为已知误报, 不是真问题:
+      · wjz_hal_battery_pct / _charging —— 已有 `__attribute__((weak))`
+        定义, 但定义行以 __attribute__((weak)) 开头含括号, 让"行首是
+        标识符"的正则失配。已 grep 确认存在于 virtfs.c:129-130。
+      · WJZKernel_ssize_t —— 是类型名, 被当成函数调用的噪音。
+
+  interrupt_handler 深度计数配对: 1 处 g_irq_depth++, 2 处 g_irq_depth--,
+    但两处 -- 处于互斥分支 (一处在 IRQ 路径的 return 前, 一处在函数末尾),
+    每条执行路径恰好 1++/1--。结构正确。
+    (静态计数脚本报告"不配对"是它的缺陷, 已人工复核。)
+
+  类型匹配: main.c:222 调用 ((void (*)(uint64_t *))handler)(regs)
+    与 trampoline 定义 void linux_syscall_trampoline(uint64_t *regs) 一致;
+    main.c:216 的 syscall_handler 形参也是 uint64_t *regs。
+
+  10 个改动文件全部 UTF-8 完整。
+
+  终端阶段复核 (console.c / shell.c / vfs.c / input.c / display.c /
+  main.c / WJZKernel.h / Makefile / meson.build):
+    · shell.c 调用的每个 WJZKernel_* 原型均在 WJZKernel.h 中找到;
+      跨文件链接扫描 0 个未定义符号 (剩 WJZKernel_off_t /
+      WJZKernel_ssize_t 两条是 typedef, 被 vfs_ops 里 `(*read)(` 这类
+      函数指针成员误匹配, 非真问题)。
+    · shell.c 括号 108/108 配平, 括号 394/394, 双引号 326 (偶数)。
+    · console printf 支持 shell 用到的全部格式: 宽度 %5u / 左对齐
+      %-4s / %llu / %x / %s / %c, va_arg 类型与格式符严格对应。
+    · console.c 用户可见字符串 0 处非 ASCII; shell.c 0 处 (仅注释里
+      有中文, 注释不参与渲染)。
+    · 改动的 14 个文件全部 UTF-8 完整、纯 LF 无 CRLF。
+    · Makefile 与 meson.build 均已含 shell.c / console.c;
+      main.c 中 console_init / shell / vfs_mount("ramfs") 各 1 处接线。
+
+【八】已知未解决 (需要架构决策 / 新代码, 刻意没动)
+--------------------------------------------------------------------------------
+ A. 抢占式调度仍不可用 (tick 计数与 CPU 时间统计已接入, 但见下)
+    两个前置条件都不具备:
+      1) sched_run() 的上下文切换是占位注释 (sched.c:157-164),
+         没有保存/恢复 rsp 与通用寄存器的代码;
+      2) sched_yield() 用 `int $0x20` 触发调度, 中断上下文里不能调,
+         需要独立 IRQ 栈 + 完整 iretq 帧重建。
+    要真正多任务调度, 必须先补上下文切换例程 (switch_to) 和 IRQ 栈。
+
+ B. `syscall` 指令路径仍缺 (Linux ELF 的实际调用方式)
+    main.c 走的是 int 0x80 (IDT 向量 128, 已挂 trampoline)。真正的
+    x86_64 Linux 二进制用的是 `syscall` 指令, 它读 IA32_LSTAR MSR,
+    不经过 IDT。要支持它需要:
+      - wrmsr 配置 LSTAR = syscall 入口
+      - 入口处 swapgs 切换 GS 基址 + 换到内核栈
+      (当前 syscall_entry 直接压栈到**当前** rsp, 在用户态跑会写用户栈)
+    属于新架构工作, 未做。
+
+ C. shm 的 attach 地址分配是硬编码线性 (0x70000000 + id*PAGE_SIZE),
+    没考虑任务私有地址空间冲突, 也只支持单页 (shm_create 的 size 参数
+    被忽略, TODO 注释仍在)。
+
+ D. /sys 电池值是占位符 (弱定义返回 -1 → 显示 100%)。要真值需走 IPC 查询。
+
+ E. drivers/{i2c,usb}.c 是骨架, 无真实控制器驱动。触摸屏/USB HID 当前
+    读不到数据 (安全返回空)。
+
+ F. WJZKernel_device_register 已可用但没有任何驱动调用它注册自己,
+    device_find 因此永远返回 NULL。目前无调用方, 所以是无害死代码。
+
+ G. Linux ELF 的 ELF 头校验/段加载 (elf_loader.c) 存在多处 TODO,
+    动态链接直接 return -1 (只支持静态链接)。
+
+【九】代码坏味 (统计, 非链接错误)
+--------------------------------------------------------------------------------
+  system()  48 处调用 (计划 §11 要求 shell/system-services.c 改走 wjz_hal_exec)
+  strcpy    内核 1 处 (vfs.c 已由 klib.c 兜底)
+  atoi      13 处
+  sprintf   0 处    gets( 0 处
+
+【十】构建产物 / 文件位置
+--------------------------------------------------------------------------------
+  报告位置: D:\wjzos\docs\bugreport.txt  (按要求不放 C 盘)
+  已清理:   C:\wsldist (含 325MB jammy.tar.gz) — 已删除, C 盘无残留
+            D:\wjzos\build      (151 文件 4.0MB, 指向已不存在的路径)
+            D:\wjzos\build-wsl  (88 文件 1.4MB, 路径因改名失效)
+  备份:     D:\wjzos\docs\REFACTOR-PLAN.bak.md (改名前的计划文档)
+================================================================================
+
+
+================================================================================
+真机 (纯 BIOS + U盘) 启动排障 — 2026-10-20
+现象: 实机开机日志最后几行全是问号, 之后卡死
+================================================================================
+
+【背景】QEMU 能启动到 wjz@os:/#, 但真实 BIOS 机器卡在开机日志。根因是一批
+       "QEMU 过于宽容、只有真机才暴露" 的 bug。
+
+1. VGA 文本模式显示不了中文
+   现象: 内核日志里的中文在 80x25 文本模式下逐字节被当成 CP437 字符画出,
+         屏幕上是一堆乱码/问号。
+   修复: WJZKernel/console.c 增加 UTF-8 解码 (utf8_map):
+         - U+2500..U+257F 制表符 / U+2580..U+259F 块元素 -> 单字节 CP437
+         - 其余非 ASCII -> '?'
+         串口仍然原样透传 UTF-8。
+   附带: WJZKernel/main.c 的开机日志整体改为英文 ASCII, 从根上消除问号。
+
+2. 8259 PIC / 8253 PIT 连续写命令缺少 I/O 延时
+   现象: 真机上 ICW 可能被吞掉, 时钟中断不稳定。
+   修复: WJZKernel.h 新增 io_wait() (写 0x80 端口);
+         idt.c pic_init() 与 timer.c timer_init() 每步之间插入 io_wait()。
+
+3. PS/2 初始化误写 0xFF 到 8042 命令口 (致命)
+   现象: 真机上会让 8042 复位 CPU / 卡死; QEMU 直接忽略。
+   位置: WJZKernel/drivers/input.c:179  outb(KBD_CMD_PORT, 0xFF);
+   修复: 删除该写操作。重置键盘应写 0x60 而不是 0x64, 且上电后无需主动复位。
+
+4. mm_init 建空闲链写到未映射内存 (真机卡死的直接原因)
+   现象: 真机停在 "[kernel] init memory manager...", 没有 "mm: ready"。
+   根因: boot.S:189 的 setup_page_tables 只 identity map 了前 128MB
+         (PD[0..63] x 2MB); 而 mm_init 会从 2MB 起每 1MB 写一个
+         free_block, 一直写到 multiboot2 报告的内存总大小。真机内存
+         > 128MB 时就会写到未映射页 -> 缺页 -> 三重故障。
+         QEMU 默认只有 62MB, 全部在窗口内, 所以一直正常。
+   修复: WJZKernel/mm.c mm_init() 把管理范围夹进已映射窗口
+         (mem_base / mem_size 限制在 128MB 以内)。
+   验证: QEMU -m 512M / 2G / 4G 均能到 wjz@os:/#;
+         反向把上限改回 4096MB 再用 -m 2G, 可精确复现真机卡死点
+         ("mm: pages ..." 之后没有 "mm: ready")。
+   后续: 若要使用 128MB 以上的内存, 需要在 boot.S 增加 PD/PDPT 映射,
+         或改成解析 multiboot2 帧缓冲后再建页表。
+
+5. 开机日志与 SeaBIOS 残留文字叠加
+   修复: kernel_main() 开头 (stage_marker 之后) 调用 WJZKernel_console_init()
+         先清屏。
+
+【真机验证】2026-10-20 用户实机 (纯 BIOS) 启动后成功出现 wjz@os:/# 提示符。
+
+【调试方法备注】
+  - 真机排障靠内核逐行 kprint, 屏幕停在哪一行就死在哪一步。
+  - WSL1 的 9p 挂载 /mnt/d 读不了 ISO 的高扇区偏移, 用 QEMU 测试前必须先
+    cp 到 /tmp 再启动, 否则会误报 "Boot failed: could not read the boot disk"。
+  - QEMU 启动耗时在 WSL 下浮动较大, 采样等待时间要留足 (建议 >= 15s)。
+
+================================================================
+2026-10-21  图形帧缓冲 / 中文字模 / PS/2 鼠标 (集成阶段)
+================================================================
+
+6. 字模汇编与 font.c 抢同一个目标文件 font.o
+   现象: 链接失败 "undefined reference to `font_cjk_blob'"。
+   原因: font.c 和 font.S 都映射到 font.o; Makefile 里 "%.o: %.c" 规则
+         在前, 于是 font.o 实际是 C 代码编译结果, 字模数据没链进来。
+   修改: font.S 改名 font_data.S, Makefile 的 ASM_SRC 同步更新。
+   验证: 链接通过; ELF 313232 -> 341904 字节 (含 271KB 字模)。
+
+7. font_data.o 不随 font_cjk.bin 更新 (内嵌数据没有显式依赖)
+   现象: 重新生成字模再编译, ELF 大小不变, 屏上标点仍然显示 '?'。
+   原因: .incbin 的依赖 make 看不见, font_data.o 只依赖 font_data.S。
+   修改: Makefile 增加 "font_data.o: font_data.S font_cjk.bin" 规则。
+   验证: 改字模后 ELF 313232 -> 341904 字节, 渲染内容随之变化。
+
+8. GB2312 字模漏掉符号行, 全角标点显示成 '?'
+   现象: 屏幕出现 "你好?世界?"。
+   原因: tools/genfont.ps1 从 0xB0 行开始扫描, 而 ，。！？：；（）、 等
+         标点位于 A1-A9 行, 没有点阵 -> 查找失败退回 '?'。
+   修改: 扫描起点改为 0xA1 (A1..F7), 字形数 6763 -> 7490 (271172 字节);
+         console.c 对 U+3000 全角空格单独处理 (当作两个半角空格)。
+   验证: 截图中 "中文测试: 你好，世界！WJZOS 支持汉字显示。" 全部正常。
+
+9. PS/2 鼠标一动键盘就失灵 (IRQ12 从未送达)
+   现象: QEMU 中 mouse_move 之后 sendkey 毫无反应, 画面停在提示符。
+   原因: 0xA8 只打开辅助接口, 而 8042 命令字节 bit1 (辅助端口中断)
+         默认是 0, IRQ12 根本不会产生; 鼠标字节堆在 8042 输出缓冲区,
+         缓冲区满后键盘字节也进不来 -> 键盘假死。
+   修改: drivers/input.c 初始化末尾读命令字节 (0x20 命令), 置 bit1,
+         清 bit5 (打开辅助时钟), 再写回 (0x60 命令); 写回前先清空
+         残留字节。该步骤必须放在所有鼠标命令之后, 否则 mouse_isr
+         会抢走命令的 ACK 字节。
+   验证: 临时在 mouse_isr 打串口标记, mouse_move 两次后标记由 0 变 7;
+         随后 sendkey help 正常输出 (修复前完全无响应)。
+
+阶段结果 (QEMU): -m 512M / 2G / 4G 均进入 1024x768x32 图形模式并到达
+wjz@os:/#; 中文 (含标点) 渲染正常; 鼠标事件不再影响键盘。
+
+================================================================
+2026-10-21  中文界面回归 + 鼠标指针
+================================================================
+
+10. 汉字行距过挤, 上下行几乎粘连
+    现象: help 输出里 "内存使用情况" 的下缘压到下一行汉字的上缘。
+    原因: 16x16 字模的墨迹占满整个字格, 行距也是 16px, 没有行间空白;
+          ASCII 字模上下本来就有留白, 所以只有中文看起来糊在一起。
+    修改: console.c 图形模式引入 ROW_H=18 (字高 16 + 行间 2),
+          字形在行内偏移 1px; 滚动、清底行按 ROW_H 计算。
+    验证: 截图中中文命令说明行行分明。
+
+11. shell 横幅清屏, 中文启动日志看不到
+    现象: 开机只看到横幅, 上面 20 多行启动日志一闪而过。
+    原因: shell_banner() 里调了 console_clear(); 且 main.c 在进入
+          shell 前又调了一次 console_init(), 同样会清屏。
+    修改: 去掉 banner 的清屏和 shell 前那次多余的 console_init(),
+          启动日志保留在屏幕上 (需要清屏用 clear 命令)。
+
+12. 鼠标指针 (白色圆形)
+    实现: 新增 cursor.c/cursor.h。白色实心圆 (直径 14px, 外圈 1px 黑边),
+          逐像素计算, 无抗锯齿; 用 fb_getpixel/fb_putpixel 保存和恢复
+          指针下方的背景, 因此不需要合成器。
+    细节: 控制台每写一个字符前先 cursor_hide(), 写完 cursor_show(),
+          否则文字会盖住指针、指针移动时又会把文字擦花。
+          PS/2 的 dy 向上为正, 屏幕 y 向下, 移动时取反; 位移放大 2 倍。
+    验证: 把指针移到 "ls 列出目录内容" 上, 指针覆盖 37 个文字像素;
+          移开后与原图逐像素比对差异为 0。
+
+阶段结果 (QEMU -m 512M / 2G / 4G): 中文启动日志、中文命令说明、
+白色圆形指针均正常; 键盘在鼠标事件之后仍然工作。
+
+================================================================
+2026-10-21  阶段 2: 真实上下文切换 / 环 3 / 系统调用
+================================================================
+
+13. int 0x80 的帧布局被压反, 系统调用参数全是垃圾
+    现象: 用户程序调用写屏, 内核收到 rax=0 但 rsi=0、r10=0x80
+          (0x80 正是 int_no 的值), 写屏永远失败。
+    原因: isr_common 的布局是 "先压 int_no/error_code, 再压 15 个
+          寄存器" (先压 = 地址更高), C 侧按 r15..rax,int_no,err 取。
+          syscall_entry 里我把顺序写反了 (先压寄存器再压 int_no),
+          于是 C 的每个下标都错位: rax 读成 rcx, rsi 读成 rbp。
+    修改: syscall_entry 改成先压 error_code / int_no, 再压寄存器,
+          与 isr_common 完全一致。压反后人肉对比 "读出 0x5a5a 签名
+          落在了 f[7] 而不是 f[5]" 才定位到。
+
+14. yield 不触发切换, 内核任务让出后原地空转
+    现象: 在 shell 里跑用户态演示, 横幅打完就没反应, 用户任务永远
+          不上 CPU。
+    原因: sched_yield 只是 int 0x20, 而时钟 tick 只给用户任务置
+          "需要重调度" 标志 (内核任务不抢占, 避免在 VFS 临界区里被
+          切走)。内核任务主动让出时没人置标志, 中断返回同一帧,
+          调用方在循环里空转。
+    修改: sched_yield 先置 need_resched 再 int 0x20。
+
+15. 唤醒被静默丢弃: 父进程永远等不到子进程退出, 系统卡在 hlt
+    现象: 三个用户任务都结束后, 演示不返回终端, 屏幕定住。
+    原因: sched_add 里有一句 "sched_state == RUNNING 就直接返回"。
+          任务被切走时 sched_state 一直停在 RUNNING, 子进程退出时
+          唤醒父进程 (state=READY) 调 sched_add, 被这一句吞掉,
+          父进程再也不会入队; 调度器随后进入 sti;hlt 空转。
+    修改: sched_add 只在 "已经在就绪队列 (READY)" 或已退出时拒绝;
+          判断 "是否正在运行" 只看 state, 不看 sched_state。
+          同时在 switch 时把被切走的任务标成 BLOCKED。
+
+16. write 按 "读到 0" 处理, 合法写入被整体判失败
+    现象: 用户程序写 "A\n" 两个字节, 内核返回 -1, 屏幕无输出。
+    原因: 系统调用按字符串语义复制用户缓冲 (读到 NUL 为止)。
+          "A\n" 后面不是 0, 于是一路读到栈页边界, 撞到未映射页,
+          整个调用被判成非法地址。
+    修改: 新增 user_read_buf(), 按 count 复制并补 0, 保留
+          user_read_string() 给以后真正的字符串系统调用。
+
+顺带修掉的:
+  - 任务栈映射: 以前只分配 1 页却按 2MB 映射, 后面 511 个页表项
+    指向相邻物理内存 (不属于自己), 用户栈一用深就踩坏别人。改成
+    逐页分配逐页映射。
+  - 页表释放: 回收时跳过 PML4[0] (内核共享的 4GB 直映射), 否则会
+    把 boot.S .bss 里的内核页表当用户页还给分配器。
+  - 用户空间改放到 PML4[1] (512GB) 起, PML4[0] 复制内核直映射,
+    这样切 CR3 内核依旧可见, 用户页也不会和内核地址冲突。
+
+验证 (QEMU -m 512M / 2G / 4G):
+  user 命令起 A、B 两个环 3 任务 + 一个越权任务 C。
+  A/B 交替输出 (只有定时器抢占才能交替), C 写内核地址被缺页异常
+  终止并打印 "用户程序异常 14"; 演示结束后自动回到提示符, 键盘
+  仍可用, ps 中 A/B/C 显示为 "结束"。
+
+================================================================
+2026-10-22  浏览器外壳 (第 1 级)
+================================================================
+
+17. 新功能: 浏览器外壳 browser
+    终端敲 browser 进入 (命令名只能英文 —— 系统还没有中文输入法,
+    PS/2 键盘只出 ASCII, 打不出 "浏览器" 三个字)。
+    界面: 顶部标签栏最左边一个独立的 "终端" 方块, 右边是 "新标签页"
+    标签; 下面一行地址栏 (wjz://start); 再往下是白色页面区, 写着
+    "渲染引擎: 尚未接入"。
+    鼠标移到 "终端" 方块上会变亮, 点一下回到终端; 按 Esc 也能回。
+    进入时把整屏 3MB 存进 .bss 的备份区, 退出时逐字节还原, 所以终端
+    里的历史输出一个字都不丢; 退出后键盘、鼠标、命令都正常。
+
+    实现要点:
+    - 全屏备份是静态数组 (1024*4*768)。它落在 .bss 的 NOBITS 段,
+      objcopy 出 .bin 时不会带进去, 二进制仍是 328KB; 但如果以后
+      分辨率变大, 这个数组要改成运行时按 pitch*height 分配。
+    - 点击判定用 "按下时在方块内 && 抬起时还在方块内", 避免按下后
+      拖出去再松手也触发。
+    - 光标隐藏/恢复沿用 console 的那一套: 先 hide 再备份 (备份里
+      不含指针), 恢复后再 show。
+    - 界面不走 console (console 的 g_cx/g_cy 保持不动), 所以回来时
+      提示符正好接在进入前的下一行。
+
+================================================================
+2026-10-22  终端标签栏 (+ 新建终端)
+================================================================
+
+18. 新功能: 终端标签栏
+    屏幕最上面 36 像素是一条标签栏: "终端 1" ... 最后面一个 "+"。
+    点 "+" 新开一个终端, 点标签切换。每个标签有独立的画面、光标、
+    未输完的命令、当前目录。
+    验证: 在终端 1 里 cd /dev, 新开终端 2 (在 /), 来回切换两边
+    的 pwd 都对; 在终端 2 打了一半 "ec" 切走再切回来, 接着打
+    "ho tab2" 能正常执行; 512M/2G 都跑过, 退出浏览器后标签栏也还在。
+
+    实现要点:
+    - console 新增 "顶部留白" (set_top_inset): 文字、清屏、滚动都
+      从留白以下开始。滚动改成 fb_scroll_up_region(), 只搬控制台
+      那块, 标签栏一个像素都不动 —— 这样不用回调重绘也不会花屏。
+    - 每个标签存一份控制台区域的像素快照 (1024x768 下 2.86MB),
+      切走时 memcpy 存, 切回时 memcpy 贴。最多 4 个标签, 静态数组
+      12MB 放在 .bss (不进 .bin, 512MB 内存也够)。
+    - shell 的行缓冲搬到标签里, read_line 每取一个字符都重新问标签栏
+      要缓冲区和长度 —— 因为等待输入时鼠标可能已经把标签切走了。
+    - 工作目录也按标签存 (shell 新增 cwd_get/set), 新标签从 "/" 开始。
+    - 点击判定: 按下和抬起都落在同一块上才算数 (和浏览器一致)。
+
+    注意: VGA 文本模式没有像素留白, 标签栏自动关闭, 仍是单终端。
+
+================================================================
+2026-10-23  中文输入法 (移植 libchewing 0.5.1)
+================================================================
+
+19. 新功能: 内核里的中文输入法
+    Ctrl+Space 打开/关闭。打开后直接打拼音, 音节后面要跟声调数字
+    1-5 (例如 ni3hao3), 屏幕上方弹出候选条; 空格选第一个候选,
+    数字键选其它候选, 回车把整句送到命令行, Esc 取消。
+    验证: 打开输入法, 打 ni3hao3 空格 回车 回车, 命令行上出现
+    "你好", 再回车按命令执行, 提示 "命令未找到"; 关闭输入法后
+    英文输入、退格、历史都照旧。
+
+    实现要点:
+    - 移植 libchewing 0.5.1 的 14 个源文件 (不带 sqlite3 和词频统计),
+      数据文件 dictionary.dat / index_tree.dat / pinyin.tab /
+      symbols.dat / swkb.dat 用 .incbin 直接嵌进内核, 启动时全部
+      从内存 "文件" 读, 不依赖磁盘。这五个文件和 0.5.1 官方工具
+      生成的一模一样 (md5 相同), 所以注音数据是原版的。
+    - 内核只补了一个最小 libc (malloc/free、printf 的 %d %s 等、
+      qsort/bsearch/strtok_r) 和几个 POSIX 桩函数 (mmap 之类),
+      libchewing 本身一行没改。
+    - 候选条画在屏幕最上方, 下面一行是 "第 x/y 页 选择键说明";
+      弹出前把这块像素存起来, 关闭时原样贴回, 不会把终端弄花。
+    - 判断 "正在输入" 要同时看 buffer、候选数和注音串三者: 拼音
+      没打完时 buffer 是空的, 只看 buffer 会把空格当普通空格。
+    - 局限: 0.5.1 打拼音必须带声调数字, 只打字母加空格不出字
+      (数据里很多音节没有轻声条目); 拼音串也不会自动切音节, 要
+      一个音节一个音节地打。免声调输入以后再改进。
+    - 顺带修了一个坑: chewing_Reset() 会把键盘类型重置成默认值,
+      所以每次 reset 之后都要重新设成汉语拼音、每页候选数等,
+      否则打出来的键全是无效的。
+
+================================================================
+2026-10-23  输入法一初始化就三重故障 (内核栈溢出)
+================================================================
+
+20. 问题: 一初始化输入法系统就崩 / 重启
+    现象: 串口停在 libchewing 初始化中途, 报缺页异常, CR2 和 RIP
+    相等; 用 -d int 能看到 #PF 连锁 #DF 三重故障。
+    原因: chewing_Reset() 里有一个 132KB 的栈上变量 (整份 "静态
+    数据" 按值拷贝), 而内核栈只有 64KB。栈向下生长, 正好写穿页表:
+    栈底紧挨着 pd3..pd0 和 pml4, 页表项被覆盖成无效值, 于是取
+    IDT、取指令都缺页, 连锁三重故障 (所以 CR2 == RIP)。
+    修复: 内核启动栈 64KB -> 512KB, 每个任务的内核栈 64KB -> 256KB。
+    排查方法: 用 gcc -fstack-usage 生成 .su 文件, 一眼看到
+    chewing_Reset 的栈帧是 132000 字节; 再用 -d int 看 CR2 落在
+    页表 / IDT 附近, 就能确认是栈溢出而不是普通野指针。
+
+
+================================================================
+2026-10-23  输入法联调补记
+================================================================
+
+21. 又踩了几个 libchewing 0.5.1 的坑, 记下来
+    - chewing_Reset() 只清拼音/候选状态, 不清"输出缓冲";
+      chewing_buffer_Len()、buffer_String_static()、候选接口读的
+      都是 ctx->output。所以 reset 之后还能读到上一次的字, 表现为
+      取消输入后屏幕上仍冒出旧候选、旧拼音。办法: reset 之后再喂
+      一次空退格 (chewing_handle_Backspace), 强制刷新输出。
+    - "上屏完成"的标志是粘滞的 (一直保留到下一次按键), 所以不能
+      每轮都去取提交串, 必须"这一下真的喂了键"才取。否则同一句
+      会被插进命令行两遍。本次就出现过"你好"上屏两次的问题。
+    - 空格/回车/Esc 的语义最终定成: 空格 = 选第一个候选, 数字键 =
+      选其它候选, 回车 = 把整句送到命令行, Esc = 取消这一次输入,
+      并且把输入框和候选窗完整擦掉 (截屏逐字节还原)。
+    - 输入法开着也能直接敲英文命令: 没在打拼音时, 可打印字符先原样
+      攒起来, 回车时整行交给命令行执行, 所以忘了切输入法也不耽误用。
+    - 判断汉字是否显示正常, 不能看聊天工具里缩放过的截图: 16x16 的
+      点阵被缩小后很像"默认"之类的糊字, 容易误判成字体损坏。要用
+      原始截屏做字形/像素比对。本次反复核对过: 字体数据和绘制都正常。
+
+
+================================================================
+2026-10-23  网络与浏览器 (PCI + e1000 + 协议栈 + HTTP/HTML)
+================================================================
+
+22. 让浏览器"真的能上网"过程中踩的坑
+    - 网卡从 PCI 扫起: 用配置空间机制 #1 (0xCF8/0xCFC) 扫 bus 0,
+      找 class 0x02 / subclass 0x00。找到后必须把命令寄存器里的
+      bus master + memory space 打开, 否则 DMA 描述符写了也不动,
+      表现为"发出去没反应、收不到中断/包"。
+    - e1000 (82540EM) 读 MAC 不要只认 RAL/RAH: 先试 EERD 读
+      0..2 三个字, 读失败再退回 RAL/RAH, 否则某些机器 MAC 全 0。
+    - 最大的坑: 发送前"等一下 DD 位"再清状态, 结果每次发送都白等
+      2000ms (200 次 x 10ms)。QEMU 里打开一个页面要 16.2 秒。
+      原因是我在 nic_send 开头先等上一次的 DD 清零又顺手写了状态,
+      把刚置上的位清掉了, 于是每次都等满。删掉预等待、只在下发
+      前确认描述符可复用后, 单次取页 16.2s -> 0.69s。教训: 环满
+      的判断看自己的 tail/head 就够了, 不要靠硬件状态位"再等一遍"。
+    - ICMP 回显应答的源地址要从 IP 头里取: 我一开始用 ICMP 载荷
+      里 p+12 的字段当源地址, 回出去的包里源 IP 是垃圾, slirp 不认,
+      ping 网关一直"不通"。改成把 IP 头的 src 传进 icmp_input 就好了。
+    - DNS 写死 10.0.2.3 (QEMU slirp), 没有 DHCP; 600ms 没回应重发。
+      TCP 用停等 (发一段等 ACK), 够取静态页用。
+    - 键盘方向键/PgUp/PgDn/Home/End 是 E0 前缀的两字节扫描码, 驱动
+      里要跳过 0xE0 再按第二字节查表, 否则按了没反应。
+    - 浏览器按块排版时, Home/End 的处理一开始被写进了"只有上下/
+      翻页键才进"的 else-if 分支里, 于是按 Home 毫无反应、截图
+      md5 和上一张一模一样; 把它们加进外层条件后就正常了 (Home
+      回到顶部后截图与初始页逐字节相同)。
+    - 滚动条颜色太浅 (0xD8D8E0 画在 0xF2F2F5 上) 在截图里几乎看不见,
+      加深成 0x8C93A6 才明显。判断滚动条有没有画, 别靠肉眼, 直接
+      取 x=1012..1019 那一列的像素, 数出滑块的起止行更可靠。
+    - 验证脚手架: WSL1 的 localhost 和 Windows 共用, 在 WSL 里起
+      python3 -m http.server, guest 用 http://10.0.2.2:8000/ 就能取
+      到本机页面; 起服务要用 nohup sh -c 'cd ... && exec python3 ...'
+      并在宿主 curl 自检, 免得没起来白等一轮。
+23) 浏览器链接 + TLS 1.2 客户端
+  - 链接: html.c 解析 <a href> 记下每个块的起止下标和 href, 排版时
+    记下每行矩形, browser.c 用 Tab 循环焦点、回车打开、鼠标按矩形
+    命中。相对地址要处理四种: 完整 URL、//host/path、/path、相对
+    路径; "#锚点" 要在发请求前去掉, 否则服务器收到奇怪路径。
+  - 鼠标点不中: QEMU 的 mouse_move 位移会被 cursor.c 的 CUR_SPEED=2
+    放大一倍, 测试脚本里的目标坐标要先除以 2; 光标位置 API 返回的
+    是光标中心 (s_x+CUR_CX)。
+  - TLS 记录头: 加密后要回填长度, 我一开始忘了给 2 字节长度留位置
+    (off 没 +2), 结果长度字段盖住了握手消息首字节, 服务器报
+    unexpected_message。必须先 off += 2 占位。
+  - AES-GCM 记录格式: TLS 1.2 的 wire 上只带 8 字节显式 nonce,
+    4 字节 salt 来自 key_block (client_write_IV)。我把 12 字节都写
+    进记录里, 服务器解不开, 报 bad_record_mac。
+  - GCM 的 tag 永远对密文算: 加密时输出是密文没问题; 解密时输出是
+    明文, 如果还拿输出去 GHASH, 自己和自己校验永远通过, 一和真服务
+    器互通就挂。改成"解密时 GHASH 输入密文 (in)"。
+  - 内核 TCP 的发送函数返回 0 表示成功, 而 host 测试桩返回发送字节
+    数; tcp_write_all 原来写 r <= 0 就失败, 于是在 QEMU 里第一个
+    ClientHello 都发不出去, 换到 host 跑却正常。
+  - t_app 应用缓冲原来是 8192, 但单条 TLS 记录最大 16KB 多, 在
+    tls_read 里把剩余部分 memcpy 进去就写爆全局数组 (ASan 抓到)。
+    缓冲开到 REC_MAX 就好了。
+  - ServerHello 的扩展不是紧跟 cipher 开始的: cipher(2) 后面还有
+    compression(1), 然后才是扩展总长。漏掉 compression 会让
+    extended_master_secret 扩展扫不到。
+  - 现在很多站要求 RFC 7627 extended_master_secret: ClientHello 里
+    加 0x0017 空扩展, 服务器也在 ServerHello 回它时, 主密钥种子要
+    换成"含 ClientKeyExchange 的握手消息 SHA-256", 标签是
+    "extended master secret"。
+  - 站点差异: example.com / example.org / www.qq.com / www.microsoft.com
+    TLS 1.2 能通; www.apple.com / 新浪 / 163 / 知乎 / 淘宝 直接回
+    alert 0x46 (protocol_version), 说明它们只收 TLS 1.3; github.com /
+    baidu.com 回 0x28 (handshake_failure); www.bing.com 干脆不回包。
+  - 调试办法: host 端 tls 桩把收发的字节落盘, 用 Python 的
+    cryptography 按 RFC 自己算 key_block, 再用 AESGCM 解自己发出的
+    记录, 能立刻区分"记录格式错"还是"密钥算错"; openssl s_server
+    的 -msg/-state 能直接从服务器视角看到每一步。

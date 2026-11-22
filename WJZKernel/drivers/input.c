@@ -1,0 +1,503 @@
+/*
+ * drivers/input.c — WJZOS 自研输入驱动
+ * 替代 libinput，处理键盘/触摸/鼠标
+ */
+
+#include "WJZKernel.h"
+#include <stdint.h>
+#include <string.h>
+
+/* ═══════════════════════════════════════════════════════════════
+ *  PS/2 键盘驱动
+ * ═══════════════════════════════════════════════════════════════ */
+
+#define KBD_DATA_PORT   0x60
+#define KBD_STATUS_PORT 0x64
+#define KBD_CMD_PORT    0x64
+
+/* 扫描码 → ASCII 映射 (简化) */
+static const char scancode_to_ascii[128] = {
+    0,  27, '1','2','3','4','5','6','7','8','9','0','-','=', '\b',
+    '\t','q','w','e','r','t','y','u','i','o','p','[',']', '\n',
+    0,  'a','s','d','f','g','h','j','k','l',';','\'','`',
+    0,  '\\','z','x','c','v','b','n','m',',','.','/',  0,
+    '*', 0, ' ', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+static int g_shift = 0;
+static int g_ctrl = 0;
+static int g_alt = 0;
+
+/* 输入事件队列 */
+#define INPUT_QUEUE_SIZE 128
+static WJZKernel_input_event_t g_input_queue[INPUT_QUEUE_SIZE];
+static int g_input_head = 0, g_input_tail = 0, g_input_count = 0;
+
+static void push_event(const WJZKernel_input_event_t *ev) {
+    if (g_input_count >= INPUT_QUEUE_SIZE) return;
+    g_input_queue[g_input_tail] = *ev;
+    g_input_tail = (g_input_tail + 1) % INPUT_QUEUE_SIZE;
+    g_input_count++;
+}
+
+/* PS/2 键盘中断处理 */
+void kbd_isr(void) {
+    uint8_t scancode = inb(KBD_DATA_PORT);
+
+    bool pressed = !(scancode & 0x80);
+    scancode &= 0x7F;
+
+    /* 特殊键 */
+    if (scancode == 0x2A || scancode == 0x36) { g_shift = pressed; return; }
+    if (scancode == 0x1D) { g_ctrl = pressed; return; }
+    if (scancode == 0x38) { g_alt = pressed; return; }
+
+    if (!pressed) return;
+
+    char c;
+    switch (scancode) {
+    case 0x48: c = (char)WJZKERNEL_KEY_UP;    break;
+    case 0x50: c = (char)WJZKERNEL_KEY_DOWN;  break;
+    case 0x4B: c = (char)WJZKERNEL_KEY_LEFT;  break;
+    case 0x4D: c = (char)WJZKERNEL_KEY_RIGHT; break;
+    case 0x49: c = (char)WJZKERNEL_KEY_PGUP;  break;
+    case 0x51: c = (char)WJZKERNEL_KEY_PGDN;  break;
+    case 0x47: c = (char)WJZKERNEL_KEY_HOME;  break;
+    case 0x4F: c = (char)WJZKERNEL_KEY_END;   break;
+    default:   c = scancode_to_ascii[scancode]; break;
+    }
+    if (!c) return;
+
+    if (g_shift && c >= 'a' && c <= 'z') c -= 32;
+    /* Shift + 数字/符号键的上档字符 (美式布局) */
+    if (g_shift) {
+        if (c >= '0' && c <= '9') {
+            static const char uppers[] = ")!@#$%^&*(";
+            c = uppers[c - '0'];
+        } else if (c == '-') c = '_';
+        else if (c == '=') c = '+';
+        else if (c == '[') c = '{';
+        else if (c == ']') c = '}';
+        else if (c == ';') c = ':';
+        else if (c == '\'') c = '\"';
+        else if (c == ',') c = '<';
+        else if (c == '.') c = '>';
+        else if (c == '/') c = '?';
+        else if (c == '\\') c = '|';
+        else if (c == '`') c = '~';
+    }
+
+    /* Ctrl + 字母 -> 控制字符 (Ctrl-C=3, Ctrl-D=4, Ctrl-L=12) */
+    if (g_ctrl && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 1);
+    if (g_ctrl && c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 1);
+
+    /* Ctrl+Space 换输入法: 空格没有对应的控制字符, 用一个专门的哨兵值。
+     * 不能用 0x00 —— console_getchar 把它当"修饰键按下"过滤掉。 */
+    if (g_ctrl && scancode == 0x39) c = (char)WJZKERNEL_KEY_CTRL_SPACE;
+
+    WJZKernel_input_event_t ev = {
+        .type = WJZKERNEL_EVENT_KEY,
+        .timestamp_ns = WJZKernel_timer_monotonic_ns(),
+        .key = { .keycode = scancode, .pressed = true, .ch = c }
+    };
+    push_event(&ev);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  PS/2 鼠标驱动 (8042 辅助端口)
+ * ═══════════════════════════════════════════════════════════════ */
+
+#define PS2_ACK      0xFA
+#define PS2_TIMEOUT  100000u
+
+/* 等待 8042 输入缓冲区空 (bit1=0); 有界重试, 超时返回 -1 */
+static int kbd_wait_input_clear(unsigned timeout) {
+    while (timeout--) {
+        if ((inb(KBD_STATUS_PORT) & 0x02) == 0) return 0;
+    }
+    return -1;
+}
+
+/* 等待 8042 输出缓冲区满 (bit0=1); 有界重试, 超时返回 -1 */
+static int kbd_wait_output_full(unsigned timeout) {
+    while (timeout--) {
+        if (inb(KBD_STATUS_PORT) & 0x01) return 0;
+    }
+    return -1;
+}
+
+/* 向辅助端口写一个字节并读走 ACK, 避免 ACK 残留在输出缓冲区 */
+static int ps2_mouse_write(uint8_t byte) {
+    if (kbd_wait_input_clear(PS2_TIMEOUT) < 0) return -1;
+
+    outb(KBD_CMD_PORT, 0xD4);          /* 下一条 0x60 数据发往辅助端口 */
+    if (kbd_wait_input_clear(PS2_TIMEOUT) < 0) return -1;
+
+    outb(KBD_DATA_PORT, byte);
+    if (kbd_wait_output_full(PS2_TIMEOUT) < 0) return -1;
+
+    return (inb(KBD_DATA_PORT) == PS2_ACK) ? 0 : -1;
+}
+
+/* 3 字节数据包重组状态 */
+static uint8_t g_mouse_packet[3];
+static int g_mouse_index = 0;
+
+/* 往队列里塞一个鼠标事件 (PS/2 和 USB 鼠标共用) */
+static void push_mouse_event(int32_t dx, int32_t dy, uint32_t buttons) {
+    WJZKernel_input_event_t ev = {
+        .type = WJZKERNEL_EVENT_MOUSE,
+        .timestamp_ns = WJZKernel_timer_monotonic_ns(),
+        .mouse = {
+            .dx = dx,
+            .dy = dy,
+            .buttons = buttons,
+        }
+    };
+    push_event(&ev);
+}
+
+/* PS/2 鼠标中断处理 (IRQ12) */
+void mouse_isr(void) {
+    uint8_t byte = inb(KBD_DATA_PORT);
+
+    /* 包首字节 bit3 必须为 1; 否则丢弃并重新同步 */
+    if (g_mouse_index == 0 && !(byte & 0x08)) {
+        g_mouse_index = 0;
+        return;
+    }
+
+    g_mouse_packet[g_mouse_index++] = byte;
+    if (g_mouse_index < 3) return;
+    g_mouse_index = 0;
+
+    uint8_t flags = g_mouse_packet[0];
+
+    /* bit6/bit7 = X/Y 溢出, 丢弃整个样本 (索引已复位) */
+    if (flags & 0xC0) return;
+
+    int32_t dx = g_mouse_packet[1];
+    int32_t dy = g_mouse_packet[2];
+    /* bit4/bit5 为 X/Y 符号位; Y 保持 PS/2 的正向上语义 */
+    if (flags & 0x10) dx -= 256;
+    if (flags & 0x20) dy -= 256;
+
+    push_mouse_event(dx, dy, (uint32_t)(flags & 0x07));
+}
+
+/* 轮询鼠标事件: 从共享输入队列中摘除最早的一个鼠标事件。
+ * 返回 1 表示取到事件, 0 表示队列中没有鼠标事件。 */
+int WJZKernel_mouse_poll(int *dx, int *dy, uint8_t *buttons) {
+    uint64_t flags;
+    int found = 0;
+
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+
+    for (int i = 0; i < g_input_count; i++) {
+        int idx = (g_input_head + i) % INPUT_QUEUE_SIZE;
+        if (g_input_queue[idx].type != WJZKERNEL_EVENT_MOUSE) continue;
+
+        if (dx) *dx = g_input_queue[idx].mouse.dx;
+        if (dy) *dy = g_input_queue[idx].mouse.dy;
+        if (buttons) *buttons = (uint8_t)g_input_queue[idx].mouse.buttons;
+
+        /* 删除队列中间的这个事件, 其余事件顺序不变 */
+        for (int j = i; j < g_input_count - 1; j++) {
+            int cur = (g_input_head + j) % INPUT_QUEUE_SIZE;
+            int nxt = (g_input_head + j + 1) % INPUT_QUEUE_SIZE;
+            g_input_queue[cur] = g_input_queue[nxt];
+        }
+        g_input_count--;
+        g_input_tail = (g_input_tail + INPUT_QUEUE_SIZE - 1) % INPUT_QUEUE_SIZE;
+        found = 1;
+        break;
+    }
+
+    if (flags & (1ULL << 9)) __asm__ volatile("sti");
+    return found;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  I2C 触摸屏驱动 (简化版)
+ * ═══════════════════════════════════════════════════════════════ */
+
+/* 触摸屏 I2C 地址 (通常 0x38 或 0x5D) */
+#define TOUCH_I2C_ADDR 0x38
+
+/* 触摸数据结构 */
+typedef struct {
+    uint8_t  num_points;
+    int16_t  x[10];
+    int16_t  y[10];
+    uint16_t pressure[10];
+} touch_data_t;
+
+static void parse_touch_data(const uint8_t *data, touch_data_t *touch) {
+    /* FT5x06 系列触摸屏数据格式 */
+    touch->num_points = data[2] & 0x0F;
+    if (touch->num_points > 10) touch->num_points = 10;
+
+    for (int i = 0; i < touch->num_points; i++) {
+        int base = 3 + i * 6;
+        touch->x[i] = ((data[base] & 0x0F) << 8) | data[base + 1];
+        touch->y[i] = ((data[base + 2] & 0x0F) << 8) | data[base + 3];
+        touch->pressure[i] = data[base + 4];
+    }
+}
+
+/* 触摸屏中断处理 */
+void touch_isr(void) {
+    uint8_t data[64];
+    /* 从 I2C 读取触摸数据 */
+    i2c_read(TOUCH_I2C_ADDR, data, sizeof(data));
+
+    touch_data_t touch;
+    parse_touch_data(data, &touch);
+
+    for (int i = 0; i < touch.num_points; i++) {
+        WJZKernel_input_event_t ev = {
+            .type = WJZKERNEL_EVENT_TOUCH,
+            .timestamp_ns = WJZKernel_timer_monotonic_ns(),
+            .touch = {
+                .x = touch.x[i],
+                .y = touch.y[i],
+                .slot = i,
+                .down = (touch.pressure[i] > 0),
+            }
+        };
+        push_event(&ev);
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  USB HID 驱动 (简化)
+ * ═══════════════════════════════════════════════════════════════ */
+
+/* 老接口保留: 现在 USB 是由轮询驱动的 (没有中断路由), 见上面的 poll */
+void usb_hid_isr(void) {
+    WJZKernel_input_usb_poll();
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  USB HID 键盘 (boot protocol, 见 drivers/usb.c)
+ *
+ *  报告格式: [修饰键, 保留, 键1..键6]。修饰键 bit0/1 = 左/右 Ctrl,
+ *  bit1/5 = 左/右 Shift。按下 = 这轮出现在键表里、上一轮不在。
+ * ═══════════════════════════════════════════════════════════════ */
+
+static uint8_t g_hid_prev[6];
+
+/* HID 用法号 → 字符 (美式布局)。0x80 以上的是方向键/翻页键 */
+static char hid_char(uint8_t usage, int shift) {
+    if (usage >= 0x04 && usage <= 0x1D) {
+        char c = (char)('a' + (usage - 0x04));
+        return shift ? (char)(c - 32) : c;
+    }
+    if (usage >= 0x1E && usage <= 0x26) {
+        static const char num[] = "1234567890";
+        static const char sym[] = ")!@#$%^&*(";
+        int i = usage - 0x1E;
+        return shift ? sym[i] : num[i];
+    }
+
+    switch (usage) {
+    case 0x28: return '\n';
+    case 0x29: return 27;
+    case 0x2A: return '\b';
+    case 0x2B: return '\t';
+    case 0x2C: return ' ';
+    case 0x2D: return shift ? '_' : '-';
+    case 0x2E: return shift ? '+' : '=';
+    case 0x2F: return shift ? '{' : '[';
+    case 0x30: return shift ? '}' : ']';
+    case 0x31: return shift ? '|' : '\\';
+    case 0x33: return shift ? ':' : ';';
+    case 0x34: return shift ? '"' : '\'';
+    case 0x35: return shift ? '~' : '`';
+    case 0x36: return shift ? '<' : ',';
+    case 0x37: return shift ? '>' : '.';
+    case 0x38: return shift ? '?' : '/';
+    case 0x4F: return (char)WJZKERNEL_KEY_RIGHT;
+    case 0x50: return (char)WJZKERNEL_KEY_LEFT;
+    case 0x51: return (char)WJZKERNEL_KEY_DOWN;
+    case 0x52: return (char)WJZKERNEL_KEY_UP;
+    case 0x4B: return (char)WJZKERNEL_KEY_PGUP;
+    case 0x4E: return (char)WJZKERNEL_KEY_PGDN;
+    case 0x4A: return (char)WJZKERNEL_KEY_HOME;
+    case 0x4D: return (char)WJZKERNEL_KEY_END;
+    default:   return 0;
+    }
+}
+
+static int hid_in_prev(uint8_t usage) {
+    for (int i = 0; i < 6; i++)
+        if (g_hid_prev[i] == usage) return 1;
+    return 0;
+}
+
+static void usb_kbd_report(const uint8_t *r, int len) {
+    if (len < 3) return;
+
+    static int dbg = 0;
+    if (dbg < 6) {
+        dbg++;
+        WJZKernel_console_printf("[usb] 键盘报告 %d 字节, 修饰=%x, 键=%x %x\n",
+                                 len, r[0], r[2], r[3]);
+    }
+
+    uint8_t mods = r[0];
+    int shift = (mods & 0x22) != 0;      /* 左右 Shift */
+    int ctrl  = (mods & 0x11) != 0;      /* 左右 Ctrl */
+
+    for (int i = 2; i < len && i < 8; i++) {
+        uint8_t usage = r[i];
+        if (usage == 0) continue;
+        if (hid_in_prev(usage)) continue;      /* 这一轮还按着, 不算新按下 */
+
+        char c = hid_char(usage, shift);
+
+        /* Ctrl+字母 → 控制字符 (Ctrl-C = 3 等) */
+        if (ctrl && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 1);
+        if (ctrl && c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 1);
+        if (ctrl && usage == 0x2C) c = (char)WJZKERNEL_KEY_CTRL_SPACE;
+
+        if (!c) continue;
+
+        WJZKernel_input_event_t ev = {
+            .type = WJZKERNEL_EVENT_KEY,
+            .timestamp_ns = WJZKernel_timer_monotonic_ns(),
+            .key = { .keycode = usage, .pressed = true, .ch = c }
+        };
+        push_event(&ev);
+    }
+
+    for (int i = 0; i < 6; i++) g_hid_prev[i] = (i + 2 < len) ? r[i + 2] : 0;
+}
+
+/* HID boot protocol 鼠标报告: [按键, dx, dy] (可能还有滚轮) */
+static void usb_mouse_report(const uint8_t *r, int len) {
+    if (len < 3) return;
+
+    static int dbg = 0;
+    if (dbg < 4) {
+        dbg++;
+        WJZKernel_console_printf("[usb] 鼠标报告 %d 字节, 键=%x, dx=%d dy=%d\n",
+                                 len, r[0], (int)(int8_t)r[1], (int)(int8_t)r[2]);
+    }
+
+    push_mouse_event((int32_t)(int8_t)r[1], (int32_t)(int8_t)r[2],
+                     (uint32_t)(r[0] & 0x07));
+}
+
+/* 空闲时被调用: 拉一次 USB 键盘/鼠标的中断端点 */
+void WJZKernel_input_usb_poll(void) {
+    for (int i = 0; i < 4; i++) {
+        int kind = WJZKernel_usb_hid_kind(i);
+        if (kind != 1 && kind != 2) continue;
+        uint8_t rep[16];
+        int len = WJZKernel_usb_hid_poll(i, rep, (int)sizeof(rep));
+        if (len < 3) continue;
+        if (kind == 1) usb_kbd_report(rep, len);
+        else           usb_mouse_report(rep, len);
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  公共接口
+ * ═══════════════════════════════════════════════════════════════ */
+
+int WJZKernel_input_init(void) {
+    g_input_head = 0;
+    g_input_tail = 0;
+    g_input_count = 0;
+
+    /* 初始化 PS/2 键盘。
+     * 这里绝不能往 0x64(8042 命令口) 写 0xFF: 那不是重置键盘
+     * (重置键盘应写 0x60), 在真机上会让 8042 复位 CPU / 卡死。
+     * QEMU 会忽略它, 所以只在真机上暴露。键盘上电后即可用,
+     * 不需要主动复位。 */
+
+    /* 初始化 PS/2 鼠标 (8042 辅助端口) */
+    g_mouse_index = 0;
+
+    /* 使能辅助端口 (鼠标时钟) */
+    if (kbd_wait_input_clear(PS2_TIMEOUT) == 0) {
+        outb(KBD_CMD_PORT, 0xA8);
+    }
+
+    /* 通过 0xD4 把后续 0x60 数据导向鼠标 */
+    (void)ps2_mouse_write(0xF6);   /* 恢复默认参数 */
+    (void)ps2_mouse_write(0xF3);   /* 设置采样率 */
+    (void)ps2_mouse_write(0x64);   /* 100 Hz */
+    (void)ps2_mouse_write(0xE8);   /* 设置分辨率 */
+    (void)ps2_mouse_write(0x03);   /* 8 counts/mm */
+    (void)ps2_mouse_write(0xF4);   /* 开启数据上报 */
+
+    /* 0xA8 只是"打开辅助接口", 而 8042 命令字节里的 bit1 (辅助端口中断)
+     * 默认是 0。不把它置 1, 鼠标数据只会堆在 8042 输出缓冲区里, IRQ12
+     * 永远不到 CPU; 缓冲区满之后连键盘字节都进不来 —— 现象就是"鼠标
+     * 一动, 键盘立刻失灵"。
+     * 这里必须放在最后: 前面的鼠标命令要靠输出缓冲区读 ACK, 提前开中断
+     * 会让 mouse_isr 抢走 ACK 字节。 */
+    uint8_t cfg = 0;
+    int have_cfg = 0;
+    if (kbd_wait_input_clear(PS2_TIMEOUT) == 0) outb(KBD_CMD_PORT, 0x20);
+    if (kbd_wait_output_full(PS2_TIMEOUT) == 0) {
+        cfg = inb(KBD_DATA_PORT);
+        cfg |= 0x02;                 /* bit1: 允许辅助端口中断 (IRQ12) */
+        cfg &= (uint8_t)~0x20;       /* bit5: 0 = 辅助端口时钟开启 */
+        have_cfg = 1;
+    }
+
+    /* 注册中断处理 (原型在 WJZKernel.h) */
+    irq_register(1, kbd_isr);      /* IRQ1 = 键盘 */
+    irq_register(12, mouse_isr);   /* IRQ12 = PS/2 鼠标 (辅助端口) */
+
+    if (have_cfg) {
+        /* 丢掉缓冲区里可能残留的字节, 否则第一个真实包会错位 */
+        for (int i = 0; i < 16 && (inb(KBD_STATUS_PORT) & 0x01); i++)
+            (void)inb(KBD_DATA_PORT);
+
+        if (kbd_wait_input_clear(PS2_TIMEOUT) == 0) outb(KBD_CMD_PORT, 0x60);
+        if (kbd_wait_input_clear(PS2_TIMEOUT) == 0) outb(KBD_DATA_PORT, cfg);
+    }
+
+    /* 鼠标在从片, idt.c 的 pic_init 屏蔽了主片 IRQ2 级联线,
+     * 这里必须解除, 否则 IRQ12 永远送不到 CPU。 */
+    outb(0x21, inb(0x21) & ~0x04);
+
+    return 0;
+}
+
+int WJZKernel_input_read(WJZKernel_input_event_t *event) {
+    /* 阻塞等待事件。
+     *
+     * 这里只能用 `sti; hlt`, 绝不能在后面加 `cli`: 一旦 cli 之后带着
+     * IF=0 返回, 调用方下一轮若队列非空就会直接读到事件并再次返回,
+     * 中断一直关着, 键盘再也不会产生新事件 —— 终端当场死锁。
+     * `sti; hlt` 的语义是"开中断并停机, 等下一条中断把我们叫醒"。 */
+    while (g_input_count == 0) {
+        /* 没有 PS/2 事件时顺便问一下 USB 键盘 (UTM/QEMU 把输入接在 USB 上) */
+        WJZKernel_input_usb_poll();
+        if (g_input_count > 0) break;
+        __asm__ volatile("sti; hlt");
+    }
+
+    *event = g_input_queue[g_input_head];
+    g_input_head = (g_input_head + 1) % INPUT_QUEUE_SIZE;
+    g_input_count--;
+    return 0;
+}
+
+int WJZKernel_input_poll(WJZKernel_input_event_t *events, int max_events) {
+    int n = 0;
+    while (n < max_events && g_input_count > 0) {
+        events[n++] = g_input_queue[g_input_head];
+        g_input_head = (g_input_head + 1) % INPUT_QUEUE_SIZE;
+        g_input_count--;
+    }
+    return n;
+}

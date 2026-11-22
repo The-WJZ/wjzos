@@ -1,0 +1,29 @@
+{
+  "screen": {
+    "default_width": 600,
+    "default_height": 450,
+    "floating_default": true
+  },
+  "floating": {
+    "windows_apps": true,
+    "timeout_restore": true,
+    "timeout_seconds": 10
+  },
+  "apps": {
+    "wine-notepad": {
+      "width": 600,
+      "height": 450,
+      "floating": true
+    },
+    "wine-explorer": {
+      "width": 800,
+      "height": 600,
+      "floating": true
+    },
+    "class-land": {
+      "width": 400,
+      "height": 600,
+      "floating": true
+    }
+  }
+}

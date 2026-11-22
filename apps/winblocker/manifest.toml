@@ -1,0 +1,14 @@
+# WPK Manifest — WJZOS WinBlocker
+
+[package]
+name = "wjz-winblocker"
+version = "1.0.0"
+release = 1
+description = "WJZOS 专注模式"
+author = "The-wjz"
+license = "MIT"
+arch = "any"
+type = "native"
+
+[runtime]
+exec = "bin/wjz-winblocker"

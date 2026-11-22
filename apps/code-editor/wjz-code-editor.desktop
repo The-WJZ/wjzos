@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=代码编辑器
+Name[en]=Code Editor
+Comment=编辑已安装应用的源代码
+Comment[en]=Edit source code of installed apps
+Exec=wjz-code-editor
+Icon=text-editor-symbolic
+Terminal=false
+Categories=Development;TextEditor;
+StartupWMClass=com.thewjz.code-editor
+X-WJZ-PackageName=The-wjz
+X-WJZ-Developer=The-wjz

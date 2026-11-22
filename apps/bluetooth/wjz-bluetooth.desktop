@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=蓝牙
+Comment=蓝牙设备管理
+Exec=wjz-bluetooth
+Icon=bluetooth-active-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;

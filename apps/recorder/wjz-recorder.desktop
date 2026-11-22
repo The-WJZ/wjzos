@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=录音机
+Comment=音频录制
+Exec=wjz-recorder
+Icon=audio-input-microphone-symbolic
+Terminal=false
+Type=Application
+Categories=Utility;
