@@ -732,7 +732,8 @@ void WJZKernel_browser_run(const char *url) {
         WJZKernel_input_read(&ev);
 
         if (ev.type == WJZKERNEL_EVENT_MOUSE) {
-            WJZKernel_cursor_move(ev.mouse.dx, ev.mouse.dy);
+            if (ev.mouse.abs) WJZKernel_cursor_set(ev.mouse.abs_x, ev.mouse.abs_y);
+            else               WJZKernel_cursor_move(ev.mouse.dx, ev.mouse.dy);
 
             int32_t cx = 0, cy = 0;
             WJZKernel_cursor_position(&cx, &cy);

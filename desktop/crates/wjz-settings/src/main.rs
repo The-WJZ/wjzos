@@ -1,184 +1,243 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! wjz-settings — WJZOS 设置
+//! wjz-settings —— WJZOS 的设置中心（桌面端）。
 //!
-//! 仿 ClassIsland 设置界面的「信息架构」与观感（左侧分组导航 + 右侧
-//! SettingsExpander 式卡片：图标 / 标题 / 说明 / 右侧控件），但代码全部
-//! 是自己用 Iced 写的 —— ClassIsland 是 GPL-3.0，这里只参考了版式，
-//! 没有复制它的任何 XAML / C# 代码。
+//! 界面语言照 Fluent 的 NavigationView + SettingsExpander：左侧导航 283、
+//! 标题栏 48、内容区最宽 960、卡片「图标 + 标题 + 说明 + 右侧控件」。
+//! 每一条设置都是 WJZOS 自己的（帧缓冲、终端、/mnt、pkg、UHCI 输入设备）。
 //!
-//! 取值保存在同目录下的 wjz-settings.json，改一下就落盘。
+//! 取值写在 %APPDATA%\WJZOS\settings.json，改一项就落盘一次；
+//! 内核目前还没读这个文件，所以「动作类」按钮只给提示，不改系统。
 
 mod model;
 mod theme;
 mod view;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use iced::window;
-use iced::{Element, Font, Task, Theme};
+use iced::window::{self, Position};
+use iced::{Element, Font, Task};
+use serde::{Deserialize, Serialize};
 
-use model::{Page, Values};
+use model::Page;
 
-/// 窗口消息
+/// 界面上用到的字体族名，加载后填进来
+pub static UI_FAMILY: OnceLock<&'static str> = OnceLock::new();
+pub static ICON_FAMILY: OnceLock<&'static str> = OnceLock::new();
+
+pub fn ui_font() -> &'static str {
+    UI_FAMILY.get().copied().unwrap_or("Microsoft YaHei UI")
+}
+
+pub fn icon_font() -> &'static str {
+    ICON_FAMILY.get().copied().unwrap_or("Segoe MDL2 Assets")
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
-    SelectPage(Page),
-    Toggle(&'static str, bool),
-    Slide(&'static str, f32),
+    Select(Page),
+    Switch(&'static str),
     Choice(&'static str, usize),
+    Slide(&'static str, f32),
     Accent(usize),
     Click(&'static str),
 }
 
 pub struct App {
-    values: Values,
-    /// 临时状态提示（点按钮之类）
-    status: String,
+    page: Page,
+    accent: usize,
+    vals: HashMap<String, f32>,
+    toast: String,
+}
+
+/// 落盘格式：一项设置一个数（开关 0/1、下拉是序号、滑块是值）
+#[derive(Serialize, Deserialize, Default)]
+struct Saved {
+    #[serde(default)]
+    vals: HashMap<String, f32>,
+    #[serde(default)]
+    accent: usize,
+    #[serde(default)]
+    page: usize,
+}
+
+fn config_file() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("XDG_CONFIG_HOME"))?;
+    let mut dir = PathBuf::from(base);
+    dir.push("WJZOS");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.push("settings.json");
+    Some(dir)
 }
 
 impl Default for App {
     fn default() -> Self {
-        App {
-            values: App::load(),
-            status: String::new(),
+        let mut vals: HashMap<String, f32> = HashMap::new();
+        // 默认值：尽量和内核现在的行为一致（1024×768 真彩、自动挂载、绝对坐标触控开着）
+        for (k, v) in [
+            // 基本
+            ("start_mode", 0.0), ("boot_log", 1.0), ("selftest", 1.0), ("crash_mode", 0.0),
+            ("auto_mount", 1.0), ("restore_windows", 0.0), ("ime", 1.0),
+            // 显示
+            ("resolution", 0.0), ("bpp", 0.0), ("ui_scale", 1.0), ("cursor_size", 16.0),
+            ("anim", 1.0), ("reduce_motion", 0.0),
+            // 外观
+            ("theme", 0.0), ("radius", 7.0), ("bg_alpha", 0.25),
+            // 终端
+            ("font_size", 14.0), ("line_height", 1.35), ("term_font", 0.0),
+            ("term_scheme", 0.0), ("cursor_style", 0.0), ("cursor_blink", 1.0),
+            ("tab_width", 1.0), ("hist", 500.0), ("scrollback", 600.0),
+            // 窗口
+            ("win_style", 0.0), ("topmost", 0.0), ("snap", 1.0), ("dblclick", 0.0),
+            // 网络
+            ("dhcp", 1.0), ("dns", 0.0),
+            // 软件包
+            ("repo", 0.0), ("verify", 1.0),
+            // 输入设备
+            ("layout", 0.0), ("repeat_delay", 1.0), ("repeat_rate", 1.0),
+            ("pointer_speed", 1.0), ("touch_abs", 1.0),
+        ] {
+            vals.insert(k.to_string(), v);
         }
+
+        // 截图 / 调试用的钩子
+        if std::env::var("WJZ_THEME").map(|v| v == "dark").unwrap_or(false) {
+            vals.insert("theme".into(), 2.0);
+        }
+
+        let saved = config_file()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str::<Saved>(&s).ok());
+
+        let mut page = match std::env::var("WJZ_PAGE").unwrap_or_default().as_str() {
+            "display" => Page::Display,
+            "appearance" => Page::Appearance,
+            "terminal" => Page::Terminal,
+            "network" => Page::Network,
+            "packages" => Page::Packages,
+            "input" => Page::Input,
+            "about" => Page::About,
+            _ => Page::General,
+        };
+        let mut accent = 0usize;
+
+        if let Some(s) = saved {
+            for (k, v) in s.vals {
+                if vals.contains_key(&k) {
+                    vals.insert(k, v);
+                }
+            }
+            accent = s.accent.min(theme::ACCENTS.len() - 1);
+            if std::env::var("WJZ_PAGE").is_err() {
+                page = Page::from_index(s.page);
+            }
+        }
+
+        App { page, accent, vals, toast: String::new() }
     }
 }
 
 impl App {
-    fn config_path() -> PathBuf {
-        let mut p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-        p.pop();
-        p.push("wjz-settings.json");
-        p
-    }
-
-    fn load() -> Values {
-        match std::fs::read_to_string(Self::config_path()) {
-            Ok(s) => serde_json::from_str::<Values>(&s).unwrap_or_default(),
-            Err(_) => Values::default(),
-        }
-    }
-
-    fn save(&self) {
-        if let Ok(s) = serde_json::to_string_pretty(&self.values) {
-            let _ = std::fs::write(Self::config_path(), s);
-        }
-    }
-
-    /// 深色 = 显式选了深色（"跟随系统" 在没有系统服务前按浅色处理）
-    pub fn dark(&self) -> bool {
-        self.values.c("theme_mode") == 1
-    }
-
-    pub fn radius(&self) -> f32 {
-        self.values.f("radius")
-    }
-
-    pub fn status(&self) -> &str {
-        &self.status
-    }
-
     pub fn page(&self) -> Page {
-        self.values.page
+        self.page
     }
 
-    pub fn values(&self) -> &Values {
-        &self.values
+    pub fn accent(&self) -> usize {
+        self.accent
+    }
+
+    pub fn f(&self, key: &str) -> f32 {
+        self.vals.get(key).copied().unwrap_or(0.0)
+    }
+
+    pub fn b(&self, key: &str) -> bool {
+        self.f(key) > 0.5
+    }
+
+    pub fn c(&self, key: &str) -> usize {
+        self.f(key).max(0.0) as usize
+    }
+
+    /// 主题：0 跟随系统（这里按明亮处理）、1 明亮、2 黑暗
+    pub fn dark(&self) -> bool {
+        self.c("theme") == 2
+    }
+
+    pub fn toast(&self) -> &str {
+        &self.toast
+    }
+}
+
+fn save(state: &App) {
+    let Some(path) = config_file() else { return };
+    let saved = Saved {
+        vals: state.vals.clone(),
+        accent: state.accent,
+        page: state.page.index(),
+    };
+    if let Ok(text) = serde_json::to_string_pretty(&saved) {
+        let _ = std::fs::write(path, text);
     }
 }
 
 fn update(state: &mut App, message: Message) -> Task<Message> {
     match message {
-        Message::SelectPage(p) => state.values.page = p,
-        Message::Toggle(key, v) => state.values.set_b(key, v),
-        Message::Slide(key, v) => state.values.set_f(key, v),
-        Message::Choice(key, idx) => state.values.set_c(key, idx),
-        Message::Accent(i) => state.values.accent = i,
+        Message::Select(p) => state.page = p,
+        Message::Switch(key) => {
+            let v = if state.b(key) { 0.0 } else { 1.0 };
+            state.vals.insert(key.to_string(), v);
+        }
+        Message::Choice(key, idx) => {
+            state.vals.insert(key.to_string(), idx as f32);
+        }
+        Message::Slide(key, v) => {
+            state.vals.insert(key.to_string(), v);
+        }
+        Message::Accent(i) => state.accent = i,
         Message::Click(label) => {
-            state.status = format!("「{}」还没有接后端（我先把界面做出来）", label);
+            state.toast = format!("「{}」要在 WJZOS 里执行；桌面端只管界面和保存配置", label);
         }
     }
-    state.save();
+    save(state);
     Task::none()
 }
 
 fn view(state: &App) -> Element<'_, Message> {
-    view::view(state.values(), state.page(), state.radius(), state.status())
+    view::view(state)
 }
 
-fn app_theme(state: &App) -> Theme {
-    theme::theme(state.dark(), state.values.accent)
+fn app_theme(state: &App) -> iced::Theme {
+    theme::iced_theme(state.dark())
 }
 
-/// 候选中文字体：(文件路径, 字体族名)。
-///
-/// Iced 只认识「你自己加载进去」的字体，光写字体名不会去找系统字体；
-/// 不加载的话中文全是豆腐块。这里按顺序找第一个能读到的：
-/// 先看程序旁边的 assets/fonts（方便打包/移植），再找系统字体。
-const FONT_REGULAR: &[(&str, &str)] = &[
-    ("assets/fonts/wjz-ui.ttf", "WJZ UI"),
-    ("assets/fonts/SourceHanSansSC-Regular.otf", "Source Han Sans SC"),
-    (r"C:\Windows\Fonts\msyh.ttc", "Microsoft YaHei"),
-    (r"C:\Windows\Fonts\simhei.ttf", "SimHei"),
-    (r"C:\Windows\Fonts\simsun.ttc", "SimSun"),
-    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "Noto Sans CJK SC"),
-    ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "WenQuanYi Micro Hei"),
-];
+/// 正文字体：编译期把随包的 OFL 字体（wjz-ui-*.ttf，自己子集化的 Noto Sans SC）
+/// 嵌进 exe，运行时不再依赖 cwd 或 assets 目录。不再引用 HarmonyOS Sans —— 那是
+/// 华为自有许可，改动和再分发都要单独授权。
+const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/wjz-ui-regular.ttf");
+const FONT_MEDIUM_BYTES: &[u8] = include_bytes!("../assets/fonts/wjz-ui-medium.ttf");
+const UI_FAMILY_NAME: &str = "WJZ UI";
 
-/// 粗体单独加载：msyh.ttc 里只有常规字重，请求 Medium/SemiBold 时
-/// 匹配不到字形会回退到内置 Roboto，中文就变成豆腐块了。
-const FONT_BOLD: &[&str] = &[
-    "assets/fonts/wjz-ui-bold.ttf",
-    r"C:\Windows\Fonts\msyhbd.ttc",
-    r"C:\Windows\Fonts\simhei.ttf",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-];
-
-fn read_first(paths: &[&str]) -> Option<Vec<u8>> {
-    for p in paths {
-        if let Ok(bytes) = std::fs::read(p) {
-            if bytes.len() > 1024 {
-                return Some(bytes);
-            }
-        }
-    }
-    None
-}
-
-fn load_cjk_font() -> Option<(Vec<u8>, &'static str)> {
-    for (path, family) in FONT_REGULAR {
-        if let Ok(bytes) = std::fs::read(path) {
-            if bytes.len() > 1024 {
-                return Some((bytes, family));
-            }
-        }
-    }
-    None
-}
+/// 图标字体：自带的 FluentSystemIcons（MIT）同样编进 exe，不再退回 Segoe。
+const FONT_ICONS_BYTES: &[u8] = include_bytes!("../assets/fonts/FluentSystemIcons-Resizable.ttf");
+const ICON_FAMILY_NAME: &str = "FluentSystemIcons-Resizable";
 
 fn main() -> iced::Result {
-    let mut app = iced::application("设置 — WJZOS", update, view)
+    let mut app = iced::application("WJZ 设置", update, view)
         .theme(app_theme)
         .window(window::Settings {
-            size: iced::Size::new(1120.0, 740.0),
+            size: iced::Size::new(1000.0, 700.0),
             min_size: Some(iced::Size::new(780.0, 520.0)),
+            position: Position::Centered,
             ..Default::default()
         });
 
-    let family: &'static str = match load_cjk_font() {
-        Some((bytes, family)) => {
-            app = app.font(bytes);
-            family
-        }
-        None => "Microsoft YaHei UI",
-    };
-    let _ = theme::UI_FAMILY.set(family);
+    let _ = UI_FAMILY.set(UI_FAMILY_NAME);
+    let _ = ICON_FAMILY.set(ICON_FAMILY_NAME);
+    app = app
+        .font(FONT_REGULAR_BYTES.to_vec())
+        .font(FONT_MEDIUM_BYTES.to_vec())
+        .font(FONT_ICONS_BYTES.to_vec());
 
-    // 粗体（卡片标题、页标题要用），有就加载，没有就算了
-    if let Some(bold) = read_first(FONT_BOLD) {
-        app = app.font(bold);
-    }
-
-    app.default_font(Font::with_name(family)).run()
+    app.default_font(Font::with_name(ui_font())).run()
 }

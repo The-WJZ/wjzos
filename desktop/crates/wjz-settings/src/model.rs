@@ -1,308 +1,304 @@
-//! 设置项的数据模型：导航分组、每页的卡片、当前取值。
+//! 数据：导航、页面、卡片、控件。
 //!
-//! 取值用「按名字存」的哈希表，而不是一堆具名字段：设置项会越来越多，
-//! 这样加一项只改 `page()` 里的一行，不用动结构体和 update 的 match。
-//! 序列化后就是一个普通的 JSON。
+//! 版式照 Fluent 的 NavigationView + SettingsExpander，但这一份里的每一条
+//! 都是 WJZOS 自己的设置：帧缓冲分辨率、终端、/mnt、pkg、UHCI 输入设备……
+//! 文案不来自任何别的项目。
 
-use std::collections::HashMap;
-
-use serde::{Deserialize, Serialize};
-
-/// 设置页（右侧内容区的一页）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    General,
     Display,
-    Sound,
-    Power,
-    Theme,
-    Typography,
+    Appearance,
+    Terminal,
+    Window,
     Network,
+    Storage,
+    Packages,
+    Input,
     About,
 }
 
-impl Default for Page {
-    fn default() -> Self {
-        Page::Display
+pub struct NavEntry {
+    pub page: Page,
+    pub label: &'static str,
+    /// Segoe Fluent Icons 字形
+    pub icon: &'static str,
+    pub gap_before: bool,
+}
+
+pub const NAV: &[NavEntry] = &[
+    NavEntry { page: Page::General,    label: "基本",   icon: "\u{e713}", gap_before: false },
+    NavEntry { page: Page::Display,    label: "显示",   icon: "\u{e7f8}", gap_before: false },
+    NavEntry { page: Page::Appearance, label: "外观",   icon: "\u{e51e}", gap_before: false },
+    NavEntry { page: Page::Terminal,   label: "终端",   icon: "\u{e5c1}", gap_before: false },
+    NavEntry { page: Page::Window,     label: "窗口",   icon: "\u{f485}", gap_before: false },
+    NavEntry { page: Page::Network,    label: "网络",   icon: "\u{e71b}", gap_before: false },
+    NavEntry { page: Page::Storage,    label: "存储",   icon: "\u{e6b7}", gap_before: false },
+    NavEntry { page: Page::Packages,   label: "软件包", icon: "\u{e071}", gap_before: false },
+    NavEntry { page: Page::Input,      label: "输入设备", icon: "\u{e710}", gap_before: false },
+    NavEntry { page: Page::About,      label: "关于 WJZOS", icon: "\u{e9e4}", gap_before: true },
+];
+
+pub const PAGE_ORDER: &[Page] = &[
+    Page::General, Page::Display, Page::Appearance, Page::Terminal, Page::Window,
+    Page::Network, Page::Storage, Page::Packages, Page::Input, Page::About,
+];
+
+impl Page {
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::General => "基本",
+            Page::Display => "显示",
+            Page::Appearance => "外观",
+            Page::Terminal => "终端",
+            Page::Window => "窗口",
+            Page::Network => "网络",
+            Page::Storage => "存储",
+            Page::Packages => "软件包",
+            Page::Input => "输入设备",
+            Page::About => "关于 WJZOS",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        PAGE_ORDER.iter().position(|p| *p == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Page {
+        *PAGE_ORDER.get(i).unwrap_or(&Page::General)
     }
 }
 
-/// 左侧导航的一项
-pub struct NavItem {
-    pub page: Page,
-    pub label: &'static str,
-    pub icon: &'static str,
-}
-
-/// 左侧导航的一个分组
-pub struct NavGroup {
-    pub title: &'static str,
-    pub items: &'static [NavItem],
-}
-
-pub static NAV: &[NavGroup] = &[
-    NavGroup {
-        title: "系统",
-        items: &[
-            NavItem { page: Page::Display, label: "显示", icon: "屏" },
-            NavItem { page: Page::Sound, label: "声音", icon: "音" },
-            NavItem { page: Page::Power, label: "电源", icon: "电" },
-        ],
-    },
-    NavGroup {
-        title: "个性化",
-        items: &[
-            NavItem { page: Page::Theme, label: "主题与颜色", icon: "色" },
-            NavItem { page: Page::Typography, label: "字体", icon: "字" },
-        ],
-    },
-    NavGroup {
-        title: "连接",
-        items: &[
-            NavItem { page: Page::Network, label: "网络", icon: "网" },
-        ],
-    },
-    NavGroup {
-        title: "其它",
-        items: &[
-            NavItem { page: Page::About, label: "关于本机", icon: "讯" },
-        ],
-    },
-];
-
-/// 右侧卡片里的控件
 pub enum Ctl {
-    /// 开关
-    Toggle(&'static str),
-    /// 滑块（带单位显示）
+    Switch(&'static str),
+    Combo {
+        key: &'static str,
+        opts: &'static [&'static str],
+        width: f32,
+    },
     Slider {
         key: &'static str,
         min: f32,
         max: f32,
-        step: f32,
         unit: &'static str,
     },
-    /// 下拉选择
-    Choice {
-        key: &'static str,
-        options: &'static [&'static str],
-    },
-    /// 只读的值
-    Value(&'static str),
-    /// 右侧按钮
-    Button(&'static str),
-    /// 颜色选择（强调色）
     Accent,
+    Value(&'static str),
 }
 
-/// 一张设置卡片
 pub struct Card {
     pub icon: &'static str,
-    pub title: &'static str,
+    pub header: &'static str,
     pub desc: &'static str,
     pub ctl: Ctl,
 }
 
-/// 一页 = 若干（可选分节标题 + 卡片）
 pub struct Section {
     pub title: &'static str,
+    pub icon: &'static str,
     pub cards: Vec<Card>,
 }
 
-/// 强调色预设（名字 + RGB）
-pub static ACCENTS: &[(&str, (u8, u8, u8))] = &[
-    ("蔚蓝", (0x00, 0x67, 0xC0)),
-    ("青碧", (0x00, 0x8B, 0x8B)),
-    ("翠绿", (0x00, 0x8A, 0x3C)),
-    ("暖橙", (0xC4, 0x5A, 0x00)),
-    ("玫红", (0xC2, 0x39, 0x5C)),
-    ("紫罗兰", (0x6B, 0x4F, 0xC4)),
-];
-
-/// 持久化的取值
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Values {
-    pub bools: HashMap<String, bool>,
-    pub floats: HashMap<String, f32>,
-    pub choices: HashMap<String, usize>,
-    pub texts: HashMap<String, String>,
-    pub page: Page,
-    pub accent: usize,
+fn c(icon: &'static str, header: &'static str, desc: &'static str, ctl: Ctl) -> Card {
+    Card { icon, header, desc, ctl }
 }
 
-impl Default for Values {
-    fn default() -> Self {
-        let mut v = Values {
-            bools: HashMap::new(),
-            floats: HashMap::new(),
-            choices: HashMap::new(),
-            texts: HashMap::new(),
-            page: Page::Display,
-            accent: 0,
-        };
-        // 默认值（第一次启动时）
-        for (k, d) in [
-            ("dark_mode", false),
-            ("night_light", false),
-            ("animations", true),
-            ("muted", false),
-            ("power_saving", false),
-            ("wifi", true),
-            ("bluetooth", false),
-            ("auto_update", true),
-        ] {
-            v.bools.insert(k.into(), d);
-        }
-        for (k, d) in [
-            ("brightness", 0.72),
-            ("scale", 1.0),
-            ("volume", 0.45),
-            ("sleep_after", 15.0),
-            ("font_size", 14.0),
-            ("radius", 8.0),
-        ] {
-            v.floats.insert(k.into(), d);
-        }
-        for (k, d) in [
-            ("resolution", 0usize),
-            ("refresh", 0),
-            ("alert_sound", 0),
-            ("lock_after", 1),
-            ("font_weight", 0),
-            ("theme_mode", 0),
-        ] {
-            v.choices.insert(k.into(), d);
-        }
-        v.texts.insert("proxy".into(), String::new());
-        v
-    }
-}
-
-impl Values {
-    pub fn b(&self, k: &str) -> bool {
-        *self.bools.get(k).unwrap_or(&false)
-    }
-    pub fn f(&self, k: &str) -> f32 {
-        *self.floats.get(k).unwrap_or(&0.0)
-    }
-    pub fn c(&self, k: &str) -> usize {
-        *self.choices.get(k).unwrap_or(&0)
-    }
-    pub fn t(&self, k: &str) -> &str {
-        self.texts.get(k).map(|s| s.as_str()).unwrap_or("")
-    }
-
-    pub fn set_b(&mut self, k: &str, v: bool) {
-        self.bools.insert(k.into(), v);
-    }
-    pub fn set_f(&mut self, k: &str, v: f32) {
-        self.floats.insert(k.into(), v);
-    }
-    pub fn set_c(&mut self, k: &str, v: usize) {
-        self.choices.insert(k.into(), v);
-    }
-}
-
-/// 每一页的卡片内容。
-///
-/// 这里刻意把文案写成「像真设置项」的样子：标题 + 一句说明 + 右侧控件，
-/// 和 ClassIsland 那套 SettingsExpander 的信息层级一致（图标 / 标题 /
-/// 描述 / 右侧控件），但布局和控件都是我们自己用 Iced 画的。
 pub fn sections(page: Page) -> Vec<Section> {
     match page {
-        Page::Display => vec![
+        Page::General => vec![
             Section {
-                title: "屏幕",
+                title: "启动",
+                icon: "\u{e342}",
                 cards: vec![
-                    Card { icon: "亮", title: "亮度", desc: "调节屏幕背光强度。", ctl: Ctl::Slider { key: "brightness", min: 0.0, max: 1.0, step: 0.01, unit: "" } },
-                    Card { icon: "夜", title: "夜间模式", desc: "降低蓝光，适合夜间使用。", ctl: Ctl::Toggle("night_light") },
-                    Card { icon: "分", title: "分辨率", desc: "更改屏幕显示分辨率。", ctl: Ctl::Choice { key: "resolution", options: &["1024 × 768", "1280 × 720", "1440 × 900", "1920 × 1080"] } },
-                    Card { icon: "缩", title: "显示缩放", desc: "放大界面元素，适合高分屏。", ctl: Ctl::Slider { key: "scale", min: 0.75, max: 2.0, step: 0.05, unit: "×" } },
+                    c("\u{eea1}", "启动后进入", "系统初始化完成后直接进入的环境。命令行最省内存，桌面上才有窗口。", Ctl::Combo { key: "start_mode", opts: &["桌面", "命令行", "上次会话"], width: 120.0 }),
+                    c("\u{e7c3}", "显示内核日志", "把内核初始化的每一行都打在屏幕上，排查启动问题时打开。", Ctl::Switch("boot_log")),
+                    c("\u{e8ab}", "开机自检", "启动时检查内存、virtio 磁盘和 USB 控制器，关掉大约能省 0.3 秒。", Ctl::Switch("selftest")),
+                    c("\u{e7b3}", "出错时的处理", "内核 panic 或严重错误之后的动作。", Ctl::Combo { key: "crash_mode", opts: &["停在错误屏", "自动重启", "关机"], width: 135.0 }),
                 ],
             },
             Section {
-                title: "外观",
+                title: "会话",
+                icon: "\u{e8a9}",
                 cards: vec![
-                    Card { icon: "率", title: "刷新率", desc: "屏幕每秒重绘的次数。", ctl: Ctl::Choice { key: "refresh", options: &["60 Hz", "75 Hz", "90 Hz", "120 Hz"] } },
-                    Card { icon: "动", title: "动画效果", desc: "关闭后界面切换不再有过渡动画。", ctl: Ctl::Toggle("animations") },
+                    c("\u{e6b7}", "自动挂载 /mnt", "启动时把 ext2 磁盘挂到 /mnt，程序和数据都放在这里。", Ctl::Switch("auto_mount")),
+                    c("\u{f485}", "恢复上次的窗口", "重新进入桌面时，把上次开着的终端和浏览器窗口再开一遍。", Ctl::Switch("restore_windows")),
+                    c("\u{e5c1}", "默认输入法", "装载哪一种输入方式。拼音靠 Ctrl+Space 切换中英文。", Ctl::Combo { key: "ime", opts: &["英文直输", "拼音（Ctrl+Space）"], width: 168.0 }),
                 ],
             },
         ],
-        Page::Sound => vec![Section {
-            title: "输出",
-            cards: vec![
-                Card { icon: "音", title: "音量", desc: "系统主音量。", ctl: Ctl::Slider { key: "volume", min: 0.0, max: 1.0, step: 0.01, unit: "" } },
-                Card { icon: "静", title: "静音", desc: "临时关闭所有声音输出。", ctl: Ctl::Toggle("muted") },
-                Card { icon: "铃", title: "提示音", desc: "通知和操作反馈的声音。", ctl: Ctl::Choice { key: "alert_sound", options: &["清脆", "柔和", "木质", "关闭"] } },
-            ],
-        }],
-        Page::Power => vec![Section {
-            title: "电源",
-            cards: vec![
-                Card { icon: "电", title: "省电模式", desc: "降低性能、限制后台任务以延长续航。", ctl: Ctl::Toggle("power_saving") },
-                Card { icon: "眠", title: "自动休眠", desc: "无操作多久之后进入休眠。", ctl: Ctl::Slider { key: "sleep_after", min: 1.0, max: 60.0, step: 1.0, unit: " 分钟" } },
-                Card { icon: "锁", title: "自动锁屏", desc: "休眠后是否需要密码解锁。", ctl: Ctl::Choice { key: "lock_after", options: &["不锁屏", "锁屏", "锁屏并断开网络"] } },
-            ],
-        }],
-        Page::Theme => vec![
+        Page::Display => vec![
             Section {
-                title: "外观",
+                title: "屏幕",
+                icon: "\u{e7f8}",
                 cards: vec![
-                    Card { icon: "式", title: "颜色模式", desc: "浅色、深色，或跟随环境光。", ctl: Ctl::Choice { key: "theme_mode", options: &["浅色", "深色", "跟随系统"] } },
-                    Card { icon: "色", title: "强调色", desc: "按钮、开关和选中项使用的颜色。", ctl: Ctl::Accent },
-                    Card { icon: "圆", title: "圆角", desc: "卡片和控件的圆角大小。", ctl: Ctl::Slider { key: "radius", min: 0.0, max: 20.0, step: 1.0, unit: " px" } },
+                    c("\u{e7f8}", "分辨率", "帧缓冲的尺寸。切成显卡不支持的尺寸会自动退回 1024 × 768。", Ctl::Combo { key: "resolution", opts: &["1024 × 768", "1280 × 720", "800 × 600"], width: 135.0 }),
+                    c("\u{e790}", "颜色深度", "每个像素占多少位。16 位省一点显存，但渐变会有断层。", Ctl::Combo { key: "bpp", opts: &["32 位（真彩）", "24 位", "16 位（高彩）"], width: 150.0 }),
+                    c("\u{e7c4}", "界面缩放", "整体放大界面元素，小屏幕上更好点。", Ctl::Slider { key: "ui_scale", min: 0.75, max: 1.5, unit: "×" }),
+                    c("\u{e916}", "光标大小", "鼠标指针的边长，触控板上小一点更精确。", Ctl::Slider { key: "cursor_size", min: 8.0, max: 24.0, unit: "像素" }),
+                ],
+            },
+            Section {
+                title: "效果",
+                icon: "\u{edc1}",
+                cards: vec![
+                    c("\u{edc1}", "界面动画", "窗口打开、页面切换时的过渡动画。", Ctl::Switch("anim")),
+                    c("\u{e5e3}", "减弱动效", "去掉闪烁和快速位移，长时间盯着屏幕时舒服一些。", Ctl::Switch("reduce_motion")),
+                ],
+            },
+        ],
+        Page::Appearance => vec![
+            Section {
+                title: "主题",
+                icon: "\u{e5cb}",
+                cards: vec![
+                    c("\u{e5cb}", "颜色模式", "窗口和卡片的明暗。跟随系统时按壁纸亮度决定。", Ctl::Combo { key: "theme", opts: &["跟随系统", "明亮", "暗色"], width: 135.0 }),
+                    c("\u{e790}", "强调色", "按钮、开关、选中项和导航强调条使用的颜色。", Ctl::Accent),
+                    c("\u{eba8}", "圆角半径", "卡片、按钮和下拉菜单的圆角大小。", Ctl::Slider { key: "radius", min: 0.0, max: 16.0, unit: "像素" }),
                 ],
             },
             Section {
                 title: "桌面",
+                icon: "\u{efbf}",
                 cards: vec![
-                    Card { icon: "壁", title: "壁纸", desc: "更换桌面背景。", ctl: Ctl::Button("选择图片…") },
-                    Card { icon: "分", title: "任务栏位置", desc: "底栏还是顶栏。", ctl: Ctl::Choice { key: "resolution", options: &["底部", "顶部", "左侧"] } },
+                    c("\u{e70f}", "背景不透明度", "桌面底色的不透明程度，0 就是纯色。", Ctl::Slider { key: "bg_alpha", min: 0.0, max: 1.0, unit: "" }),
                 ],
             },
         ],
-        Page::Typography => vec![Section {
-            title: "字体",
+        Page::Terminal => vec![
+            Section {
+                title: "文字",
+                icon: "\u{e5c1}",
+                cards: vec![
+                    c("\u{e7f4}", "字号", "终端字符的高度。", Ctl::Slider { key: "font_size", min: 10.0, max: 24.0, unit: "像素" }),
+                    c("\u{e7c4}", "行高", "行与行之间的垂直距离，按字号倍数算。", Ctl::Slider { key: "line_height", min: 1.0, max: 2.0, unit: "×" }),
+                    c("\u{e823}", "字体", "终端字符用的字体。等宽字体才能把表格对齐。", Ctl::Combo { key: "term_font", opts: &["WJZ 等宽", "系统等宽", "宋体点阵"], width: 135.0 }),
+                ],
+            },
+            Section {
+                title: "行为",
+                icon: "\u{e8f1}",
+                cards: vec![
+                    c("\u{f465}", "配色方案", "前景、背景和 ANSI 十六色的整套配色。", Ctl::Combo { key: "term_scheme", opts: &["WJZ 暗色", "明亮", "高对比", "琥珀"], width: 135.0 }),
+                    c("\u{e5c1}", "光标样式", "光标在字符位置上的形状。", Ctl::Combo { key: "cursor_style", opts: &["方块", "竖线", "下划线"], width: 120.0 }),
+                    c("\u{e916}", "光标闪烁", "不闪烁时更稳，截图不会有半格。", Ctl::Switch("cursor_blink")),
+                    c("\u{e7c4}", "Tab 宽度", "制表符显示成几个空格。", Ctl::Combo { key: "tab_width", opts: &["2 空格", "4 空格", "8 空格"], width: 120.0 }),
+                ],
+            },
+            Section {
+                title: "历史",
+                icon: "\u{e8b7}",
+                cards: vec![
+                    c("\u{e74d}", "命令历史条数", "上下方向键能翻回多少条命令。", Ctl::Slider { key: "hist", min: 100.0, max: 2000.0, unit: "条" }),
+                    c("\u{e71b}", "滚动缓冲", "往上滚多远还能看到输出。吃的是内存。", Ctl::Slider { key: "scrollback", min: 200.0, max: 2000.0, unit: "行" }),
+                ],
+            },
+        ],
+        Page::Window => vec![Section {
+            title: "窗口",
+            icon: "\u{f485}",
             cards: vec![
-                Card { icon: "字", title: "字号", desc: "界面文字的基准大小。", ctl: Ctl::Slider { key: "font_size", min: 10.0, max: 24.0, step: 1.0, unit: " px" } },
-                Card { icon: "重", title: "字重", desc: "正文的笔画粗细。", ctl: Ctl::Choice { key: "font_weight", options: &["常规", "中等", "半粗"] } },
-                Card { icon: "字", title: "当前字体", desc: "系统默认使用「思源黑体」，缺字时自动回退。", ctl: Ctl::Value("Source Han Sans SC") },
+                c("\u{e7f4}", "窗口样式", "标题栏和边框的画法。", Ctl::Combo { key: "win_style", opts: &["直角", "圆角", "无边框"], width: 120.0 }),
+                c("\u{e840}", "窗口置顶", "让当前窗口始终压在别的窗口上面。", Ctl::Switch("topmost")),
+                c("\u{e740}", "平铺吸附", "拖到屏幕边缘时自动贴边、分屏。", Ctl::Switch("snap")),
+                c("\u{e7c4}", "双击标题栏", "双击标题栏时的动作。", Ctl::Combo { key: "dblclick", opts: &["最大化", "最小化", "关闭", "无动作"], width: 120.0 }),
             ],
         }],
-        Page::Network => vec![Section {
-            title: "连接",
-            cards: vec![
-                Card { icon: "网", title: "Wi-Fi", desc: "无线网络开关。", ctl: Ctl::Toggle("wifi") },
-                Card { icon: "蓝", title: "蓝牙", desc: "蓝牙开关。", ctl: Ctl::Toggle("bluetooth") },
-                Card { icon: "连", title: "当前网络", desc: "已连接的网络名称。", ctl: Ctl::Value("wjzos-guest") },
-                Card { icon: "代", title: "代理", desc: "HTTP 代理地址，留空表示不使用。", ctl: Ctl::Value("未设置") },
-            ],
-        }],
-        Page::About => vec![Section {
-            title: "设备",
-            cards: vec![
-                Card { icon: "版", title: "系统版本", desc: "WJZOS 0.1.3 (x86_64)", ctl: Ctl::Value("稳定版") },
-                Card { icon: "核", title: "内核", desc: "WJZKernel 微内核", ctl: Ctl::Value("Multiboot2") },
-                Card { icon: "分", title: "内存", desc: "已安装的物理内存", ctl: Ctl::Value("2046 MB") },
-            ],
-        }, Section {
-            title: "更新",
-            cards: vec![
-                Card { icon: "更", title: "自动检查更新", desc: "有新版本时在通知中心提醒。", ctl: Ctl::Toggle("auto_update") },
-                Card { icon: "检", title: "检查更新", desc: "立即检查是否有新版本。", ctl: Ctl::Button("检查") },
-            ],
-        }],
-    }
-}
-
-/// 左侧导航里当前选中的页标题（内容区顶部用）
-pub fn page_title(page: Page) -> (&'static str, &'static str) {
-    match page {
-        Page::Display => ("显示", "亮度、分辨率与缩放"),
-        Page::Sound => ("声音", "输出音量、静音与提示音"),
-        Page::Power => ("电源", "省电、休眠与锁屏"),
-        Page::Theme => ("主题与颜色", "颜色模式、强调色与圆角"),
-        Page::Typography => ("字体", "字号与字重"),
-        Page::Network => ("网络", "Wi-Fi、蓝牙与代理"),
-        Page::About => ("关于本机", "版本、内核与更新"),
+        Page::Network => vec![
+            Section {
+                title: "接口",
+                icon: "\u{e71b}",
+                cards: vec![
+                    c("\u{e710}", "网卡", "QEMU / UTM 默认给的虚拟网卡。", Ctl::Value("e1000 · 已连接")),
+                    c("\u{e768}", "自动获取地址", "用 DHCP 拿 IP；关掉后用下面填的静态地址。", Ctl::Switch("dhcp")),
+                    c("\u{e711}", "静态地址", "关掉 DHCP 之后用的地址。", Ctl::Value("10.0.2.15 / 24")),
+                    c("\u{e8a1}", "DNS", "域名解析服务器。", Ctl::Combo { key: "dns", opts: &["自动（跟随 DHCP）", "1.1.1.1", "223.5.5.5", "114.114.114.114"], width: 168.0 }),
+                ],
+            },
+            Section {
+                title: "代理",
+                icon: "\u{eab0}",
+                cards: vec![
+                    c("\u{eab0}", "HTTP 代理", "留空表示不使用。只影响浏览器和 pkg 下载。", Ctl::Value("未设置")),
+                ],
+            },
+        ],
+        Page::Storage => vec![
+            Section {
+                title: "磁盘",
+                icon: "\u{e6b7}",
+                cards: vec![
+                    c("\u{e6b7}", "块设备", "启动时由 virtio-blk 驱动挂上来的磁盘。", Ctl::Value("virtio-blk · 8192 KB")),
+                    c("\u{e74d}", "文件系统", "/mnt 挂载的 ext2 卷，可读可写。", Ctl::Value("ext2")),
+                    c("\u{e8b7}", "挂载点", "程序和用户数据的位置。", Ctl::Value("/mnt")),
+                ],
+            },
+            Section {
+                title: "维护",
+                icon: "\u{e74d}",
+                cards: vec![
+                    c("\u{e7b8}", "应用目录", "pkg 装进来的 ELF 都在这里。", Ctl::Value("/mnt/apps")),
+                    c("\u{e74d}", "临时目录", "内核和应用写临时文件的地方。", Ctl::Value("/tmp")),
+                ],
+            },
+        ],
+        Page::Packages => vec![
+            Section {
+                title: "仓库",
+                icon: "\u{e071}",
+                cards: vec![
+                    c("\u{e8fd}", "软件源", "包索引从哪读。内置索引随 initrd 一起发布。", Ctl::Combo { key: "repo", opts: &["内置索引", "本地目录", "网络镜像"], width: 135.0 }),
+                    c("\u{e8ab}", "安装前校验", "装之前逐字节比对大小，不通过就不写盘。", Ctl::Switch("verify")),
+                    c("\u{e7b8}", "安装目录", "包里解出来的 ELF 落在哪。", Ctl::Value("/mnt/apps")),
+                ],
+            },
+            Section {
+                title: "操作",
+                icon: "\u{e768}",
+                cards: vec![
+                    c("\u{e8fd}", "安装命令", "在终端里执行，不用点按钮。", Ctl::Value("pkg install <名字>")),
+                    c("\u{e74d}", "卸载命令", "删掉装进来的文件并更新索引。", Ctl::Value("pkg remove <名字>")),
+                ],
+            },
+        ],
+        Page::Input => vec![
+            Section {
+                title: "键盘",
+                icon: "\u{e342}",
+                cards: vec![
+                    c("\u{e823}", "键盘布局", "按哪个地区的键位解释扫描码。", Ctl::Combo { key: "layout", opts: &["US 101", "UK", "德语"], width: 120.0 }),
+                    c("\u{e916}", "重复延迟", "按住不放多久开始连发。", Ctl::Combo { key: "repeat_delay", opts: &["短（250 ms）", "中（500 ms）", "长（750 ms）"], width: 150.0 }),
+                    c("\u{e767}", "重复速率", "连发时每秒出多少个字符。", Ctl::Combo { key: "repeat_rate", opts: &["慢", "中", "快"], width: 100.0 }),
+                ],
+            },
+            Section {
+                title: "指针",
+                icon: "\u{e5c1}",
+                cards: vec![
+                    c("\u{e7f4}", "指针速度", "相对鼠标的移动倍率。绝对坐标设备不受影响。", Ctl::Slider { key: "pointer_speed", min: 0.5, max: 2.0, unit: "×" }),
+                    c("\u{e5c1}", "触控（绝对坐标）", "usb-tablet / 触控屏按 HID 报告描述符里的绝对坐标定位。关掉就只认相对鼠标。", Ctl::Switch("touch_abs")),
+                ],
+            },
+        ],
+        Page::About => vec![
+            Section {
+                title: "系统",
+                icon: "\u{e9e4}",
+                cards: vec![
+                    c("\u{e946}", "版本", "当前安装的 WJZOS 版本。", Ctl::Value("WJZOS 0.1.3")),
+                    c("\u{e71b}", "内核", "启动时加载的内核与引导协议。", Ctl::Value("WJZKernel · Multiboot2")),
+                    c("\u{e6b7}", "内存", "启动时自检到的物理内存。", Ctl::Value("2048 MB")),
+                    c("\u{e7f8}", "显示", "帧缓冲的尺寸和色深。", Ctl::Value("1024 × 768 · 32 bpp")),
+                ],
+            },
+            Section {
+                title: "项目",
+                icon: "\u{e71b}",
+                cards: vec![
+                    c("\u{eab0}", "源码仓库", "项目地址。", Ctl::Value("github.com/The-WJZ/wjzos")),
+                    c("\u{e895}", "许可", "本项目使用的开源许可。", Ctl::Value("MIT")),
+                    c("\u{e9e4}", "设置配置文件", "改一项就写进去一次。", Ctl::Value(r"%APPDATA%\WJZOS\settings.json")),
+                ],
+            },
+        ],
     }
 }

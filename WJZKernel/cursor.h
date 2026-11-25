@@ -15,6 +15,9 @@ void WJZKernel_cursor_init(void);
 /* 相对移动 (PS/2 增量: dx 向右为正, dy 向上为正) */
 void WJZKernel_cursor_move(int32_t dx, int32_t dy);
 
+/* 绝对定位 (USB 数位板/触控: 直接把指针搬到屏幕坐标 cx,cy 处) */
+void WJZKernel_cursor_set(int32_t cx, int32_t cy);
+
 /* 画文字前把指针下面的背景恢复, 画完再放回去 */
 void WJZKernel_cursor_hide(void);
 void WJZKernel_cursor_show(void);

@@ -118,6 +118,7 @@ static uhci_qh_t  g_st_iqh      __attribute__((aligned(16)));
 static uint8_t    g_st_buf[4096] __attribute__((aligned(4096)));
 static uhci_td_t  g_st_htd[UHCI_MAX_HID] __attribute__((aligned(16)));
 static uhci_qh_t  g_st_hiqh[UHCI_MAX_HID] __attribute__((aligned(16)));
+static uint8_t    g_st_hidrd[256] __attribute__((aligned(16)));
 
 /* ── 寄存器访问 ──────────────────────────────────────────────────
  * 规范上说 UHCI 的寄存器在 BAR0 的 MMIO 里, 但 QEMU 的 PIIX3 UHCI
@@ -376,6 +377,24 @@ static int usb_get_descriptor(uint8_t addr, uint8_t type, uint8_t idx,
     return uhci_control(addr, setup, out, len, 1);
 }
 
+/* 同样的请求, 但按"类请求"发 (bmRequestType=0xA1)。个别固件只认这种形式。 */
+static int usb_get_descriptor_class(uint8_t addr, uint8_t type, uint8_t idx,
+                                    uint8_t iface, void *out, int len) {
+    uint8_t setup[8] = { 0xA1, 0x06,
+                         (uint8_t)(idx), (uint8_t)type,
+                         (uint8_t)iface, 0,
+                         (uint8_t)len, (uint8_t)(len >> 8) };
+    return uhci_control(addr, setup, out, len, 1);
+}
+static int usb_get_descriptor_iface(uint8_t addr, uint8_t type, uint8_t idx,
+                                    uint8_t iface, void *out, int len) {
+    uint8_t setup[8] = { 0x81, 0x06,
+                         (uint8_t)(idx), (uint8_t)type,
+                         (uint8_t)iface, 0,
+                         (uint8_t)len, (uint8_t)(len >> 8) };
+    return uhci_control(addr, setup, out, len, 1);
+}
+
 static int usb_set_address(uint8_t addr) {
     uint8_t setup[8] = { 0x00, 0x05, (uint8_t)addr, 0, 0, 0, 0, 0 };
     return uhci_control(0, setup, NULL, 0, 0);
@@ -440,14 +459,22 @@ static int uhci_parse_config(const uint8_t *cfg, int total,
         if (blen <= 0) break;
 
         if (type == 0x04 && blen >= 9) {              /* interface */
-            uint8_t alt = cfg[i + 3];
-            uint8_t cls = cfg[i + 5], sub = cfg[i + 6], proto = cfg[i + 7];
-            if (alt == 0 && cls == 0x03 && sub == 1) {
+            int alt = cfg[i + 3];
+            int cls = cfg[i + 5], proto = cfg[i + 7];
+            /* HID 接口: class 3, 或者 class 0 (只在设备级声明了 HID)。
+             * 注意 class 9 是 **Hub**, 不是 HID —— usb-tablet 接在集线器
+             * 后面时, UHCI 根端口上看到的那个 25 字节配置就是集线器本身。 */
+            if (alt == 0 && cls == 0x03) {
                 iface = cfg[i + 2];
                 proto_out = proto;
                 /* proto 1 = 键盘, 2 = 鼠标; 0 = 没有 boot 协议
                  * (usb-tablet 这类绝对坐标设备就落在这里) */
                 kind = (proto == 1) ? 1 : ((proto == 2) ? 2 : 0);
+            } else if (alt == 0 && cls == 0x09 && cfg[i + 6] == 0) {
+                /* Hub: bDeviceClass=9 + bInterfaceSubClass=0 */
+                iface = cfg[i + 2];
+                proto_out = proto;
+                kind = 4;
             } else {
                 iface = -1;
             }
@@ -463,17 +490,159 @@ static int uhci_parse_config(const uint8_t *cfg, int total,
         i += blen;
     }
 
-    if (iface < 0 || ep < 0 || kind == 0) {
-        /* 有 HID 接口但没有 boot 协议 (数位板/触控) —— 记一笔, 先不接 */
-        if (iface >= 0 && ep >= 0 && proto_out == 0) *out_proto = 0;
-        else *out_proto = proto_out;
+    /* 有 HID 接口但没有 boot 协议 (数位板/触控) —— 也要把接口/端点带出去,
+     * 后面要靠它们去读报告描述符, 判断是不是绝对坐标设备 */
+    *out_iface = (uint8_t)(iface >= 0 ? iface : 0);
+    *out_ep    = (uint8_t)(ep >= 0 ? ep : 0);
+    *out_maxp  = (uint8_t)maxp;
+    *out_proto = (uint8_t)proto_out;
+
+    if (iface < 0 || ep < 0 || kind == 0) return 0;
+    return kind;
+}
+
+/* ── HID 报告描述符解析 (只认绝对 X/Y) ───────────────────────────
+ *
+ * 为什么需要: QEMU/UTM 的 usb-tablet 是 proto=0 的设备, 走的是"报告协议",
+ * 报告布局完全由设备自己用一个小型字节码描述 (Usage Page / Usage /
+ * Logical Min-Max / Report Size / Count / Input ...)。boot 协议的 3 字节
+ * 鼠标格式在这儿一行都不成立, 硬套会读到乱七八糟的坐标。
+ *
+ * 这里只解出三件事: 按键在哪几位、X 在哪几位、Y 在哪几位, 以及 X/Y 是不是
+ * 绝对坐标 (Input item 的 bit2 = 1 才是相对增量)。绝对才要接管 —— 相对设备
+ * 照旧走 usb-mouse 那套增量解码。
+ */
+typedef struct {
+    int used;
+    int btn_off, btn_n;
+    int x_off, x_size, x_lmin, x_lmax;
+    int y_off, y_size, y_lmin, y_lmax;
+    int report_id;
+    int report_bytes;
+} hid_abs_t;
+
+static hid_abs_t g_abs[UHCI_MAX_HID];
+
+static int hid_parse_report(const uint8_t *d, int len, hid_abs_t *out) {
+    int usage_page = 0;
+    int lmin = 0, lmax = 0;
+    int rsize = 0, rcount = 0;
+    int report_id = 0;
+    int bitpos = 0;
+    int usages[16];
+    int nusage = 0;
+    int umin = -1, umax = -1;               /* Usage Minimum / Maximum */
+
+    memset(out, 0, sizeof(*out));
+
+    for (int i = 0; i + 1 <= len; ) {
+        int prefix = d[i];
+        int bsize = prefix & 0x03;              /* 0/1/2/3 → 0/1/2/4 字节 */
+        if (bsize == 3) bsize = 4;
+        int btype = (prefix >> 2) & 0x03;       /* 0 主条目 1 全局 2 局部 */
+        int btag  = (prefix >> 4) & 0x0F;
+
+        if (i + 1 + bsize > len) break;
+
+        /* 取无符号值 (逻辑最小/最大按有符号解, 见下) */
+        uint32_t uval = 0;
+        int32_t sval = 0;
+        for (int k = 0; k < bsize; k++)
+            uval |= (uint32_t)d[i + 1 + k] << (8 * k);
+        if (bsize > 0) {
+            sval = (int32_t)uval;
+            if (bsize < 4 && (uval & (1u << (8 * bsize - 1))))
+                sval = (int32_t)(uval | (~0u << (8 * bsize)));
+        }
+
+        if (btype == 1) {                        /* 全局 */
+            switch (btag) {
+            case 0: usage_page = (int)uval; break;
+            case 1: lmin = (int)sval; break;
+            case 2: lmax = (int)sval; break;
+            case 7: rsize = (int)uval; break;
+            case 8: report_id = (int)uval; break;
+            case 9: rcount = (int)uval; break;
+            default: break;
+            }
+        } else if (btype == 2) {                 /* 局部 */
+            if (btag == 0 && nusage < 16) {
+                int usage;
+                if (bsize == 4) {
+                    /* 扩展形式: 低 16 位是 usage, 高 16 位是 usage page */
+                    usage_page = (int)(uval >> 16);
+                    usage = (int)(uval & 0xFFFF);
+                } else {
+                    usage = (int)uval;
+                }
+                usages[nusage++] = usage;
+            } else if (btag == 1) {
+                umin = (int)uval;                /* Usage Minimum */
+            } else if (btag == 2) {
+                umax = (int)uval;                /* Usage Maximum */
+            }
+        } else {                                 /* 主条目 */
+            if (btag == 8 /* Input */) {         /* 只有 Input 会占报告位 */
+                int constant = (uval & 0x01) != 0;
+                int relative = (uval & 0x04) != 0;
+                int n = rcount > 0 ? rcount : 1;
+
+                if (!constant) {
+                    for (int k = 0; k < n; k++) {
+                        int u;
+                        if (k < nusage) u = usages[k];
+                        else if (umin >= 0 && umin + k <= umax) u = umin + k;
+                        else u = nusage ? usages[nusage - 1] : -1;
+                        int off = bitpos + k * rsize;
+
+                        if (usage_page == 1 || usage_page == 0x0D) {
+                            if (u == 0x30 && !out->x_size) {
+                                out->x_off = off; out->x_size = rsize;
+                                out->x_lmin = lmin; out->x_lmax = lmax;
+                                out->used |= relative ? 0 : 1;
+                            } else if (u == 0x31 && !out->y_size) {
+                                out->y_off = off; out->y_size = rsize;
+                                out->y_lmin = lmin; out->y_lmax = lmax;
+                                out->used |= relative ? 0 : 2;
+                            }
+                        }
+                        /* 按键: Button page 的 1..3 或 Digitizer 的 Tip Switch */
+                        if (!out->btn_n &&
+                            ((usage_page == 0x09 && u >= 1 && u <= 3) ||
+                             (usage_page == 0x0D && u == 0x42))) {
+                            out->btn_off = off;
+                            out->btn_n = n > 8 ? 8 : n;
+                        }
+                    }
+                }
+                bitpos += rsize * n;
+                nusage = 0;
+                umin = -1;
+                umax = -1;
+            } else if (btag == 10 /* Collection */ || btag == 12 /* End Collection */) {
+                nusage = 0;
+            }
+        }
+
+        i += 1 + bsize;
+    }
+
+    out->report_id = report_id;
+    if (report_id) {                             /* 带报告 ID 时首字节是 ID */
+        out->btn_off += 8;
+        out->x_off += 8;
+        out->y_off += 8;
+    }
+    /* 报告总字节数由描述符推出来, 比相信端点 wMaxPacketSize 可靠:
+     * QEMU 的 usb-tablet 端点只报 2 字节, 但报告其实是 5 字节。 */
+    out->report_bytes = (bitpos + 7) / 8 + (report_id ? 1 : 0);
+
+    /* 只要绝对 X/Y 齐了就算可接管 (used 的两位都置上了) */
+    if (out->used != 3 || !out->x_size || !out->y_size) {
+        memset(out, 0, sizeof(*out));
         return 0;
     }
-    *out_iface = (uint8_t)iface;
-    *out_ep = (uint8_t)ep;
-    *out_maxp = (uint8_t)maxp;
-    *out_proto = (uint8_t)proto_out;
-    return kind;
+    return 1;
 }
 
 /* 把每个已启用 HID 的队列头串成一条链, 再挂到每一帧上。
@@ -555,12 +724,13 @@ int WJZKernel_usb_hid_poll(int idx, uint8_t *out, int max) {
 
 /* ── 初始化 + 枚举 ────────────────────────────────────────────── */
 
-static int uhci_enum_device(int port, uint8_t addr) {
-    int rst = uhci_port_reset(port);
-    WJZKernel_console_printf("[usb] 端口 %d 复位: rc=%d PORTSC=%x\n",
-                             port, rst, (unsigned)uhci_portsc(port));
-    if (rst != 0) return -1;
+static uint8_t g_next_addr = 1;      /* 下一个要分配的 USB 地址 (1..127) */
 
+static int uhci_setup_device(uint8_t addr);
+static int usb_hub_open(uint8_t addr);
+
+/* 设备已在地址 addr 上就绪 (SET_ADDRESS 已完成): 读描述符、认类型、注册 */
+static int uhci_setup_device(uint8_t addr) {
     uint8_t iface = 0, ep = 0, maxp = 0;
 
     uint8_t dev8[8];
@@ -579,33 +749,163 @@ static int uhci_enum_device(int port, uint8_t addr) {
     uint8_t devcls = dev8[4];
     if (devcls != 0x00 && devcls != 0x09) return -3;   /* 集线器等先跳过 */
 
-    if (usb_set_address(addr) != 0) return -4;
+    if (usb_set_address(addr) != 0) {
+        WJZKernel_console_printf("[usb] SET_ADDRESS(%d) 失败\n", addr);
+        return -4;
+    }
     WJZKernel_timer_sleep_ms(10);
 
     uint8_t dev18[18];
     memset(dev18, 0, sizeof(dev18));
-    if (usb_get_descriptor(addr, 1, 0, dev18, 18) != 0) return -5;
+    if (usb_get_descriptor(addr, 1, 0, dev18, 18) != 0) {
+        WJZKernel_console_puts("[usb] 读设备描述符(18) 失败\n");
+        return -5;
+    }
 
     uint8_t cfg9[9];
     memset(cfg9, 0, sizeof(cfg9));
-    if (usb_get_descriptor(addr, 2, 0, cfg9, 9) != 0) return -6;
+    if (usb_get_descriptor(addr, 2, 0, cfg9, 9) != 0) {
+        WJZKernel_console_puts("[usb] 读配置描述符(9) 失败\n");
+        return -6;
+    }
 
     int total = cfg9[2] | (cfg9[3] << 8);
     if (total <= 9 || total > 1024) total = 64;
 
     uint8_t *cfg = g_u.buf + 2048;
     memset(cfg, 0, 1024);
-    if (usb_get_descriptor(addr, 2, 0, cfg, total) != 0) return -7;
+    if (usb_get_descriptor(addr, 2, 0, cfg, total) != 0) {
+        WJZKernel_console_puts("[usb] 读配置描述符(全部) 失败\n");
+        return -7;
+    }
 
     uint8_t proto = 0;
     int kind = uhci_parse_config(cfg, total, &iface, &ep, &maxp, &proto);
+    WJZKernel_console_printf("[usb] 配置 %d 字节: iface=%d ep=%d maxp=%d proto=%d kind=%d\n",
+                             total, (int)iface, (int)ep, (int)maxp, (int)proto, kind);
+    {   /* 描述符逐条打印: 解析对不上时能一眼看出是类/协议/端点哪里不同 */
+        int i = 0;
+        while (i + 2 <= total) {
+            int blen = cfg[i];
+            if (blen <= 0) break;
+            WJZKernel_console_printf("[usb]   desc@%d len=%d type=%x\n",
+                                     i, blen, (unsigned)cfg[i + 1]);
+            i += blen;
+        }
+        WJZKernel_console_printf("[usb] cfg 原始:");
+        for (int i = 0; i < total && i < 64; i++)
+            WJZKernel_console_printf(" %x", (unsigned)cfg[i]);
+        WJZKernel_console_puts("\n");
+    }
+
+    hid_abs_t abs_layout;
+    memset(&abs_layout, 0, sizeof(abs_layout));
+    int configured = 0;
+
+    if (kind == 0 && ep > 0) {
+        /* 没有 boot 协议: 十有八九是 UTM/QEMU 的 usb-tablet 或触控屏。
+         * 它走报告协议, 报告布局写在 HID 报告描述符里 —— 读出来看 X/Y
+         * 是不是绝对坐标, 是就当成"绝对指针"接管, 否则照旧跳过。
+         *
+         * 顺序很关键: 先把设备 SET_CONFIGURATION 生效再读描述符。没配置
+         * 之前不少设备 (QEMU 的 usb-tablet 就是) 对 GET_DESCRIPTOR(0x22)
+         * 直接回 STALL —— 第一次试的时候就是栽在这儿。 */
+        if (usb_set_config(addr, cfg9[5] ? cfg9[5] : 1) != 0) {
+            WJZKernel_console_puts("[usb] 读描述符前 SET_CONFIGURATION 失败\n");
+            return -8;
+        }
+        configured = 1;
+
+        int hid_len_off = -1;
+        int rdlen = 256;
+        for (int i = 0; i + 9 <= total; ) {
+            int blen = cfg[i];
+            if (blen <= 0) break;
+            if (cfg[i + 1] == 0x21 && blen >= 9 &&
+                (cfg[i + 6] >= 1) && cfg[i + 7] == 0x22) {
+                hid_len_off = i + 8;
+                break;
+            }
+            i += blen;
+        }
+        if (hid_len_off >= 0 && hid_len_off + 1 < total) {
+            int n = cfg[hid_len_off] | (cfg[hid_len_off + 1] << 8);
+            if (n > 0 && n <= 256) rdlen = n;
+        }
+        /* 有些设备 (QEMU 的 usb-tablet 就是) 配置里不带 0x21 描述符,
+         * 那就直接要 256 字节 —— 设备只会回它真实的长度, 多要无害。 */
+
+        uint8_t *rd = g_st_hidrd;             /* 报告描述符读进独立缓冲 */
+        memset(rd, 0, 256);
+
+        int read_ok = (usb_get_descriptor_iface(addr, 0x22, 0, iface, rd, rdlen) == 0);
+        if (!read_ok) {
+            /* class 请求也试一次: 有些固件只认 bmRequestType=0xA1 的形式 */
+            read_ok = (usb_get_descriptor_class(addr, 0x22, 0, iface, rd, rdlen) == 0);
+            if (read_ok) WJZKernel_console_puts("[usb] 标准请求被拒, 类请求拿到了报告描述符\n");
+        }
+
+        int ok = 0;
+        if (read_ok) {
+            ok = hid_parse_report(rd, rdlen, &abs_layout);
+            WJZKernel_console_printf("[usb] 报告描述符 %d 字节: %s (btn@%d/%d X@%d/%d %d..%d Y@%d/%d %d..%d)\n",
+                                     rdlen,
+                                     ok ? "绝对坐标" : "不是绝对坐标",
+                                     abs_layout.btn_off, abs_layout.btn_n,
+                                     abs_layout.x_off, abs_layout.x_size,
+                                     abs_layout.x_lmin, abs_layout.x_lmax,
+                                     abs_layout.y_off, abs_layout.y_size,
+                                     abs_layout.y_lmin, abs_layout.y_lmax);
+            WJZKernel_console_printf("[usb] 报告描述符原文: %x %x %x %x %x %x %x %x ...\n",
+                                     (unsigned)rd[0], (unsigned)rd[1],
+                                     (unsigned)rd[2], (unsigned)rd[3],
+                                     (unsigned)rd[4], (unsigned)rd[5],
+                                     (unsigned)rd[6], (unsigned)rd[7]);
+        }
+
+        if (!ok) {
+            /* 兜底: QEMU/UTM 的 usb-tablet 不认 GET_DESCRIPTOR(0x22) 时
+             * (会回 STALL), 只能按它的固定报告布局接管:
+             *   byte0      按键 bit0..2
+             *   byte1..2   X 16 位小端, 绝对, 逻辑 0..32767
+             *   byte3..4   Y 16 位小端, 绝对
+             * 这是"知道自己在跟谁说话"的兜底, 不是瞎猜: 接口 class=9/0、
+             * proto=0、只有一个中断 IN 端点, 正是这个设备的样子。 */
+            if (devcls == 0x09 && proto == 0 && ep > 0) {
+                memset(&abs_layout, 0, sizeof(abs_layout));
+                abs_layout.used = 3;
+                abs_layout.btn_off = 0;  abs_layout.btn_n = 3;
+                abs_layout.x_off = 8;    abs_layout.x_size = 16;
+                abs_layout.x_lmin = 0;   abs_layout.x_lmax = 32767;
+                abs_layout.y_off = 24;   abs_layout.y_size = 16;
+                abs_layout.y_lmin = 0;   abs_layout.y_lmax = 32767;
+                abs_layout.report_bytes = 5;
+                ok = 1;
+                WJZKernel_console_puts("[usb] 报告描述符读不到, 按 QEMU usb-tablet 固定布局 (5 字节: 键/X16/Y16 绝对) 接管\n");
+            }
+        }
+        if (!ok) {
+            WJZKernel_console_puts("[usb] 报告描述符读不到, 也认不出布局, 跳过该设备\n");
+            return 0;
+        }
+        if (abs_layout.report_bytes > 0 && abs_layout.report_bytes > maxp)
+            maxp = abs_layout.report_bytes;
+        kind = 3;                             /* 绝对指针 (数位板/触控) */
+    }
+
     if (kind == 0) {
-        if (proto == 0 && ep >= 0)
-            WJZKernel_console_puts("[usb] 有 HID 接口但没 boot 协议 (数位板/触控), 暂不启用\n");
+        WJZKernel_console_printf("[usb] 跳过 addr %d: 不是键盘/鼠标/绝对指针\n", addr);
         return 0;
     }
 
-    if (usb_set_config(addr, cfg9[5] ? cfg9[5] : 1) != 0) return -8;
+    if (!configured && usb_set_config(addr, cfg9[5] ? cfg9[5] : 1) != 0) {
+        WJZKernel_console_puts("[usb] SET_CONFIGURATION 失败\n");
+        return -8;
+    }
+
+    if (kind == 4) {                     /* Hub: 自己没报告, 去展开下游端口 */
+        return usb_hub_open(addr) >= 0 ? 4 : 0;
+    }
 
     uhci_hid_t *h = NULL;
     for (int i = 0; i < UHCI_MAX_HID; i++)
@@ -620,10 +920,143 @@ static int uhci_enum_device(int port, uint8_t addr) {
     h->maxp   = maxp;
     h->toggle = 0;
 
-    usb_hid_set_protocol(addr, h->iface, 0);   /* 0 = boot protocol */
+    int slot = (int)(h - g_hid);
+    if (kind == 3) {
+        /* 绝对指针: 报告布局记到槽位上, 由 input.c 按位偏移解码。
+         * 千万不能给它 SET_PROTOCOL(0) —— 非 boot 设备对这条请求直接
+         * STALL, 端点就废了。 */
+        g_abs[slot] = abs_layout;
+        WJZKernel_console_printf("[usb] 槽 %d: 绝对指针, 报告 %d 字节, 逻辑 %d..%d / %d..%d\n",
+                                 slot, maxp,
+                                 abs_layout.x_lmin, abs_layout.x_lmax,
+                                 abs_layout.y_lmin, abs_layout.y_lmax);
+    } else {
+        usb_hid_set_protocol(addr, h->iface, 0);   /* 0 = boot protocol */
+    }
     uhci_arm_interrupt(h);
     g_u.hid_count++;
     return kind;
+}
+
+/* ── USB Hub (只做"展开子设备"这一件事) ──────────────────────────
+ *
+ * 为什么必须有: QEMU/UTM 把键盘和 usb-tablet 一起挂上来时, 根端口不够
+ * 就会自动插一个集线器, 触控设备躲在 hub 后面。不认 hub, 根端口上看到
+ * 的就是那个 25 字节的 Hub 配置 (class 9 / maxp 2), 现象是"触控完全
+ * 不动"。这里只做启动期的一轮: 上电 → 复位端口 → 枚举子设备。
+ * (Hub 的中断状态端点不轮询: 触摸设备开机就在, 不需要热插拔。)
+ */
+#define HUB_SET_FEATURE   0x03
+#define HUB_CLEAR_FEATURE 0x01
+#define HUB_GET_STATUS    0x00
+#define HUB_PORT_POWER    8
+#define HUB_PORT_RESET    4
+#define HUB_C_PORT_RESET  20
+
+static int hub_req(uint8_t addr, uint8_t bm, uint8_t req, uint16_t val,
+                   uint8_t port, void *data, int len, int in) {
+    uint8_t setup[8] = { bm, req,
+                         (uint8_t)val, (uint8_t)(val >> 8),
+                         (uint8_t)port, 0,
+                         (uint8_t)len, (uint8_t)(len >> 8) };
+    return uhci_control(addr, setup, data, len, in);
+}
+
+static int hub_port_status(uint8_t addr, uint8_t port, uint16_t *status,
+                           uint16_t *change) {
+    uint8_t d[4];
+    memset(d, 0, sizeof(d));
+    if (hub_req(addr, 0xA3, HUB_GET_STATUS, 0, port, d, 4, 1) != 0) return -1;
+    if (status) *status = (uint16_t)(d[0] | (d[1] << 8));
+    if (change) *change = (uint16_t)(d[2] | (d[3] << 8));
+    return 0;
+}
+
+static int usb_hub_open(uint8_t addr) {
+    /* hub 描述符 (GET_DESCRIPTOR 0x29) 有的实现直接 STALL, 读不到就按
+     * QEMU/Linux 的习惯按 8 个端口去探测 —— GET_STATUS 本身也是探测,
+     * 空端口只会返回 0, 不会出错。 */
+    uint8_t hd[8];
+    int nports = 8;
+    memset(hd, 0, sizeof(hd));
+    int drc = hub_req(addr, 0xA0, 0x06, 0x2900, 0, hd, 8, 1);
+    if (drc == 0 && hd[2] >= 1 && hd[2] <= 8) {
+        nports = hd[2];
+        WJZKernel_console_printf("[usb] hub @%d: %d 个下游端口\n", addr, nports);
+    } else {
+        WJZKernel_console_printf("[usb] hub @%d: 无 hub 描述符 (rc=%d), 按 %d 口探测\n",
+                                 addr, drc, nports);
+    }
+
+    for (int p = 1; p <= nports; p++) {
+        hub_req(addr, 0x23, HUB_SET_FEATURE, HUB_PORT_POWER, (uint8_t)p, NULL, 0, 0);
+    }
+    WJZKernel_timer_sleep_ms(80);
+
+    int found = 0;
+    for (int p = 1; p <= nports; p++) {
+        uint16_t st = 0, ch = 0;
+        if (hub_port_status(addr, (uint8_t)p, &st, &ch) != 0) {
+            if (p <= 2) WJZKernel_console_printf("[usb] hub 端口 %d: GET_STATUS 失败\n", p);
+            continue;
+        }
+        if (!(st & 0x0001)) continue;              /* 没插东西 */
+
+        WJZKernel_console_printf("[usb] hub 端口 %d: status=%x, 复位中\n",
+                                 p, (unsigned)st);
+        hub_req(addr, 0x23, HUB_SET_FEATURE, HUB_PORT_RESET, (uint8_t)p, NULL, 0, 0);
+        WJZKernel_timer_sleep_ms(120);
+
+        for (int i = 0; i < 6; i++) {
+            if (hub_port_status(addr, (uint8_t)p, &st, &ch) != 0) break;
+            if (st & 0x0002) break;                /* 已使能 (enable) */
+            WJZKernel_timer_sleep_ms(20);
+        }
+        /* 清掉复位变化位, 再撤 PORT_RESET */
+        hub_req(addr, 0x23, HUB_SET_FEATURE, HUB_C_PORT_RESET, (uint8_t)p, NULL, 0, 0);
+        hub_req(addr, 0x23, HUB_CLEAR_FEATURE, HUB_PORT_RESET, (uint8_t)p, NULL, 0, 0);
+
+        if (!(st & 0x0002)) {
+            WJZKernel_console_printf("[usb] hub 端口 %d 复位后未使能 (status=%x)\n",
+                                     p, (unsigned)st);
+            continue;
+        }
+
+        uint8_t child = g_next_addr++;
+        int k = uhci_setup_device(child);
+        WJZKernel_console_printf("[usb] hub 端口 %d -> addr %d: %s\n", p, (int)child,
+                                 k > 0 ? "就绪" : (k == 0 ? "跳过" : "失败"));
+        if (k > 0) found++;
+    }
+
+    return found;
+}
+
+/* 根端口: 复位 → 分配地址 → 交给 uhci_setup_device */
+static int uhci_enum_device(int port) {
+    int rst = uhci_port_reset(port);
+    WJZKernel_console_printf("[usb] 端口 %d 复位: rc=%d PORTSC=%x\n",
+                             port, rst, (unsigned)uhci_portsc(port));
+    if (rst != 0) return -1;
+    return uhci_setup_device(g_next_addr++);
+}
+
+int WJZKernel_usb_hid_abs(int idx, WJZKernel_hid_abs_t *out) {
+    if (idx < 0 || idx >= UHCI_MAX_HID || !g_abs[idx].used) return 0;
+    if (out) {
+        out->btn_off = g_abs[idx].btn_off;
+        out->btn_n   = g_abs[idx].btn_n;
+        out->x_off   = g_abs[idx].x_off;
+        out->x_size  = g_abs[idx].x_size;
+        out->x_lmin  = g_abs[idx].x_lmin;
+        out->x_lmax  = g_abs[idx].x_lmax;
+        out->y_off   = g_abs[idx].y_off;
+        out->y_size  = g_abs[idx].y_size;
+        out->y_lmin  = g_abs[idx].y_lmin;
+        out->y_lmax  = g_abs[idx].y_lmax;
+        out->report_id = g_abs[idx].report_id;
+    }
+    return 1;
 }
 
 int WJZKernel_usb_init(void) {
@@ -640,12 +1073,15 @@ int WJZKernel_usb_init(void) {
                                  (unsigned)sc, (sc & PORT_CCS) ? " (有设备)" : "");
         if (!(sc & PORT_CCS)) continue;
 
-        /* addr 0 只能有一个设备, 所以一个一个来 */
-        int k = uhci_enum_device(port, (uint8_t)(found + 1));
+        /* addr 0 只能有一个设备, 所以一个一个来; 地址由 g_next_addr 统一分配 */
+        int k = uhci_enum_device(port);
         if (k > 0) {
             found++;
             WJZKernel_console_printf("[usb] 端口 %d: %s 就绪\n", port,
-                                     k == 1 ? "HID 键盘" : "HID 鼠标");
+                                     k == 1 ? "HID 键盘" :
+                                     k == 2 ? "HID 鼠标" :
+                                     k == 4 ? "USB 集线器 (下游已展开)" :
+                                              "HID 绝对指针 (数位板/触控)");
         } else if (k < 0) {
             WJZKernel_console_printf("[usb] 端口 %d: 枚举失败 (%d)\n", port, k);
         }

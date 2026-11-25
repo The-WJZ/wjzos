@@ -540,7 +540,7 @@ typedef struct {
     union {
         struct { uint32_t keycode; bool pressed; char ch; } key;
         struct { int32_t x, y; uint32_t slot; bool down; } touch;
-        struct { int32_t dx, dy; uint32_t buttons; } mouse;
+        struct { int32_t dx, dy; uint32_t buttons; int32_t abs_x, abs_y; uint8_t abs; } mouse;
     };
 } WJZKernel_input_event_t;
 
@@ -565,8 +565,20 @@ int usb_read(int dev, uint8_t *buf, size_t len);
 /* UHCI + USB HID (drivers/usb.c)。0 = 成功, <0 = 没有可用控制器/设备 */
 int WJZKernel_usb_init(void);
 int WJZKernel_usb_hid_count(void);       /* 已启用的 HID 设备个数 */
-int WJZKernel_usb_hid_kind(int idx);     /* 1 = 键盘, 2 = 鼠标, 0 = 空槽 */
+int WJZKernel_usb_hid_kind(int idx);     /* 1 = 键盘, 2 = 鼠标, 3 = 绝对坐标数位板/触控, 0 = 空槽 */
 int WJZKernel_usb_hid_poll(int idx, uint8_t *out, int max);
+
+/* 从 HID 报告描述符里解析出的绝对坐标字段 (UTM/usb-tablet 这类 proto=0 的设备)。
+ * 字段位置以"报告内的位偏移"给出, 0 位起算。 */
+typedef struct {
+    int btn_off, btn_n;                  /* 按键位偏移 / 位数 */
+    int x_off, x_size, x_lmin, x_lmax;
+    int y_off, y_size, y_lmin, y_lmax;
+    int report_id;
+} WJZKernel_hid_abs_t;
+
+/* 取某个 HID 槽的绝对坐标布局; 不是绝对指针返回 0 */
+int WJZKernel_usb_hid_abs(int idx, WJZKernel_hid_abs_t *out);
 
 /* 空闲时由 input_read 调用: 拉一次 USB 键盘 */
 void WJZKernel_input_usb_poll(void);

@@ -127,6 +127,18 @@ void WJZKernel_cursor_move(int32_t dx, int32_t dy) {
     WJZKernel_cursor_show();
 }
 
+/* 绝对定位: 数位板/触控送来的是屏幕坐标 (圆心), 直接搬过去。
+ * 相对设备走不到这里 —— 它的 dy 语义是"向上为正", 只有增量才有意义。 */
+void WJZKernel_cursor_set(int32_t cx, int32_t cy) {
+    if (!s_ready) return;
+
+    WJZKernel_cursor_hide();
+    s_x = cx - CUR_CX;
+    s_y = cy - CUR_CY;
+    cursor_clamp();
+    WJZKernel_cursor_show();
+}
+
 /* 返回圆心坐标 (方便以后做点击命中判定) */
 int WJZKernel_cursor_position(int32_t *x, int32_t *y) {
     if (!s_ready) return 0;

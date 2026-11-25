@@ -944,9 +944,27 @@ exec = "main.py"
 
 ---
 
+## 🖥️ 桌面设置中心（`desktop/crates/wjz-settings`）
+
+Rust + Iced 写的独立桌面程序，界面是 Fluent 的导航栏 + 设置卡片，内容全是 WJZOS 自己的：
+启动方式、帧缓冲分辨率、终端、窗口、网络、`/mnt`、`pkg`、UHCI 输入设备、触控绝对坐标。
+
+```bash
+cargo build -p wjz-settings --release
+# 产物：target/release/wjz-settings.exe（单文件，字体和图标都已编进 exe）
+```
+
+- 取值写在 `%APPDATA%\WJZOS\settings.json`，改一项落盘一次，重启读回。
+- **内核目前还不读这个文件**：开关 / 下拉 / 滑块只是把值存下来，界面里已经没有"点了没反应"的按钮。
+- 字体：正文 `WJZ UI`（Noto Sans SC 子集，OFL-1.1），图标 FluentSystemIcons（MIT），
+  都用 `include_bytes!` 编进 exe，运行时不读 `assets/` 目录、也不再依赖系统里装了什么字体。
+  第三方许可见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。
+
+---
+
 ## 📄 License
 
-MIT
+MIT。随包分发的第三方字体与组件许可见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。
 
 ---
 

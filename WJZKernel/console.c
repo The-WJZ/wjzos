@@ -642,7 +642,8 @@ char WJZKernel_console_getchar(void) {
         if (WJZKernel_input_read(&ev) != 0) continue;
         if (ev.type != WJZKERNEL_EVENT_KEY) {
             if (ev.type == WJZKERNEL_EVENT_MOUSE) {
-                WJZKernel_cursor_move(ev.mouse.dx, ev.mouse.dy);
+                if (ev.mouse.abs) WJZKernel_cursor_set(ev.mouse.abs_x, ev.mouse.abs_y);
+                else               WJZKernel_cursor_move(ev.mouse.dx, ev.mouse.dy);
                 WJZKernel_term_mouse(ev.mouse.buttons);   /* 标签栏点击 */
             }
             continue;

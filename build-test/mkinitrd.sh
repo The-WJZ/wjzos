@@ -40,9 +40,16 @@ $CCX -ffreestanding -nostdlib -O2 -fno-pic -fno-stack-protector -mcmodel=large \
      -o "$ROOT/pkg/sysinfo.elf" user/sysinfo.c
 cp "$ROOT/bin/hello.elf" "$ROOT/pkg/hello.elf"
 
+# 虚拟机面板: 内核里没有 vm 命令, 只能 pkg install vm 再 pkg run vm
+$CCX -ffreestanding -nostdlib -O2 -fno-pic -fno-stack-protector -mcmodel=large \
+     -fuse-ld=lld \
+     -Wl,-T,user/user.ld -Wl,-e,_start -Wl,--build-id=none \
+     -o "$ROOT/pkg/vm.elf" user/vm.c
+
 cat > "$ROOT/pkg/index" <<'IDX'
 hello   环3 打招呼程序
 sysinfo 磁盘安装演示 (syscall TIME/pid)
+vm      虚拟机面板: CPUID 侦测 hypervisor / 后端, 读数 /etc/welcome.txt
 IDX
 
 

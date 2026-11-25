@@ -4,6 +4,7 @@
  */
 
 #include "WJZKernel.h"
+#include "fb.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -392,16 +393,79 @@ static void usb_mouse_report(const uint8_t *r, int len) {
                      (uint32_t)(r[0] & 0x07));
 }
 
+/* ── 绝对坐标设备 (UTM/QEMU usb-tablet、触控屏) ──────────────────
+ *
+ * 报告布局不是固定的, 由 HID 报告描述符决定 (drivers/usb.c 里解出了
+ * 每个字段的位偏移)。这里按位取值, 再把设备逻辑范围线性映射到帧缓冲
+ * 像素, 发一条 abs=1 的鼠标事件 —— 终端/浏览器收到后用 set 而不是 move,
+ * 指针就"跟手"而不是累积漂移。
+ */
+static uint32_t hid_bits(const uint8_t *r, int len, int off, int n) {
+    uint32_t v = 0;
+    if (off < 0 || n <= 0 || n > 32) return 0;
+    if ((off + n + 7) / 8 > len) return 0;
+    for (int i = 0; i < n; i++) {
+        int b = off + i;
+        if (r[b >> 3] & (1u << (b & 7))) v |= 1u << i;
+    }
+    return v;
+}
+
+static int32_t hid_map(int32_t v, int lmin, int lmax, int out_max) {
+    int64_t span = (int64_t)lmax - (int64_t)lmin;
+    if (span <= 0 || out_max <= 0) return 0;
+    int64_t rel = (int64_t)v - (int64_t)lmin;
+    if (rel < 0) rel = 0;
+    if (rel > span) rel = span;
+    return (int32_t)(rel * out_max / span);
+}
+
+static void usb_abs_report(int idx, const uint8_t *r, int len) {
+    WJZKernel_hid_abs_t a;
+    if (!WJZKernel_usb_hid_abs(idx, &a)) return;
+
+    uint32_t btn = hid_bits(r, len, a.btn_off, a.btn_n);
+    int32_t  x   = (int32_t)hid_bits(r, len, a.x_off, a.x_size);
+    int32_t  y   = (int32_t)hid_bits(r, len, a.y_off, a.y_size);
+
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    int w = (fb && fb->valid) ? (int)fb->width  - 1 : 1023;
+    int h = (fb && fb->valid) ? (int)fb->height - 1 : 767;
+
+    int32_t ax = hid_map(x, a.x_lmin, a.x_lmax, w);
+    int32_t ay = hid_map(y, a.y_lmin, a.y_lmax, h);
+
+    static int dbg = 0;
+    if (dbg < 4) {
+        dbg++;
+        WJZKernel_console_printf("[usb] 绝对指针报告 %d 字节: 键=%x raw=(%d,%d) -> 屏幕 (%d,%d)\n",
+                                 len, (unsigned)btn, (int)x, (int)y, (int)ax, (int)ay);
+    }
+
+    WJZKernel_input_event_t ev = {
+        .type = WJZKERNEL_EVENT_MOUSE,
+        .timestamp_ns = WJZKernel_timer_monotonic_ns(),
+        .mouse = {
+            .dx = 0, .dy = 0,
+            .buttons = btn & 0x07,
+            .abs_x = ax, .abs_y = ay,
+            .abs = 1,
+        }
+    };
+    push_event(&ev);
+}
+
 /* 空闲时被调用: 拉一次 USB 键盘/鼠标的中断端点 */
 void WJZKernel_input_usb_poll(void) {
     for (int i = 0; i < 4; i++) {
         int kind = WJZKernel_usb_hid_kind(i);
-        if (kind != 1 && kind != 2) continue;
+        if (kind < 1 || kind > 3) continue;
         uint8_t rep[16];
         int len = WJZKernel_usb_hid_poll(i, rep, (int)sizeof(rep));
         if (len < 3) continue;
-        if (kind == 1) usb_kbd_report(rep, len);
-        else           usb_mouse_report(rep, len);
+        if (kind == 1)      usb_kbd_report(rep, len);
+        else if (kind == 2) usb_mouse_report(rep, len);
+        else                usb_abs_report(i, rep, len);
     }
 }
 

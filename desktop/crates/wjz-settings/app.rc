@@ -1,0 +1,30 @@
+1 ICON "assets/AppLogo.ico"
+
+1 VERSIONINFO
+ FILEVERSION 0,1,3,0
+ PRODUCTVERSION 0,1,3,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "CompanyName", "WJZOS"
+      VALUE "FileDescription", "WJZ 设置中心"
+      VALUE "FileVersion", "0.1.3"
+      VALUE "InternalName", "wjz-settings"
+      VALUE "LegalCopyright", "MIT License, Copyright (c) 2026 The-WJZ"
+      VALUE "OriginalFilename", "wjz-settings.exe"
+      VALUE "ProductName", "WJZOS"
+      VALUE "ProductVersion", "0.1.3"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x804, 1200
+  END
+END

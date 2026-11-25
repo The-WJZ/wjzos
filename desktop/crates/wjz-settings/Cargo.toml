@@ -3,12 +3,9 @@ name = "wjz-settings"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "WJZOS 设置 (Rust + Iced)"
+description = "WJZOS 设置中心 (Rust + Iced, Fluent 风格)"
 
 [dependencies]
-iced = { version = "0.13", features = ["advanced"] }
+iced = { version = "0.13", features = ["advanced", "image"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-[profile.release]
-opt-level = 2
