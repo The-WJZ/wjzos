@@ -1,7 +1,9 @@
 # 字体与许可
 
-这个目录只放**允许随包分发**的字体。系统字体（`msyh.ttc`、`simhei.ttf`、`SegoeIcons.ttf`）
-只在运行时按绝对路径去读，不进安装包 —— 微软的字体许可不允许再分发。
+这个目录只放**允许随包分发**的字体。三个 ttf 都已经用 `include_bytes!`
+编进 exe（`src/main.rs`），所以发布时只需要一个 `wjz-settings.exe`，
+不再依赖 exe 旁边的 `assets/` 目录。系统字体（`msyh.ttc`、`simhei.ttf`、`SegoeIcons.ttf`）
+以前是运行时兜底，现在也不再读了。
 
 ## 现在随包的
 
@@ -26,7 +28,21 @@ python -m fontTools.subset inst-400.ttf --text-file=chars.txt \
 ```
 
 `chars.txt` 是源码里所有中文字符的并集（当前 1106 个字符 / 1531 个字形）。
-以后如果界面加了新字，要么重跑一遍脚本，要么就让缺的字走系统雅黑兜底。
+以后如果界面加了新字，要重跑一遍脚本；因为字体已经编进 exe，不会再有系统字体兜底，
+缺字会直接渲染成方框。
+
+## 图标编码（重要）
+
+`model.rs` 里的 `\u{xxxx}` 现在是 **FluentSystemIcons 的码位**（例如
+Settings=EF27、Window=F483、HardDrive=E957），不是 Segoe MDL2 的码位。
+两者码位不同，换字体就必须一起改，否则会出现"图标对不上含义"。
+查码位：
+
+```python
+from fontTools.ttLib import TTFont
+c = TTFont('FluentSystemIcons-Resizable.ttf').getBestCmap()
+print({n: f'{cp:04X}' for cp, n in c.items() if n == 'ic_fluent_settings_20_regular'})
+```
 
 ## 图标字体可以再瘦
 

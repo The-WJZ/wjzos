@@ -105,14 +105,18 @@ fn nav(state: &App, p: Pal) -> Element<'static, Message> {
 
     for entry in model::NAV {
         if entry.gap_before {
+            // 分隔线：只在中间画 1px，上下留白，不能把留白也涂成灰色
             col = col.push(
-                container(Space::with_height(Length::Fixed(1.0)))
-                    .width(Length::Fill)
-                    .padding([6, 10])
-                    .style(move |_t: &Theme| container::Style {
-                        background: Some(p.divider.into()),
-                        ..Default::default()
-                    }),
+                container(
+                    container(Space::with_height(Length::Fixed(1.0)))
+                        .width(Length::Fill)
+                        .style(move |_t: &Theme| container::Style {
+                            background: Some(p.divider.into()),
+                            ..Default::default()
+                        }),
+                )
+                .width(Length::Fill)
+                .padding([7, 10]),
             );
         }
         col = col.push(nav_item(entry, entry.page == state.page(), p));
