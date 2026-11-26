@@ -499,6 +499,11 @@ static void cmd_browser(int argc, char **argv) {
     WJZKernel_browser_run(argc > 1 ? argv[1] : NULL);
 }
 
+static void cmd_settings(int argc, char **argv) {
+    (void)argc; (void)argv;
+    WJZKernel_settings_run();
+}
+
 /* ── run: 装载并运行一个用户态 ELF ────────────────────────────────
  * 文件系统里放着的 ELF (initrd 解出来的 /bin/xxx, 或 net get 下来的)
  * 直接跑起来: task_create 会建地址空间 + 逐页装载 + 伪造环 3 中断帧,
@@ -1186,6 +1191,7 @@ static const shell_cmd_t g_commands[] = {
     { "ps",       "ps",               "列出任务",            cmd_ps },
     { "user",     "user",             "运行环 3 用户态演示", cmd_user },
     { "browser",  "browser [网址]",   "打开浏览器 (可直接带网址)", cmd_browser },
+    { "settings", "settings",         "设置 (读写 /etc/settings.conf)", cmd_settings },
     { "run",      "run <ELF 路径>",   "装载并运行用户态 ELF",  cmd_run },
     { "pkg",      "pkg <子命令>",     "包管理器: list/installed/install/run/remove/info", cmd_pkg },
     { "net",      "net [子命令]",      "网络: info/dhcp/probe/ping/dns/get/test", cmd_net },

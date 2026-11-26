@@ -73,7 +73,28 @@ desktop/crates/wjz-settings/
     └── view.rs                     # 界面组装
 ```
 
-取值存在 exe 同目录的 `wjz-settings.json`，改一下立即落盘。
+取值存在 `%APPDATA%\WJZOS\settings.json`（形如 `{"vals":{...},"accent":n,"page":n}`），改一下立即落盘。
+
+## 内核里的设置页（`settings` 命令）
+
+ISO 里没有 Windows 程序，设置页编在内核里：shell 敲 `settings` 就进一张
+1024×768 全屏设置页（5 页：启动 / 显示 / 外观 / 输入 / 关于）。
+
+- 数据文件：`/etc/settings.conf`，一行一个 `key=value`；键名与桌面端
+  `wjz-settings` 完全一致（`start_mode`、`theme`、`resolution`、`touch_abs`…），
+  值是选项序号（0 起）。
+- 改动即时写回 `/etc`；如果 ext2 已经挂到 `/mnt`，再整份镜像一份
+  `/mnt/settings.conf`，下次进设置页优先读 `/mnt` 那份，所以重启后设置还在。
+  （ext2 的 vfs_ops 不支持 O_CREAT，镜像是 `ext2_unlink` + `ext2_create` 整文件写，
+  注意 `ext2_create` 成功时返回新 inode 号而不是 0。）
+- 操作：Esc 退出、Tab 或数字 1–5 切页、↑↓ 选择、Enter/←→ 改值、鼠标点右侧控件，
+  右上角 `×` 关闭。
+- 目前只做「读写配置」，还没在启动流程里按配置改行为（`boot_log`、`theme`、
+  `touch_abs` 这些值写了但开机不生效）。
+
+源码 `WJZKernel/settings.c`，入口 `WJZKernel_settings_run()`；`Makefile` 的
+`C_SRC` 和 `build-test/kernel.sh` 的 `OBJS` 都要带上 `settings`。initrd 的默认
+配置写在 `build-test/mkinitrd.sh` 里（`/etc/settings.conf`）。
 
 ## 构建 / 运行
 

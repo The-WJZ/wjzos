@@ -78,6 +78,26 @@ print("mini python from initrd")
 print(sum(range(1, 101)))
 PY
 
+# 设置页 (settings 命令) 的默认配置。键名与桌面端 desktop/crates/wjz-settings 一致,
+# 值是选项序号 (0 起)。ramfs 里改完重启会回到这份默认值; 挂上 ext2 后
+# 内核会把改动镜像到 /mnt/settings.conf, 下次启动优先读那份。
+cat > "$ROOT/etc/settings.conf" <<'CONF'
+# WJZOS settings — 键名与 desktop/crates/wjz-settings 对齐
+start_mode=0
+boot_log=1
+selftest=1
+crash_mode=0
+resolution=0
+bpp=0
+ui_scale=0
+cursor_size=1
+theme=0
+anim=1
+bg_alpha=1
+layout=0
+touch_abs=1
+CONF
+
 echo "===== 2/3 打包 cpio newc (不压缩) ====="
 python mkinitrd_cpio.py "$ROOT" initrd.cpio
 

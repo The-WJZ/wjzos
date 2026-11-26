@@ -24,7 +24,7 @@ echo "目标文件数: $(ls *.o drivers/*.o chewing/src/*.o chewing/src/common/*
 echo "===== 链接 ====="
 OBJS="boot.o font_data.o userprog.o chewing_data.o main.o klib.o mm.o sched.o \
 task.o vfs.o ipc.o idt.o timer.o device.o console.o shell.o fb.o font.o cursor.o \
-cpu.o usermode.o browser.o term.o heap.o chewing_port.o ime.o libc/shim.o pci.o \
+cpu.o usermode.o browser.o term.o settings.o heap.o chewing_port.o ime.o libc/shim.o pci.o \
 net.o http.o html.o tls.o dhcp.o py.o initrd.o virtio_blk.o ext2.o"
 for f in chewing/src/*.o chewing/src/common/*.o drivers/*.o; do
   case "$f" in
