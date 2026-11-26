@@ -41,14 +41,12 @@ pub enum Message {
     Choice(&'static str, usize),
     Slide(&'static str, f32),
     Accent(usize),
-    Click(&'static str),
 }
 
 pub struct App {
     page: Page,
     accent: usize,
     vals: HashMap<String, f32>,
-    toast: String,
 }
 
 /// 落盘格式：一项设置一个数（开关 0/1、下拉是序号、滑块是值）
@@ -134,7 +132,7 @@ impl Default for App {
             }
         }
 
-        App { page, accent, vals, toast: String::new() }
+        App { page, accent, vals }
     }
 }
 
@@ -162,10 +160,6 @@ impl App {
     /// 主题：0 跟随系统（这里按明亮处理）、1 明亮、2 黑暗
     pub fn dark(&self) -> bool {
         self.c("theme") == 2
-    }
-
-    pub fn toast(&self) -> &str {
-        &self.toast
     }
 }
 
@@ -195,9 +189,6 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             state.vals.insert(key.to_string(), v);
         }
         Message::Accent(i) => state.accent = i,
-        Message::Click(label) => {
-            state.toast = format!("「{}」要在 WJZOS 里执行；桌面端只管界面和保存配置", label);
-        }
     }
     save(state);
     Task::none()

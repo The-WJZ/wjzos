@@ -1,27 +1,23 @@
-//! 界面拼装：标题栏 48 / 左侧导航 283 / 右侧内容（标题 + 卡片流，最宽 960）。
-
-use std::path::PathBuf;
+//! 界面拼装：左侧导航 283 / 右侧内容（标题 + 卡片流，最宽 960）。
+//! 标题栏用系统自带的，不在窗口里再画一条。
 
 use iced::widget::text::Wrapping;
 use iced::widget::overlay::menu;
-use iced::widget::{button, column, container, image, pick_list, row, scrollable, slider, text, Space};
-use iced::{Alignment, Border, Color, ContentFit, Element, Font, Length, Theme};
+use iced::widget::{button, column, container, pick_list, row, scrollable, slider, text, Space};
+use iced::{Alignment, Border, Color, Element, Font, Length, Theme};
 
 use crate::model::{self, Card, Ctl, Section};
 use crate::theme::{pal, Pal, ACCENTS};
 use crate::{icon_font, ui_font, App, Message};
 
-const TITLEBAR_H: f32 = 48.0;
 const PANE_W: f32 = 283.0;
 const CONTENT_MAX: f32 = 960.0;
 
 pub fn view(state: &App) -> Element<'static, Message> {
     let p = pal(state.dark());
-    let body = row![nav(state, p), content(state, p)]
+    container(row![nav(state, p), content(state, p)]
         .width(Length::Fill)
-        .height(Length::Fill);
-
-    container(column![title_bar(p), body].height(Length::Fill))
+        .height(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_t: &Theme| container::Style {
@@ -29,74 +25,6 @@ pub fn view(state: &App) -> Element<'static, Message> {
             ..Default::default()
         })
         .into()
-}
-
-/// 标题栏：AppLogo 18 + 「应用设置」12号 + 右侧版本号 / 更多
-fn title_bar(p: Pal) -> Element<'static, Message> {
-    let icon_el: Element<'static, Message> = match logo_path() {
-        Some(path) => image(image::Handle::from_path(path))
-            .width(18)
-            .height(18)
-            .content_fit(ContentFit::Contain)
-            .into(),
-        None => Space::with_width(Length::Fixed(18.0)).into(),
-    };
-
-    container(
-        row![
-            icon_el,
-            Space::with_width(Length::Fixed(12.0)),
-            text("WJZ 设置").size(12).style(move |_t: &Theme| text::Style {
-                color: Some(p.text)
-            }),
-            Space::with_width(Length::Fill),
-            text("0.1.3").size(12).style(move |_t: &Theme| text::Style {
-                color: Some(p.sub)
-            }),
-            Space::with_width(Length::Fixed(12.0)),
-            glyph_button("\u{ebac}", p),
-        ]
-        .align_y(Alignment::Center),
-    )
-    .padding([0, 16])
-    .height(Length::Fixed(TITLEBAR_H))
-    .width(Length::Fill)
-    .into()
-}
-
-fn glyph_button(glyph: &'static str, p: Pal) -> Element<'static, Message> {
-    button(icon(glyph, 16.0, p.sub))
-        .width(Length::Fixed(32.0))
-        .height(Length::Fixed(32.0))
-        .padding(0)
-        .on_press(Message::Click("更多选项"))
-        .style(move |_t: &Theme, s| {
-            let bg = matches!(s, button::Status::Hovered | button::Status::Pressed)
-                .then(|| p.hover.into());
-            button::Style {
-                background: bg,
-                text_color: p.text,
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
-                    radius: 4.0.into(),
-                },
-                ..Default::default()
-            }
-        })
-        .into()
-}
-
-fn logo_path() -> Option<PathBuf> {
-    let mut dir = std::env::current_exe().ok()?;
-    dir.pop();
-    for rel in [r"E:\wjzos\desktop\crates\wjz-settings\assets\AppLogo.png", "assets/AppLogo.png", "AppLogo.png"] {
-        let p = dir.join(rel);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
 }
 
 /// 左侧导航（Fluent NavigationView 的观感：36 高、4 圆角、选中左强调条）
@@ -212,18 +140,7 @@ fn content(state: &App, p: Pal) -> Element<'static, Message> {
     )
     .height(Length::Fill);
 
-    let mut body = column![title, scroller].height(Length::Fill);
-
-    if !state.toast().is_empty() {
-        body = body.push(
-            container(
-                text(state.toast().to_string())
-                    .size(12)
-                    .style(move |_t: &Theme| text::Style { color: Some(p.sub) }),
-            )
-            .padding([6, 28]),
-        );
-    }
+    let body = column![title, scroller].height(Length::Fill);
 
     container(body)
         .width(Length::Fill)
