@@ -116,6 +116,86 @@ static void kprint_dec(uint64_t val) {
 }
 
 /* ═══════════════════════════════════════════════════════════════
+ *  开机自检 (settings.conf 的 selftest=1 才跑)
+ *
+ *  只汇总状态, 不修东西: 显示/输入没起来的机器基本也用不了,
+ *  磁盘和网络缺了属于"能用但功能少", 所以分开标 通过 / 警告。
+ * ═══════════════════════════════════════════════════════════════ */
+
+static void boot_selftest(void) {
+    int warn = 0;
+
+    kprint("\n[自检] 开始\n");
+
+    /* 内存: 先报物理可用量; 内核堆是懒初始化的, 这时可能还是 0/0 */
+    {
+        size_t used = 0, total = 0;
+        WJZKernel_heap_stats(&used, &total);
+        kprint("[自检] 内存: 物理 ");
+        kprint_dec(g_boot.mem_size / (1024 * 1024));
+        kprint(" MB");
+        if (total) {
+            kprint(", 内核堆 ");
+            kprint_dec(used / 1024);
+            kprint(" / ");
+            kprint_dec(total / 1024);
+            kprint(" KB");
+        }
+        kprint("\n");
+    }
+
+    /* 显示 */
+    {
+        WJZKernel_FB *fb = WJZKernel_fb_get();
+        kprint("[自检] 显示: ");
+        if (fb && fb->valid) {
+            kprint_dec(fb->width); kprint("x");
+            kprint_dec(fb->height); kprint("x");
+            kprint_dec(fb->bpp); kprint(" 通过\n");
+        } else {
+            kprint("VGA 文本 通过\n");
+        }
+    }
+
+    /* 输入 */
+    {
+        int usb = WJZKernel_usb_hid_count();
+        kprint("[自检] 输入: PS/2 已初始化, USB HID ");
+        kprint_dec((uint64_t)usb);
+        kprint(" 个\n");
+    }
+
+    /* 磁盘: 没有盘属于"能用但装不了包", 不算警告 */
+    {
+        if (!WJZKernel_blk_present())
+            kprint("[自检] 磁盘: 没有块设备\n");
+        else if (WJZKernel_ext2_ready())
+            kprint("[自检] 磁盘: ext2 可读 通过\n");
+        else
+            kprint("[自检] 磁盘: 有块设备但没有 ext2\n");
+    }
+
+    /* 网络 */
+    {
+        const char *nic = WJZKernel_nic_name();
+        if (nic && nic[0]) {
+            kprint("[自检] 网络: ");
+            kprint(nic);
+            kprint(" ");
+            kprint(WJZKernel_net_ip_str());
+            kprint("\n");
+        } else {
+            kprint("[自检] 网络: 没有可用网卡 (警告)\n");
+            warn++;
+        }
+    }
+
+    kprint("[自检] 结束: ");
+    if (warn) { kprint("有 "); kprint_dec((uint64_t)warn); kprint(" 项警告\n\n"); }
+    else      kprint("全部通过\n\n");
+}
+
+/* ═══════════════════════════════════════════════════════════════
  *  Devfs — 设备文件系统
  * ═══════════════════════════════════════════════════════════════ */
 
@@ -624,6 +704,10 @@ void kernel_main(void) {
         }
     }
 
+    /* ── 开机自检 (settings.conf: selftest=1) ──
+     * 只是把各子系统的状态汇总成几行, 不做修复; 结果同时受 boot_log 控制。 */
+    if (WJZKernel_settings_boot("selftest", 1)) boot_selftest();
+
     /* ── 阶段 4: 调度器 + 特权级 ── */
     kprint("[内核] 初始化调度器...\n");
     WJZKernel_sched_init();
@@ -648,6 +732,17 @@ void kernel_main(void) {
      * 失败不致命 —— 终端照样能用, 只是 Ctrl+Space 打不开中文。 */
     if (WJZKernel_ime_init() == 0) kprint("[内核] 输入法: 就绪 (Ctrl+Space)\n");
     else                             kprint("[内核] 输入法: 不可用\n");
+
+    /* start_mode: 0=桌面 1=命令行 2=上次会话。桌面壳还没做, 所以三种
+     * 情况都落到终端; 这里把实际行为明说一下, 免得设置里选了"桌面"却
+     * 以为配置没生效。 */
+    {
+        int sm = WJZKernel_settings_boot("start_mode", 0);
+        kprint("[启动] start_mode=");
+        kprint(sm == 1 ? "命令行" : (sm == 2 ? "上次会话" : "桌面"));
+        if (sm != 1) kprint(" (桌面环境尚未实现, 仍进终端)");
+        kprint("\n");
+    }
 
     WJZKernel_shell();
 

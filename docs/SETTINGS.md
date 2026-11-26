@@ -89,12 +89,17 @@ ISO 里没有 Windows 程序，设置页编在内核里：shell 敲 `settings` �
   注意 `ext2_create` 成功时返回新 inode 号而不是 0。）
 - 操作：Esc 退出、Tab 或数字 1–5 切页、↑↓ 选择、Enter/←→ 改值、鼠标点右侧控件，
   右上角 `×` 关闭。
-- 目前真正接进启动流程的是两个键：
+- 目前真正接进启动流程的键：
   - `boot_log=0`：initrd 解包之后的开机日志（驱动、网络、磁盘、调度、USB 枚举）
     全部静音；内存/VFS/initrd 这几行结构性日志保留，出问题时有线索。
   - `touch_abs=0`：USB 绝对坐标设备（UTM/usb-tablet、触控屏）改成按相对
     鼠标解释，发两次报告的差值，指针不再"跳到"按下的位置。
-  - `theme`、`start_mode`、`selftest` 等还只是写入文件，没有在开机流程里生效。
+  - `selftest=1`：开机打印一段 `[自检]` 汇总（内存/显示/输入/磁盘/网络），
+    没有网卡记一条警告；`selftest=0` 就不跑。
+  - `start_mode`：会打印实际行为（`[启动] start_mode=桌面 …`），但桌面环境
+    还没做，三种取值目前都落到终端——这是明说，不是配置没生效。
+  - `theme` 仍只写文件：现在的主界面是 VGA 文本控制台，没有能换肤的
+    GUI 层，等图形桌面做出来再接。
 
 源码 `WJZKernel/settings.c`，入口 `WJZKernel_settings_run()`；启动流程用
 `WJZKernel_settings_preload()` + `WJZKernel_settings_boot(key, def)` 取键值。
