@@ -593,3 +593,25 @@ void WJZKernel_settings_run(void) {
     screen_restore();
     WJZKernel_cursor_show();
 }
+
+/* ── 开机读取（启动流程里按配置改行为） ─────────────────────────
+ * 设置页本身自己读一次; 启动流程是另一份缓存: 抓到内存里那份之后
+ * 无论后面页面怎么改, 开机行为都以读到的那份为准。 */
+
+static int g_boot_cache[N_ITEMS];
+static int g_boot_ready;
+
+int WJZKernel_settings_preload(void) {
+    load_all();                       /* /mnt 优先, /etc 兜底 */
+    for (int i = 0; i < N_ITEMS; i++) g_boot_cache[i] = g_val[i];
+    g_boot_ready = 1;
+    return 0;
+}
+
+int WJZKernel_settings_boot(const char *key, int def) {
+    if (!g_boot_ready) WJZKernel_settings_preload();
+    for (int i = 0; i < N_ITEMS; i++)
+        if (strcmp(g_items[i].key, key) == 0) return g_boot_cache[i];
+    return def;
+}
+

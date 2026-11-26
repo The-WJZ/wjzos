@@ -87,12 +87,17 @@ void serial_putc(char c) {
  * console 未 init 也没关系: g_cx/g_cy 静态初值就是 (0,0), 直接写
  * 0xB8000。
  */
+/* settings.conf 里的 boot_log=0 时, 这之后的开机日志一律不打印 */
+static int g_klog = 1;
+
 static void kprint(const char *s) {
+    if (!g_klog) return;
     while (*s) WJZKernel_console_putc(*s++);
 }
 
 static void kprint_hex(uint64_t val) {
     const char *hex = "0123456789abcdef";
+    if (!g_klog) return;
     for (int i = 60; i >= 0; i -= 4)
         WJZKernel_console_putc(hex[(val >> i) & 0xf]);
 }
@@ -101,6 +106,7 @@ static void kprint_hex(uint64_t val) {
 static void kprint_dec(uint64_t val) {
     char tmp[21];
     int  n = 0;
+    if (!g_klog) return;
     if (val == 0) { WJZKernel_console_putc('0'); return; }
     while (val > 0 && n < (int)sizeof(tmp)) {
         tmp[n++] = (char)('0' + (val % 10));
@@ -537,6 +543,43 @@ void kernel_main(void) {
         kprint("[内核] initrd: 启动信息里没有 module\n");
     }
 
+    /* ── 读设置: 从这一刻起 boot_log / touch_abs 等才生效 ──
+     * 文件在 initrd 或磁盘上, 所以只能等 initrd 解包完之后读; 之前那些
+     * 内存/VFS/initrd 的结构性日志压不掉, 也不该压 (出问题时唯一的线索)。 */
+    WJZKernel_settings_preload();
+    g_klog = WJZKernel_settings_boot("boot_log", 1);
+
+    /* ── 块设备 + 磁盘文件系统 ──
+     * 提前到驱动初始化之前: 放在这里, /mnt/settings.conf 里的设置
+     * (boot_log 等) 才能连"初始化设备驱动"往后的日志也一起管住。
+     * virtio-blk 只依赖 mm + PCI 直接端口访问, 不依赖后续驱动。 */
+    {
+        int rc = WJZKernel_virtio_blk_init();
+        if (rc == 0) {
+            kprint("[内核] 块设备: virtio-blk, ");
+            kprint_dec(WJZKernel_blk_capacity() / 2);
+            kprint(" KB\n");
+
+            int prc = WJZKernel_ext2_probe();
+            if (prc == 0) {
+                if (WJZKernel_vfs_mount("ext2", "/mnt", NULL) == 0) {
+                    kprint("[内核] 磁盘: ext2 已挂载到 /mnt\n");
+                    /* 磁盘上有 /mnt/settings.conf 就以它为准 (上次改过的值) */
+                    WJZKernel_settings_preload();
+                    g_klog = WJZKernel_settings_boot("boot_log", 1);
+                } else {
+                    kprint("[内核] 磁盘: ext2 挂载失败\n");
+                }
+            } else {
+                kprint("[内核] 磁盘: 不是 ext2 (或不支持的块大小), 未挂载\n");
+            }
+        } else {
+            kprint("[内核] 块设备: 没有 virtio-blk (");
+            kprint_dec((unsigned long)(-rc));
+            kprint(")\n");
+        }
+    }
+
     /* ── 阶段 3: 设备驱动 ── */
     kprint("[内核] 初始化设备驱动...\n");
     WJZKernel_display_t display;
@@ -578,33 +621,6 @@ void kernel_main(void) {
             kprint(")\n");
         } else {
             kprint("[内核] 网络: 没有可用网卡\n");
-        }
-    }
-
-    /* ── 块设备 + 磁盘文件系统 ──
-     * virtio-blk 是虚拟机自己的块设备 (QEMU -drive if=virtio)。
-     * 认到磁盘且里面有 ext2 → 自动挂到 /mnt, 这样 `ls /mnt` 就是在
-     * 读真正的磁盘, 而不是内存文件系统。 */
-    {
-        int rc = WJZKernel_virtio_blk_init();
-        if (rc == 0) {
-            kprint("[内核] 块设备: virtio-blk, ");
-            kprint_dec(WJZKernel_blk_capacity() / 2);
-            kprint(" KB\n");
-
-            int prc = WJZKernel_ext2_probe();
-            if (prc == 0) {
-                if (WJZKernel_vfs_mount("ext2", "/mnt", NULL) == 0)
-                    kprint("[内核] 磁盘: ext2 已挂载到 /mnt\n");
-                else
-                    kprint("[内核] 磁盘: ext2 挂载失败\n");
-            } else {
-                kprint("[内核] 磁盘: 不是 ext2 (或不支持的块大小), 未挂载\n");
-            }
-        } else {
-            kprint("[内核] 块设备: 没有 virtio-blk (");
-            kprint_dec((unsigned long)(-rc));
-            kprint(")\n");
         }
     }
 

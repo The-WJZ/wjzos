@@ -847,6 +847,11 @@ void WJZKernel_browser_run(const char *url);   /* url = NULL 时打开起始页 
 /* 进入设置界面; 退出后恢复原画面。键名与桌面端 wjz-settings 一致 */
 void WJZKernel_settings_run(void);
 
+/* 开机用: 读一次 /etc/settings.conf (/mnt 优先) 缓存起来;
+ * 之后 WJZKernel_settings_boot(key, def) 取某个键的序号值。 */
+int  WJZKernel_settings_preload(void);
+int  WJZKernel_settings_boot(const char *key, int def);
+
 /* ═══════════════════════════════════════════════════════════════
  *  内核入口
  * ═══════════════════════════════════════════════════════════════ */

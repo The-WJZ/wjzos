@@ -28,6 +28,10 @@
 #include <stdint.h>
 #include <string.h>
 
+/* USB 枚举的调试输出: settings.conf 里 boot_log=0 时整段静音 */
+#define usb_logf(...) \
+    do { if (WJZKernel_settings_boot("boot_log", 1)) WJZKernel_console_printf(__VA_ARGS__); } while (0)
+
 /* ── UHCI 寄存器 (IO BAR0) ────────────────────────────────────── */
 #define U_USBCMD    0x00
 #define U_USBSTS    0x02
@@ -185,7 +189,7 @@ static int uhci_start(void) {
     g_u.base = base;
     g_u.io   = io;
 
-    WJZKernel_console_printf("[usb] UHCI %x:%x BAR%d=%x (%s) base=%x\n",
+    usb_logf("[usb] UHCI %x:%x BAR%d=%x (%s) base=%x\n",
                              (unsigned)dev.vendor, (unsigned)dev.device,
                              bar_idx, (unsigned)dev.bar[bar_idx],
                              io ? "IO" : "MMIO", (unsigned)g_u.base);
@@ -195,13 +199,13 @@ static int uhci_start(void) {
     uint64_t spin = 0;
     while (i16(g_u.base + U_USBCMD) & CMD_HCRESET) {
         if (++spin > 2000000ULL) {
-            WJZKernel_console_printf("[usb] HCRESET 超时, USBCMD=%x USBSTS=%x\n",
+            usb_logf("[usb] HCRESET 超时, USBCMD=%x USBSTS=%x\n",
                                      (unsigned)i16(g_u.base + U_USBCMD),
                                      (unsigned)i16(g_u.base + U_USBSTS));
             return -4;
         }
     }
-    WJZKernel_console_printf("[usb] HCRESET 完成, USBSTS=%x PORTSC1=%x PORTSC2=%x\n",
+    usb_logf("[usb] HCRESET 完成, USBSTS=%x PORTSC1=%x PORTSC2=%x\n",
                              (unsigned)i16(g_u.base + U_USBSTS),
                              (unsigned)i16(g_u.base + U_PORTSC1),
                              (unsigned)i16(g_u.base + U_PORTSC2));
@@ -244,7 +248,7 @@ static int uhci_start(void) {
     spin = 0;
     while (i16(g_u.base + U_USBSTS) & STS_HCHALTED) {
         if (++spin > 2000000ULL) {
-            WJZKernel_console_printf("[usb] 控制器起不来, USBSTS=%x USBFRNUM=%x\n",
+            usb_logf("[usb] 控制器起不来, USBSTS=%x USBFRNUM=%x\n",
                                      (unsigned)i16(g_u.base + U_USBSTS),
                                      (unsigned)i16(g_u.base + U_FRNUM));
             return -6;
@@ -252,13 +256,13 @@ static int uhci_start(void) {
     }
 
     g_u.present = 1;
-    WJZKernel_console_printf("[usb] 控制器就绪, USBSTS=%x FLBASE=%x FRNUM=%x CMD=%x\n",
+    usb_logf("[usb] 控制器就绪, USBSTS=%x FLBASE=%x FRNUM=%x CMD=%x\n",
                              (unsigned)i16(g_u.base + U_USBSTS),
                              (unsigned)i32(g_u.base + U_FLBASE),
                              (unsigned)i16(g_u.base + U_FRNUM),
                              (unsigned)i16(g_u.base + U_USBCMD));
     WJZKernel_timer_sleep_ms(20);
-    WJZKernel_console_printf("[usb] 20ms 后 FRNUM=%x USBSTS=%x\n",
+    usb_logf("[usb] 20ms 后 FRNUM=%x USBSTS=%x\n",
                              (unsigned)i16(g_u.base + U_FRNUM),
                              (unsigned)i16(g_u.base + U_USBSTS));
     return 0;
@@ -343,7 +347,7 @@ static int uhci_control(uint8_t addr, const uint8_t *setup,
     if (rc == 0 && uhci_wait_td(&g_u.ctd[st], 60) != 0) rc = -1;
 
     if (rc != 0)
-        WJZKernel_console_printf("[usb] TD 超时: setup=%x data=%x status=%x\n",
+        usb_logf("[usb] TD 超时: setup=%x data=%x status=%x\n",
                                  (unsigned)g_u.ctd[0].status,
                                  (unsigned)g_u.ctd[data_idx >= 0 ? data_idx : 0].status,
                                  (unsigned)g_u.ctd[st].status);
@@ -357,7 +361,7 @@ static int uhci_control(uint8_t addr, const uint8_t *setup,
     for (int i = 0; i < ntd; i++) {
         uint32_t sts = g_u.ctd[i].status;
         if (sts & (TD_STALLED | TD_DBERR | TD_BABBLE | TD_CRC)) {
-            WJZKernel_console_printf("[usb] 控制传输错误: td%d status=%x\n",
+            usb_logf("[usb] 控制传输错误: td%d status=%x\n",
                                      i, (unsigned)sts);
             rc = -2;
         }
@@ -739,7 +743,7 @@ static int uhci_setup_device(uint8_t addr) {
         WJZKernel_console_puts("[usb] 读设备描述符(8) 失败\n");
         return -2;
     }
-    WJZKernel_console_printf("[usb] dev8: %x.%x class=%x/%x ep0=%x\n",
+    usb_logf("[usb] dev8: %x.%x class=%x/%x ep0=%x\n",
                              (unsigned)dev8[0], (unsigned)dev8[1],
                              (unsigned)dev8[4], (unsigned)dev8[5],
                              (unsigned)dev8[7]);
@@ -750,7 +754,7 @@ static int uhci_setup_device(uint8_t addr) {
     if (devcls != 0x00 && devcls != 0x09) return -3;   /* 集线器等先跳过 */
 
     if (usb_set_address(addr) != 0) {
-        WJZKernel_console_printf("[usb] SET_ADDRESS(%d) 失败\n", addr);
+        usb_logf("[usb] SET_ADDRESS(%d) 失败\n", addr);
         return -4;
     }
     WJZKernel_timer_sleep_ms(10);
@@ -781,18 +785,18 @@ static int uhci_setup_device(uint8_t addr) {
 
     uint8_t proto = 0;
     int kind = uhci_parse_config(cfg, total, &iface, &ep, &maxp, &proto);
-    WJZKernel_console_printf("[usb] 配置 %d 字节: iface=%d ep=%d maxp=%d proto=%d kind=%d\n",
+    usb_logf("[usb] 配置 %d 字节: iface=%d ep=%d maxp=%d proto=%d kind=%d\n",
                              total, (int)iface, (int)ep, (int)maxp, (int)proto, kind);
     {   /* 描述符逐条打印: 解析对不上时能一眼看出是类/协议/端点哪里不同 */
         int i = 0;
         while (i + 2 <= total) {
             int blen = cfg[i];
             if (blen <= 0) break;
-            WJZKernel_console_printf("[usb]   desc@%d len=%d type=%x\n",
+            usb_logf("[usb]   desc@%d len=%d type=%x\n",
                                      i, blen, (unsigned)cfg[i + 1]);
             i += blen;
         }
-        WJZKernel_console_printf("[usb] cfg 原始:");
+        usb_logf("[usb] cfg 原始:");
         for (int i = 0; i < total && i < 64; i++)
             WJZKernel_console_printf(" %x", (unsigned)cfg[i]);
         WJZKernel_console_puts("\n");
@@ -848,7 +852,7 @@ static int uhci_setup_device(uint8_t addr) {
         int ok = 0;
         if (read_ok) {
             ok = hid_parse_report(rd, rdlen, &abs_layout);
-            WJZKernel_console_printf("[usb] 报告描述符 %d 字节: %s (btn@%d/%d X@%d/%d %d..%d Y@%d/%d %d..%d)\n",
+            usb_logf("[usb] 报告描述符 %d 字节: %s (btn@%d/%d X@%d/%d %d..%d Y@%d/%d %d..%d)\n",
                                      rdlen,
                                      ok ? "绝对坐标" : "不是绝对坐标",
                                      abs_layout.btn_off, abs_layout.btn_n,
@@ -856,7 +860,7 @@ static int uhci_setup_device(uint8_t addr) {
                                      abs_layout.x_lmin, abs_layout.x_lmax,
                                      abs_layout.y_off, abs_layout.y_size,
                                      abs_layout.y_lmin, abs_layout.y_lmax);
-            WJZKernel_console_printf("[usb] 报告描述符原文: %x %x %x %x %x %x %x %x ...\n",
+            usb_logf("[usb] 报告描述符原文: %x %x %x %x %x %x %x %x ...\n",
                                      (unsigned)rd[0], (unsigned)rd[1],
                                      (unsigned)rd[2], (unsigned)rd[3],
                                      (unsigned)rd[4], (unsigned)rd[5],
@@ -894,7 +898,7 @@ static int uhci_setup_device(uint8_t addr) {
     }
 
     if (kind == 0) {
-        WJZKernel_console_printf("[usb] 跳过 addr %d: 不是键盘/鼠标/绝对指针\n", addr);
+        usb_logf("[usb] 跳过 addr %d: 不是键盘/鼠标/绝对指针\n", addr);
         return 0;
     }
 
@@ -926,7 +930,7 @@ static int uhci_setup_device(uint8_t addr) {
          * 千万不能给它 SET_PROTOCOL(0) —— 非 boot 设备对这条请求直接
          * STALL, 端点就废了。 */
         g_abs[slot] = abs_layout;
-        WJZKernel_console_printf("[usb] 槽 %d: 绝对指针, 报告 %d 字节, 逻辑 %d..%d / %d..%d\n",
+        usb_logf("[usb] 槽 %d: 绝对指针, 报告 %d 字节, 逻辑 %d..%d / %d..%d\n",
                                  slot, maxp,
                                  abs_layout.x_lmin, abs_layout.x_lmax,
                                  abs_layout.y_lmin, abs_layout.y_lmax);
@@ -982,9 +986,9 @@ static int usb_hub_open(uint8_t addr) {
     int drc = hub_req(addr, 0xA0, 0x06, 0x2900, 0, hd, 8, 1);
     if (drc == 0 && hd[2] >= 1 && hd[2] <= 8) {
         nports = hd[2];
-        WJZKernel_console_printf("[usb] hub @%d: %d 个下游端口\n", addr, nports);
+        usb_logf("[usb] hub @%d: %d 个下游端口\n", addr, nports);
     } else {
-        WJZKernel_console_printf("[usb] hub @%d: 无 hub 描述符 (rc=%d), 按 %d 口探测\n",
+        usb_logf("[usb] hub @%d: 无 hub 描述符 (rc=%d), 按 %d 口探测\n",
                                  addr, drc, nports);
     }
 
@@ -997,12 +1001,12 @@ static int usb_hub_open(uint8_t addr) {
     for (int p = 1; p <= nports; p++) {
         uint16_t st = 0, ch = 0;
         if (hub_port_status(addr, (uint8_t)p, &st, &ch) != 0) {
-            if (p <= 2) WJZKernel_console_printf("[usb] hub 端口 %d: GET_STATUS 失败\n", p);
+            if (p <= 2) usb_logf("[usb] hub 端口 %d: GET_STATUS 失败\n", p);
             continue;
         }
         if (!(st & 0x0001)) continue;              /* 没插东西 */
 
-        WJZKernel_console_printf("[usb] hub 端口 %d: status=%x, 复位中\n",
+        usb_logf("[usb] hub 端口 %d: status=%x, 复位中\n",
                                  p, (unsigned)st);
         hub_req(addr, 0x23, HUB_SET_FEATURE, HUB_PORT_RESET, (uint8_t)p, NULL, 0, 0);
         WJZKernel_timer_sleep_ms(120);
@@ -1017,14 +1021,14 @@ static int usb_hub_open(uint8_t addr) {
         hub_req(addr, 0x23, HUB_CLEAR_FEATURE, HUB_PORT_RESET, (uint8_t)p, NULL, 0, 0);
 
         if (!(st & 0x0002)) {
-            WJZKernel_console_printf("[usb] hub 端口 %d 复位后未使能 (status=%x)\n",
+            usb_logf("[usb] hub 端口 %d 复位后未使能 (status=%x)\n",
                                      p, (unsigned)st);
             continue;
         }
 
         uint8_t child = g_next_addr++;
         int k = uhci_setup_device(child);
-        WJZKernel_console_printf("[usb] hub 端口 %d -> addr %d: %s\n", p, (int)child,
+        usb_logf("[usb] hub 端口 %d -> addr %d: %s\n", p, (int)child,
                                  k > 0 ? "就绪" : (k == 0 ? "跳过" : "失败"));
         if (k > 0) found++;
     }
@@ -1035,7 +1039,7 @@ static int usb_hub_open(uint8_t addr) {
 /* 根端口: 复位 → 分配地址 → 交给 uhci_setup_device */
 static int uhci_enum_device(int port) {
     int rst = uhci_port_reset(port);
-    WJZKernel_console_printf("[usb] 端口 %d 复位: rc=%d PORTSC=%x\n",
+    usb_logf("[usb] 端口 %d 复位: rc=%d PORTSC=%x\n",
                              port, rst, (unsigned)uhci_portsc(port));
     if (rst != 0) return -1;
     return uhci_setup_device(g_next_addr++);
@@ -1062,14 +1066,14 @@ int WJZKernel_usb_hid_abs(int idx, WJZKernel_hid_abs_t *out) {
 int WJZKernel_usb_init(void) {
     int rc = uhci_start();
     if (rc != 0) {
-        WJZKernel_console_printf("[usb] UHCI 未就绪 (rc=%d)\n", rc);
+        usb_logf("[usb] UHCI 未就绪 (rc=%d)\n", rc);
         return rc;
     }
 
     int found = 0;
     for (int port = 1; port <= 2; port++) {
         uint16_t sc = uhci_portsc(port);
-        WJZKernel_console_printf("[usb] 端口 %d: PORTSC=%x%s\n", port,
+        usb_logf("[usb] 端口 %d: PORTSC=%x%s\n", port,
                                  (unsigned)sc, (sc & PORT_CCS) ? " (有设备)" : "");
         if (!(sc & PORT_CCS)) continue;
 
@@ -1077,13 +1081,13 @@ int WJZKernel_usb_init(void) {
         int k = uhci_enum_device(port);
         if (k > 0) {
             found++;
-            WJZKernel_console_printf("[usb] 端口 %d: %s 就绪\n", port,
+            usb_logf("[usb] 端口 %d: %s 就绪\n", port,
                                      k == 1 ? "HID 键盘" :
                                      k == 2 ? "HID 鼠标" :
                                      k == 4 ? "USB 集线器 (下游已展开)" :
                                               "HID 绝对指针 (数位板/触控)");
         } else if (k < 0) {
-            WJZKernel_console_printf("[usb] 端口 %d: 枚举失败 (%d)\n", port, k);
+            usb_logf("[usb] 端口 %d: 枚举失败 (%d)\n", port, k);
         }
     }
 

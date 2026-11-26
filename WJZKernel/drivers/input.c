@@ -8,6 +8,10 @@
 #include <stdint.h>
 #include <string.h>
 
+/* USB 输入调试输出: settings.conf 里 boot_log=0 时静音 */
+#define usb_logf(...) \
+    do { if (WJZKernel_settings_boot("boot_log", 1)) WJZKernel_console_printf(__VA_ARGS__); } while (0)
+
 /* ═══════════════════════════════════════════════════════════════
  *  PS/2 键盘驱动
  * ═══════════════════════════════════════════════════════════════ */
@@ -345,7 +349,7 @@ static void usb_kbd_report(const uint8_t *r, int len) {
     static int dbg = 0;
     if (dbg < 6) {
         dbg++;
-        WJZKernel_console_printf("[usb] 键盘报告 %d 字节, 修饰=%x, 键=%x %x\n",
+        usb_logf("[usb] 键盘报告 %d 字节, 修饰=%x, 键=%x %x\n",
                                  len, r[0], r[2], r[3]);
     }
 
@@ -385,7 +389,7 @@ static void usb_mouse_report(const uint8_t *r, int len) {
     static int dbg = 0;
     if (dbg < 4) {
         dbg++;
-        WJZKernel_console_printf("[usb] 鼠标报告 %d 字节, 键=%x, dx=%d dy=%d\n",
+        usb_logf("[usb] 鼠标报告 %d 字节, 键=%x, dx=%d dy=%d\n",
                                  len, r[0], (int)(int8_t)r[1], (int)(int8_t)r[2]);
     }
 
@@ -436,10 +440,23 @@ static void usb_abs_report(int idx, const uint8_t *r, int len) {
     int32_t ay = hid_map(y, a.y_lmin, a.y_lmax, h);
 
     static int dbg = 0;
-    if (dbg < 4) {
+    if (dbg < 4 && WJZKernel_settings_boot("boot_log", 1)) {
         dbg++;
-        WJZKernel_console_printf("[usb] 绝对指针报告 %d 字节: 键=%x raw=(%d,%d) -> 屏幕 (%d,%d)\n",
+        usb_logf("[usb] 绝对指针报告 %d 字节: 键=%x raw=(%d,%d) -> 屏幕 (%d,%d)\n",
                                  len, (unsigned)btn, (int)x, (int)y, (int)ax, (int)ay);
+    }
+
+    /* settings.conf: touch_abs=0 时, 绝对坐标设备按普通鼠标解释 ——
+     * 用两次报告的差值发相对事件, 指针就不会"跳"到手指按下的位置。 */
+    if (!WJZKernel_settings_boot("touch_abs", 1)) {
+        static int32_t s_lx = -1, s_ly = -1;
+        static uint32_t s_lb = 0;
+        int32_t dx = (s_lx < 0) ? 0 : ax - s_lx;
+        int32_t dy = (s_ly < 0) ? 0 : ay - s_ly;
+        int moved = (dx || dy || (btn & 0x07) != s_lb);
+        s_lx = ax; s_ly = ay; s_lb = btn & 0x07;
+        if (moved) push_mouse_event(dx, dy, btn & 0x07);
+        return;
     }
 
     WJZKernel_input_event_t ev = {
