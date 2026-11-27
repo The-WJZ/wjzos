@@ -757,11 +757,12 @@ void kernel_main(void) {
         kprint("\n");
     }
 
-    WJZKernel_shell();
-
-    /* shell 意外返回 */
-    kprint("[内核] 终端意外退出!\n");
-    WJZKernel_power_action(WJZKERNEL_POWER_POWEROFF);
+    /* ── 登录 (passwd 里密码非空时才出登录页) ── */
+    for (;;) {
+        WJZKernel_login_run();
+        WJZKernel_shell();              /* 返回 = 执行了 logout */
+        WJZKernel_console_clear();
+    }
 }
 
 /* ═══════════════════════════════════════════════════════════════

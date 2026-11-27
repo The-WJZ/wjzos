@@ -111,6 +111,26 @@ ISO 里没有 Windows 程序，设置页编在内核里：shell 敲 `settings` �
 `Makefile` 的 `C_SRC` 和 `build-test/kernel.sh` 的 `OBJS` 都要带上 `settings`。
 initrd 的默认配置写在 `build-test/mkinitrd.sh` 里（`/etc/settings.conf`）。
 
+## 登录与账户（`login.c`）
+
+设置页的第六页「账户」只有一张卡：**修改密码**。点「修改」弹一个小窗，
+输两次（不一致会提示重来），确认后写 `/etc/passwd`，ext2 挂上时再镜像
+`/mnt/passwd`。
+
+账号文件一行一个：`名字:sha256(密码)的十六进制:uid`。默认 `wjz::0`——
+哈希为空就是免登录，开机行为跟以前完全一样。设了密码之后：
+
+- `main.c` 在 shell 之前调 `WJZKernel_login_run()`：密码非空才出登录页，
+  否则什么都不画、直接进终端。
+- 登录页：白/黑配色跟随当前主题，用户名可空（默认 `wjz`），密码只回显
+  `*`；3 次机会，全错就停在登录页等回车重来。
+- 登录成功后提示符用实际用户名；`logout` 命令退回登录页。
+- shell 里也能直接 `passwd` 改密码（同样的两次确认、`*` 回显）。
+
+密码哈希复用 `tls.c` 里的 SHA-256（新加了 `WJZKernel_sha256()` 公开入口），
+不另外抄一份实现。`login.c` 要注意的一个坑：哈希是 64 个字符，取哈希的
+缓冲必须留 65 字节以上，否则只拿到 63 个字符、永远校验失败。
+
 > 块设备/ ext2 挂载被挪到"设备驱动"之前：`/mnt/settings.conf` 只有早点挂上，
 > 磁盘里那份配置才能管住驱动之后的日志。virtio-blk 只依赖 mm + PCI 直接端口
 > 访问，提前初始化没有副作用（QEMU 实测正常）。

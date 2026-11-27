@@ -30,6 +30,9 @@
 /* shell 级当前目录 (VFS 没有 per-process cwd) */
 static char g_cwd[CWD_MAX] = "/";
 
+/* logout 命令置位, 主循环看到就退回登录页 */
+static int g_logout;
+
 /* 供标签栏保存/恢复每个终端的工作目录 */
 void WJZKernel_shell_cwd_get(char *out, int n) {
     if (!out || n <= 0) return;
@@ -506,6 +509,17 @@ static void cmd_browser(int argc, char **argv) {
 static void cmd_settings(int argc, char **argv) {
     (void)argc; (void)argv;
     WJZKernel_settings_run();
+}
+
+static void cmd_passwd(int argc, char **argv) {
+    (void)argc; (void)argv;
+    WJZKernel_login_passwd();
+}
+
+static void cmd_logout(int argc, char **argv) {
+    (void)argc; (void)argv;
+    WJZKernel_console_puts("注销: 回到登录页。\n");
+    g_logout = 1;
 }
 
 /* ── run: 装载并运行一个用户态 ELF ────────────────────────────────
@@ -1196,6 +1210,8 @@ static const shell_cmd_t g_commands[] = {
     { "user",     "user",             "运行环 3 用户态演示", cmd_user },
     { "browser",  "browser [网址]",   "打开浏览器 (可直接带网址)", cmd_browser },
     { "settings", "settings",         "设置 (读写 /etc/settings.conf)", cmd_settings },
+    { "passwd",   "passwd",           "改密码 (写 /etc/passwd)", cmd_passwd },
+    { "logout",   "logout",           "注销, 回登录页",      cmd_logout },
     { "run",      "run <ELF 路径>",   "装载并运行用户态 ELF",  cmd_run },
     { "pkg",      "pkg <子命令>",     "包管理器: list/installed/install/run/remove/info", cmd_pkg },
     { "net",      "net [子命令]",      "网络: info/dhcp/probe/ping/dns/get/test", cmd_net },
@@ -1289,7 +1305,7 @@ void WJZKernel_shell_banner(void) {
 
 void WJZKernel_shell_prompt(void) {
     WJZKernel_console_set_color(sh_fg(COL_LIGHTGREEN, COL_GREEN), sh_bg());
-    WJZKernel_console_puts("wjz");
+    WJZKernel_console_puts(WJZKernel_login_user());
     WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
     WJZKernel_console_puts("@os:");
     WJZKernel_console_set_color(sh_fg(COL_LIGHTBLUE, COL_BLUE), sh_bg());
@@ -1302,6 +1318,7 @@ void WJZKernel_shell(void) {
     WJZKernel_shell_banner();
 
     for (;;) {
+        if (g_logout) { g_logout = 0; break; }
         WJZKernel_shell_prompt();
 
         if (!read_line()) continue;             /* Ctrl-C / Ctrl-D */

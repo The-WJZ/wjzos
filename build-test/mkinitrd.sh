@@ -98,6 +98,14 @@ layout=0
 touch_abs=1
 CONF
 
+# 账户: 名字:sha256(密码)的十六进制:uid。哈希为空 = 免登录 (默认就是这样,
+# 开机直接进 shell)。用 `passwd` 改密码后, 内核会镜像到 /mnt/passwd,
+# 下次开机优先读那份, 那时就会出现登录页。
+cat > "$ROOT/etc/passwd" <<'PASSWD'
+# name:sha256(password):uid   (empty hash = no login prompt)
+wjz::0
+PASSWD
+
 echo "===== 2/3 打包 cpio newc (不压缩) ====="
 python mkinitrd_cpio.py "$ROOT" initrd.cpio
 

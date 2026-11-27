@@ -980,3 +980,11 @@ void WJZKernel_tls_close(void) {
     t_enc_out = t_enc_in = 0;
     t_app_len = t_app_off = 0;
 }
+
+/* 公开的 SHA-256 入口: login.c 算密码哈希用, 免得再抄一份实现 */
+void WJZKernel_sha256(const void *data, size_t len, uint8_t out[32]) {
+    sha256_t c;
+    sha256_init(&c);
+    sha256_update(&c, data, len);
+    sha256_final(&c, out);
+}

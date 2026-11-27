@@ -701,6 +701,14 @@ void WJZKernel_term_mouse(uint32_t buttons);
 void WJZKernel_term_apply_theme(int light);
 int  WJZKernel_term_theme_is_light(void);
 
+/* login.c — 登录 / 账户 */
+int         WJZKernel_login_run(void);
+const char *WJZKernel_login_user(void);
+void        WJZKernel_login_passwd(void);
+int         WJZKernel_login_set_password(const char *pw);
+/* tls.c 里的 SHA-256, 供密码哈希复用 */
+void       WJZKernel_sha256(const void *data, size_t len, uint8_t out[32]);
+
 /* 当前标签的行编辑缓冲区与长度 */
 char *WJZKernel_term_line(void);
 int  *WJZKernel_term_len(void);

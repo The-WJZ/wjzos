@@ -44,7 +44,7 @@ static void set_pal(int dark) {
  * 键名和桌面端一一对应；opts 里就是界面上看到的文字。
  * 桌面端是数字序号落盘（0/1/2…），这里存同一个序号。 */
 
-typedef enum { K_SWITCH, K_CHOICE } KKind;
+typedef enum { K_SWITCH, K_CHOICE, K_ACTION } KKind;
 
 typedef struct {
     const char *key;
@@ -57,10 +57,10 @@ typedef struct {
     int def;
 } KItem;
 
-#define N_ITEMS 13
-#define N_SEC   5
+#define N_ITEMS 14
+#define N_SEC   6
 
-static const char *SEC_NAME[N_SEC] = { "启动", "显示", "外观", "输入", "关于" };
+static const char *SEC_NAME[N_SEC] = { "启动", "显示", "外观", "输入", "关于", "账户" };
 
 static KItem g_items[N_ITEMS] = {
     /* 0 启动 */
@@ -93,7 +93,10 @@ static KItem g_items[N_ITEMS] = {
       { "US 101", "UK", "德语", 0 }, 3, 3, 0 },
     { "touch_abs", "触控绝对坐标", "触控屏按 HID 绝对坐标定位", K_SWITCH,
       { "关", "开", 0, 0 }, 2, 3, 1 },
-}; /* 13 items */
+    /* 5 账户 (这个不落盘, 是个动作) */
+    { "account", "修改密码", "为当前账户设置新密码 (SHA-256 存 /etc/passwd)", K_ACTION,
+      { 0 }, 0, 5, 0 },
+}; /* 14 items */
 
 /* ── 状态 ───────────────────────────────────────────────────── */
 
@@ -220,8 +223,10 @@ static void draw_choice(int x, int y, const char *value) {
 /* ── 配置文件读写 ───────────────────────────────────────────── */
 
 static KItem *item_by_key(const char *key) {
-    for (int i = 0; i < N_ITEMS; i++)
+    for (int i = 0; i < N_ITEMS; i++) {
+        if (g_items[i].kind == K_ACTION) continue;   /* 动作条目不落盘 */
         if (strcmp(g_items[i].key, key) == 0) return &g_items[i];
+    }
     return NULL;
 }
 
@@ -284,6 +289,7 @@ static int build_conf(char *buf, int cap) {
     len += snprintf(buf + len, (size_t)(cap - len),
                     "# WJZOS settings (键名与 desktop/crates/wjz-settings 一致)\n");
     for (int i = 0; i < N_ITEMS && len < cap - 32; i++) {
+        if (g_items[i].kind == K_ACTION) continue;
         len += snprintf(buf + len, (size_t)(cap - len),
                         "%s=%d\n", g_items[i].key, g_val[i]);
     }
@@ -399,6 +405,12 @@ static void redraw(void) {
             if (g_items[i].kind == K_SWITCH) {
                 draw_switch(right_edge() - 40, cy + 2, g_val[i] != 0);
                 g_row_ctl_x[g_nrows] = right_edge() - 60;
+            } else if (g_items[i].kind == K_ACTION) {
+                /* 动作行: 一颗按钮 */
+                int bx = right_edge() - 96;
+                fill(bx, cy, 92, 26, g_pal.accent);
+                draw_text(bx + 22, cy + 5, "修改", 1, 0xFFFFFF, g_pal.accent);
+                g_row_ctl_x[g_nrows] = bx;
             } else {
                 const char *v = g_items[i].opts[g_val[i]];
                 draw_choice(right_edge() - CTL_W - 4, y + (CARD_H - 26) / 2, v);
@@ -412,7 +424,7 @@ static void redraw(void) {
             y += CARD_H + CARD_GAP;
         }
 
-        if (g_sec == N_SEC - 1) {   /* 关于页：只读信息 */
+        if (g_sec == 4) {   /* 关于页：只读信息 */
             const char *rows[4][2] = {
                 { "版本",      "WJZOS 0.1.3" },
                 { "内核",      "WJZKernel · Multiboot2" },
@@ -466,8 +478,99 @@ static void screen_restore(void) {
 
 /* ── 改值 ───────────────────────────────────────────────────── */
 
+/* ── 改密码对话框 ─────────────────────────────────────────────
+ * 设置页里的「账户 → 修改密码」: 画一个居中小窗, 两次输入一致性检查,
+ * 成功后交给 login.c 的 WJZKernel_login_set_password() 落盘 + 镜像。 */
+
+static void dlg_field(int x, int y, int w, const char *val,
+                      const char *label, int focus) {
+    draw_text(x, y, label, 1, g_pal.text, g_pal.card);
+    int fy = y + 20;
+    uint32_t edge = focus ? g_pal.accent : g_pal.stroke;
+    fill(x, fy, w, 30, g_pal.base);
+    fill(x, fy, w, 1, edge);
+    fill(x, fy + 29, w, 1, edge);
+    fill(x, fy, 1, 30, edge);
+    fill(x + w - 1, fy, 1, 30, edge);
+
+    char stars[40];
+    int n = (int)strlen(val);
+    if (n > 39) n = 39;
+    for (int i = 0; i < n; i++) stars[i] = '*';
+    stars[n] = 0;
+    draw_text(x + 10, fy + 7, stars, 1, g_pal.text, g_pal.base);
+}
+
+static void dlg_draw(const char *a, const char *b, int step, const char *msg) {
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    if (!fb) return;
+
+    int w = 520, h = 250;
+    int ox = ((int)fb->width - w) / 2, oy = ((int)fb->height - h) / 2;
+
+    fill(ox - 6, oy - 6, w + 12, h + 12, g_pal.base);      /* 盖住底下的页面 */
+    fill(ox, oy, w, h, g_pal.card);
+    fill(ox, oy, w, 1, g_pal.stroke);
+    fill(ox, oy + h - 1, w, 1, g_pal.stroke);
+    fill(ox, oy, 1, h, g_pal.stroke);
+    fill(ox + w - 1, oy, 1, h, g_pal.stroke);
+
+    draw_text(ox + 24, oy + 18, "修改密码", 2, g_pal.text, g_pal.card);
+    dlg_field(ox + 24, oy + 60, w - 48, a, "新密码", step == 0);
+    dlg_field(ox + 24, oy + 118, w - 48, b, "再输一次", step == 1);
+
+    if (msg) draw_text(ox + 24, oy + h - 58, msg, 1, g_pal.accent, g_pal.card);
+    draw_text(ox + 24, oy + h - 34, "Enter 确认 · Esc 取消", 1, g_pal.sub, g_pal.card);
+}
+
+static int password_dialog(void) {
+    char a[40] = { 0 }, b[40] = { 0 };
+    int la = 0, lb = 0, step = 0;
+    const char *msg = NULL;
+
+    WJZKernel_cursor_hide();
+    for (;;) {
+        dlg_draw(a, b, step, msg);
+
+        WJZKernel_input_event_t ev;
+        WJZKernel_input_read(&ev);
+        if (ev.type != WJZKERNEL_EVENT_KEY || !ev.key.pressed) continue;
+
+        unsigned char ch = (unsigned char)ev.key.ch;
+        if (ch == 27) { WJZKernel_cursor_show(); return 0; }
+        if (ch == '\b' || ch == 127) {
+            if (step == 0 && la > 0) { a[--la] = 0; }
+            else if (step == 1 && lb > 0) { b[--lb] = 0; }
+            continue;
+        }
+        if (ch == '\n' || ch == '\r') {
+            if (step == 0) {
+                if (la == 0) { msg = "新密码不能为空"; continue; }
+                step = 1; msg = NULL; continue;
+            }
+            if (strcmp(a, b) != 0) {
+                msg = "两次输入不一致, 请重来";
+                la = lb = 0; a[0] = b[0] = 0; step = 0;
+                continue;
+            }
+            WJZKernel_login_set_password(a);
+            strcpy(g_status, "密码已写入 /etc/passwd");
+            WJZKernel_cursor_show();
+            return 1;
+        }
+        if (ch < 32 || ch >= 0x80) continue;
+        if (step == 0 && la < 39) { a[la++] = (char)ch; a[la] = 0; }
+        else if (step == 1 && lb < 39) { b[lb++] = (char)ch; b[lb] = 0; }
+    }
+}
+
 static void cycle_item(int i, int dir) {
     if (i < 0 || i >= N_ITEMS) return;
+    if (g_items[i].kind == K_ACTION) {       /* 动作: 弹对话框 */
+        password_dialog();
+        redraw();
+        return;
+    }
     int n = g_items[i].nopts;
     int v = g_val[i] + dir;
     if (v < 0) v = n - 1;
