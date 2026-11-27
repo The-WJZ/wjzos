@@ -697,6 +697,10 @@ void WJZKernel_term_init(void);
 /* 鼠标事件 (buttons bit0 = 左键); 内部处理悬停/切换/新建标签 */
 void WJZKernel_term_mouse(uint32_t buttons);
 
+/* 切换标签栏配色 (settings.conf 的 theme): 1 = 明亮, 0 = 深色 */
+void WJZKernel_term_apply_theme(int light);
+int  WJZKernel_term_theme_is_light(void);
+
 /* 当前标签的行编辑缓冲区与长度 */
 char *WJZKernel_term_line(void);
 int  *WJZKernel_term_len(void);

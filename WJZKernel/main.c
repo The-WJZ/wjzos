@@ -115,6 +115,18 @@ static void kprint_dec(uint64_t val) {
     while (n > 0) WJZKernel_console_putc(tmp[--n]);
 }
 
+/* theme 只影响文本控制台/标签栏: 1 明亮 = 浅底深字, 其他 = 深色。
+ * 像素已经画上去的旧字改不了色, 所以切明亮时清屏重来 (串口日志不受影响)。 */
+static void apply_theme_from_settings(void) {
+    int light = (WJZKernel_settings_boot("theme", 0) == 1);
+    WJZKernel_console_set_color(light ? 0 : 7, light ? 15 : 0);
+    WJZKernel_term_apply_theme(light);
+    if (light) {
+        WJZKernel_console_clear();
+        kprint("WJZOS 0.1.3  ·  明亮主题 (此前的开机日志已清屏, 串口仍保留)\n\n");
+    }
+}
+
 /* ═══════════════════════════════════════════════════════════════
  *  开机自检 (settings.conf 的 selftest=1 才跑)
  *
@@ -647,6 +659,7 @@ void kernel_main(void) {
                     /* 磁盘上有 /mnt/settings.conf 就以它为准 (上次改过的值) */
                     WJZKernel_settings_preload();
                     g_klog = WJZKernel_settings_boot("boot_log", 1);
+                    apply_theme_from_settings();
                 } else {
                     kprint("[内核] 磁盘: ext2 挂载失败\n");
                 }

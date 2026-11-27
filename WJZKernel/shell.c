@@ -126,6 +126,10 @@ static const char *mount_fstype_for(const char *path) {
     return best;
 }
 
+/* 主题相关的取色 (定义在文件末尾附近的 banner 之前) */
+static int sh_bg(void);
+static int sh_fg(int dark, int light);
+
 /* ── 行编辑 ───────────────────────────────────────────────────── */
 
 /* 读一行。Ctrl-C 返回 0 并丢弃, Ctrl-D 在空行上返回 0。
@@ -375,9 +379,9 @@ static void cmd_ls(int argc, char **argv) {
         if (WJZKernel_vfs_listdir(path, i, name, sizeof(name), &is_dir) != 0)
             break;
         if (is_dir) {
-            WJZKernel_console_set_color(COL_LIGHTBLUE, 0);
+            WJZKernel_console_set_color(sh_fg(COL_LIGHTBLUE, COL_BLUE), sh_bg());
             WJZKernel_console_printf("%s/\n", name);
-            WJZKernel_console_set_color(COL_LIGHTGRAY, 0);
+            WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
         } else {
             WJZKernel_console_printf("%s\n", name);
         }
@@ -1258,35 +1262,39 @@ static void execute(char *line) {
  *  入口
  * ═══════════════════════════════════════════════════════════════ */
 
+/* 明亮主题下文本是黑字白底, 深色主题是浅灰字黑底; 下面几个取色按主题走 */
+static int sh_bg(void) { return WJZKernel_term_theme_is_light() ? 15 : 0; }
+static int sh_fg(int dark, int light) { return WJZKernel_term_theme_is_light() ? light : dark; }
+
 void WJZKernel_shell_banner(void) {
     /* 不清屏: 保留上面已经打印完的中文启动日志, 像正常系统启动那样。
      * 想清屏可以用 clear 命令。 */
-    WJZKernel_console_set_color(COL_LIGHTCYAN, 0);
+    WJZKernel_console_set_color(sh_fg(COL_LIGHTCYAN, COL_BLUE), sh_bg());
     WJZKernel_console_puts("  +------------------------------------------+\n");
     WJZKernel_console_puts("  |                                          |\n");
     WJZKernel_console_puts("  |     W J Z O S   0 . 1 . 3                |\n");
     WJZKernel_console_puts("  |     WJZ 终端                             |\n");
     WJZKernel_console_puts("  |                                          |\n");
     WJZKernel_console_puts("  +------------------------------------------+\n");
-    WJZKernel_console_set_color(COL_LIGHTGRAY, 0);
+    WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
     WJZKernel_console_puts("\n");
     WJZKernel_console_printf("  内核就绪, 已运行 %u 秒\n\n",
                              (unsigned)WJZKernel_timer_monotonic_sec());
     WJZKernel_console_puts("  输入 ");
-    WJZKernel_console_set_color(COL_YELLOW, 0);
+    WJZKernel_console_set_color(sh_fg(COL_YELLOW, COL_BLUE), sh_bg());
     WJZKernel_console_puts("help");
-    WJZKernel_console_set_color(COL_LIGHTGRAY, 0);
+    WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
     WJZKernel_console_puts(" 查看可用命令。\n\n");
 }
 
 void WJZKernel_shell_prompt(void) {
-    WJZKernel_console_set_color(COL_LIGHTGREEN, 0);
+    WJZKernel_console_set_color(sh_fg(COL_LIGHTGREEN, COL_GREEN), sh_bg());
     WJZKernel_console_puts("wjz");
-    WJZKernel_console_set_color(COL_LIGHTGRAY, 0);
+    WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
     WJZKernel_console_puts("@os:");
-    WJZKernel_console_set_color(COL_LIGHTBLUE, 0);
+    WJZKernel_console_set_color(sh_fg(COL_LIGHTBLUE, COL_BLUE), sh_bg());
     WJZKernel_console_printf("%s", g_cwd);
-    WJZKernel_console_set_color(COL_LIGHTGRAY, 0);
+    WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
     WJZKernel_console_puts("# ");
 }
 

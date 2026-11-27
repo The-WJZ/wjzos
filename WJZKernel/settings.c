@@ -514,6 +514,12 @@ void WJZKernel_settings_run(void) {
     g_sec = 0;
     select_first();
 
+    /* 记住进来时的颜色模式: 退出时如果改过, 要把整个终端一起换掉 */
+    int theme_idx = -1;
+    for (int i = 0; i < N_ITEMS; i++)
+        if (strcmp(g_items[i].key, "theme") == 0) { theme_idx = i; break; }
+    int theme0 = theme_idx >= 0 ? g_val[theme_idx] : 0;
+
     WJZKernel_cursor_hide();
     screen_save();
     redraw();
@@ -591,6 +597,17 @@ void WJZKernel_settings_run(void) {
 
     WJZKernel_cursor_hide();
     screen_restore();
+
+    /* 颜色模式改过: 控制台和标签栏也跟着换, 旧字没法改色只能清屏重来 */
+    if (theme_idx >= 0 && g_val[theme_idx] != theme0) {
+        int light = (g_val[theme_idx] == 1);
+        WJZKernel_console_set_color(light ? 0 : 7, light ? 15 : 0);
+        WJZKernel_term_apply_theme(light);
+        WJZKernel_console_clear();
+        WJZKernel_console_puts(light
+            ? "  颜色模式已切换为 明亮 (屏幕已重绘, 之前的输出已清掉)\n\n"
+            : "  颜色模式已切换为 深色\n\n");
+    }
     WJZKernel_cursor_show();
 }
 

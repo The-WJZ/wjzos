@@ -34,14 +34,15 @@
 /* 单个标签的画面缓存上限: 1024x768x32 的控制台区域不到 3MB */
 #define PER_TAB   (1024u * 4u * 768u)
 
-#define C_BAR       0x1E1E24u
-#define C_TAB       0x282830u
-#define C_TAB_HOVER 0x2E2E37u
-#define C_TAB_ON    0x3A3A46u
-#define C_ACCENT    0x1F6FEBu
-#define C_EDGE      0x44444Fu
-#define C_TEXT      0xC8C8D2u
-#define C_TEXT_ON   0xFFFFFFu
+/* 标签栏配色: 深色是默认, 明亮主题由 WJZKernel_term_apply_theme(1) 换掉 */
+static uint32_t C_BAR       = 0x1E1E24u;
+static uint32_t C_TAB       = 0x282830u;
+static uint32_t C_TAB_HOVER = 0x2E2E37u;
+static uint32_t C_TAB_ON    = 0x3A3A46u;
+static uint32_t C_ACCENT    = 0x1F6FEBu;
+static uint32_t C_EDGE      = 0x44444Fu;
+static uint32_t C_TEXT      = 0xC8C8D2u;
+static uint32_t C_TEXT_ON   = 0xFFFFFFu;
 
 typedef struct {
     int      used;
@@ -54,6 +55,7 @@ typedef struct {
 
 static term_tab_t g_tabs[MAX_TABS];
 static int g_ok;                    /* 1 = 标签栏可用 */
+static int g_light;                 /* 1 = 明亮主题 (文本用黑字白底) */
 static int g_count;                 /* 已建标签数 */
 static int g_active;
 static int g_hover = -2;            /* -2 = 还没算过 */
@@ -226,7 +228,7 @@ static void create_tab(void) {
     WJZKernel_console_set_cursor(0, 0);
     WJZKernel_shell_set_cwd("/");
 
-    WJZKernel_console_set_color(COL_LIGHTGRAY, 0);
+    WJZKernel_console_set_color(g_light ? 0 : COL_LIGHTGRAY, g_light ? 15 : 0);
     WJZKernel_console_printf("\n  新终端 %d  (共 %d 个, 最多 %d 个)\n\n",
                              idx + 1, g_count, MAX_TABS);
     WJZKernel_shell_prompt();
@@ -316,4 +318,34 @@ int *WJZKernel_term_len(void) {
     if (g_ok) return &g_tabs[g_active].len;
     static int fb_len;
     return &fb_len;
+}
+
+/* 明亮/深色两套标签栏配色。light=1 是浅底深字, 0 回到默认深色。 */
+void WJZKernel_term_apply_theme(int light) {
+    g_light = light ? 1 : 0;
+    if (light) {
+        C_BAR       = 0xF3F3F3u;
+        C_TAB       = 0xE9E9EFu;
+        C_TAB_HOVER = 0xDCDCE4u;
+        C_TAB_ON    = 0xFFFFFFu;
+        C_ACCENT    = 0x0078D4u;
+        C_EDGE      = 0xC9C9D2u;
+        C_TEXT      = 0x2A2A32u;
+        C_TEXT_ON   = 0x101016u;
+    } else {
+        C_BAR       = 0x1E1E24u;
+        C_TAB       = 0x282830u;
+        C_TAB_HOVER = 0x2E2E37u;
+        C_TAB_ON    = 0x3A3A46u;
+        C_ACCENT    = 0x1F6FEBu;
+        C_EDGE      = 0x44444Fu;
+        C_TEXT      = 0xC8C8D2u;
+        C_TEXT_ON   = 0xFFFFFFu;
+    }
+    if (g_ok) draw_bar();
+}
+
+/* 当前是不是明亮主题 (shell 打欢迎横幅时按它选背景色) */
+int WJZKernel_term_theme_is_light(void) {
+    return g_light;
 }

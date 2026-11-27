@@ -98,8 +98,13 @@ ISO 里没有 Windows 程序，设置页编在内核里：shell 敲 `settings` �
     没有网卡记一条警告；`selftest=0` 就不跑。
   - `start_mode`：会打印实际行为（`[启动] start_mode=桌面 …`），但桌面环境
     还没做，三种取值目前都落到终端——这是明说，不是配置没生效。
-  - `theme` 仍只写文件：现在的主界面是 VGA 文本控制台，没有能换肤的
-    GUI 层，等图形桌面做出来再接。
+  - `theme=1`（明亮）：整块文本控制台换成黑字白底，标签栏换成浅灰栏底 +
+    白色选中页签 + `#0078D4` 强调色，shell 横幅/提示符/index 里目录名同步
+    换浅色取色；`theme=0/2` 保持原来的深色。
+    读取时机放在 ext2 挂载成功、第二次 preload 之后（`/etc` 那份永远是
+    initrd 默认值，磁盘上的 `/mnt/settings.conf` 才是改过的），在设置页里
+    改完退出也会立刻换肤。像素已画上去的旧字没法改色，所以切明亮时会清屏
+    （串口日志仍完整），随后打印一行 `WJZOS 0.1.3 · 明亮主题`。
 
 源码 `WJZKernel/settings.c`，入口 `WJZKernel_settings_run()`；启动流程用
 `WJZKernel_settings_preload()` + `WJZKernel_settings_boot(key, def)` 取键值。
