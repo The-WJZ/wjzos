@@ -1,1 +1,4 @@
-reg server on :8080
+WJZOS 注册服务器: http://0.0.0.0:8080  (统计页就打开 /)
+数据文件: E:\wjzos\build-test\reg-store.json
+[register] e39c99169b9e42f6 lanuser lan.user.example.com 0.1.3 boots=1
+[update] e39c99169b9e42f6 ver= 0.1.3

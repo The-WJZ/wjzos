@@ -152,7 +152,7 @@ static void save_all(void) {
 void WJZKernel_account_boot(void) {
     if (s_loaded) return;
 
-    set_str(s_endpoint, URL_MAX, "http://10.0.2.2:8080");
+    set_str(s_endpoint, URL_MAX, "http://192.168.1.221:8080");
     s_boots = 0;
 
     /* /mnt 优先, /etc 兜底 */
@@ -292,6 +292,7 @@ void WJZKernel_account_register(void) {
         WJZKernel_console_set_color(light ? 4 : 12, light ? 15 : 0);
         WJZKernel_console_printf("  上报失败: %s\n", err[0] ? err : "网络不通");
         WJZKernel_console_puts("  账号信息已保存在本机 (/etc/account.conf), 联网后再跑一次 `register`。\n");
+        WJZKernel_console_puts("  还没联网的话, 先跑 net dhcp 拿地址。\n");
     }
     WJZKernel_console_set_color(light ? 0 : 7, light ? 15 : 0);
 
@@ -321,7 +322,7 @@ void WJZKernel_account_update(void) {
     if (rc != 0) {
         WJZKernel_console_set_color(light ? 4 : 12, light ? 15 : 0);
         WJZKernel_console_printf("  连不上更新服务器: %s\n", err[0] ? err : "网络不通");
-        WJZKernel_console_puts("  地址在 /etc/account.conf 的 endpoint 里改。\n");
+        WJZKernel_console_puts("  地址可用 `account server <ip:port>` 改; 没联网先 net dhcp。\n");
     } else {
         WJZKernel_console_set_color(light ? 2 : 10, light ? 15 : 0);
         WJZKernel_console_printf("  HTTP %d, 服务器清单:\n", WJZKernel_http_last_status());
@@ -348,4 +349,18 @@ void WJZKernel_account_info(void) {
 /* 设置页按钮用: 只记下动作, 页面退出后由 shell 执行 */
 void WJZKernel_account_request(int what) {
     s_after = what;
+}
+
+/* 改上报地址。可以用完整 URL, 也可以只给 ip[:port], 自动补 http:// */
+void WJZKernel_account_set_endpoint(const char *url) {
+    WJZKernel_account_boot();
+
+    char buf[URL_MAX];
+    if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)
+        snprintf(buf, sizeof(buf), "http://%s", url);
+    else
+        snprintf(buf, sizeof(buf), "%s", url);
+
+    set_str(s_endpoint, URL_MAX, buf);
+    save_all();
 }

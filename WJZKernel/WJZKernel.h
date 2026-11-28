@@ -712,6 +712,7 @@ int         WJZKernel_account_boots(void);
 const char *WJZKernel_account_name(void);
 void        WJZKernel_account_request(int what);
 int         WJZKernel_account_take_after(void);
+void        WJZKernel_account_set_endpoint(const char *url);
 
 /* 当前标签的行编辑缓冲区与长度 */
 char *WJZKernel_term_line(void);

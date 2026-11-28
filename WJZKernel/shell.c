@@ -523,7 +523,16 @@ static void cmd_update(int argc, char **argv) {
 }
 
 static void cmd_account(int argc, char **argv) {
-    (void)argc; (void)argv;
+    if (argc >= 3 && strcmp(argv[1], "server") == 0) {
+        WJZKernel_account_set_endpoint(argv[2]);
+        WJZKernel_console_printf("上报地址已设为 %s (已写 /etc/account.conf)\n", argv[2]);
+        return;
+    }
+    if (argc >= 2 && strcmp(argv[1], "help") == 0) {
+        WJZKernel_console_puts("account          查看设备 ID / 注册状态 / 开机次数\n");
+        WJZKernel_console_puts("account server X 把上报地址改成 X (ip:port 或完整 URL)\n");
+        return;
+    }
     WJZKernel_account_info();
 }
 
