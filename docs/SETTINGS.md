@@ -111,25 +111,45 @@ ISO 里没有 Windows 程序，设置页编在内核里：shell 敲 `settings` �
 `Makefile` 的 `C_SRC` 和 `build-test/kernel.sh` 的 `OBJS` 都要带上 `settings`。
 initrd 的默认配置写在 `build-test/mkinitrd.sh` 里（`/etc/settings.conf`）。
 
-## 登录与账户（`login.c`）
+## 账号注册 / 使用统计 / 检查更新（`account.c`）
 
-设置页的第六页「账户」只有一张卡：**修改密码**。点「修改」弹一个小窗，
-输两次（不一致会提示重来），确认后写 `/etc/passwd`，ext2 挂上时再镜像
-`/mnt/passwd`。
+和登录无关：没有密码、没有登录页。目的只有三个——统计有多少台机器在用、把
+设备与版本上报、从服务器拉更新清单。
 
-账号文件一行一个：`名字:sha256(密码)的十六进制:uid`。默认 `wjz::0`——
-哈希为空就是免登录，开机行为跟以前完全一样。设了密码之后：
+- 数据文件 `/etc/account.conf`（ext2 挂上后镜像 `/mnt/account.conf`）：
 
-- `main.c` 在 shell 之前调 `WJZKernel_login_run()`：密码非空才出登录页，
-  否则什么都不画、直接进终端。
-- 登录页：白/黑配色跟随当前主题，用户名可空（默认 `wjz`），密码只回显
-  `*`；3 次机会，全错就停在登录页等回车重来。
-- 登录成功后提示符用实际用户名；`logout` 命令退回登录页。
-- shell 里也能直接 `passwd` 改密码（同样的两次确认、`*` 回显）。
+  ```
+  device_id=<16 位十六进制>
+  name=<用户名>
+  email=<邮箱>
+  registered=0/1
+  boots=<开机次数>
+  endpoint=http://10.0.2.2:8080
+  ```
 
-密码哈希复用 `tls.c` 里的 SHA-256（新加了 `WJZKernel_sha256()` 公开入口），
-不另外抄一份实现。`login.c` 要注意的一个坑：哈希是 64 个字符，取哈希的
-缓冲必须留 65 字节以上，否则只拿到 63 个字符、永远校验失败。
+- 设备 ID：拿 e1000 的 MAC 做两轮 FNV 得到 16 位十六进制；没有网卡时用开机
+  时间 + 固定盐，仍然稳定。首次启动自动生成，之后一直沿用。
+- 开机计数：`main.c` 在磁盘挂载之后调 `WJZKernel_account_boot()`，读
+  `/mnt` 优先、`/etc` 兜底，`boots+1` 后写回并镜像。
+- 注册：`register` 命令（或设置页「账户 → 注册账号」）先打印"会发送哪些字段"，
+  必须输 `y` 才发；上报走 HTTP GET 的查询参数（内核 http.c 只有 GET）：
+
+  ```
+  GET <endpoint>/api/register?device=..&name=..&email=..&ver=0.1.3&boots=..
+  ```
+
+  成功（HTTP 2xx）才把 `registered=1`；失败也保存本地，联网后再跑一次即可。
+- 更新：`update` 命令 GET `<endpoint>/api/latest?ver=0.1.3&device=..`，
+  把服务器返回的 JSON 正文打出来，版本号由人判断。
+- 设置页第六页「账户」：设备 ID / 注册状态（只读）+「注册账号」「检查更新」
+  两个动作按钮。按钮只把动作记下来并退出页面，由 shell 在页面外执行，
+  否则向导输出会被设置页的帧缓冲盖住。
+
+服务端只要按上面的路径回 200 + 一段 JSON 就行，参考
+`build-test/reg_server.py`（本地假服务器，QEMU 里 10.0.2.2 就是宿主机）。
+
+命令行里 `account` 随时看设备 ID、注册状态、开机次数和上报地址。
+
 
 > 块设备/ ext2 挂载被挪到"设备驱动"之前：`/mnt/settings.conf` 只有早点挂上，
 > 磁盘里那份配置才能管住驱动之后的日志。virtio-blk 只依赖 mm + PCI 直接端口

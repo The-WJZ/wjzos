@@ -30,9 +30,6 @@
 /* shell 级当前目录 (VFS 没有 per-process cwd) */
 static char g_cwd[CWD_MAX] = "/";
 
-/* logout 命令置位, 主循环看到就退回登录页 */
-static int g_logout;
-
 /* 供标签栏保存/恢复每个终端的工作目录 */
 void WJZKernel_shell_cwd_get(char *out, int n) {
     if (!out || n <= 0) return;
@@ -509,17 +506,25 @@ static void cmd_browser(int argc, char **argv) {
 static void cmd_settings(int argc, char **argv) {
     (void)argc; (void)argv;
     WJZKernel_settings_run();
+    /* 设置页里按了「注册账号 / 检查更新」: 页面退出后再跑, 不然输出被页面盖住 */
+    int after = WJZKernel_account_take_after();
+    if (after == 1) WJZKernel_account_register();
+    else if (after == 2) WJZKernel_account_update();
 }
 
-static void cmd_passwd(int argc, char **argv) {
+static void cmd_register(int argc, char **argv) {
     (void)argc; (void)argv;
-    WJZKernel_login_passwd();
+    WJZKernel_account_register();
 }
 
-static void cmd_logout(int argc, char **argv) {
+static void cmd_update(int argc, char **argv) {
     (void)argc; (void)argv;
-    WJZKernel_console_puts("注销: 回到登录页。\n");
-    g_logout = 1;
+    WJZKernel_account_update();
+}
+
+static void cmd_account(int argc, char **argv) {
+    (void)argc; (void)argv;
+    WJZKernel_account_info();
 }
 
 /* ── run: 装载并运行一个用户态 ELF ────────────────────────────────
@@ -1210,8 +1215,9 @@ static const shell_cmd_t g_commands[] = {
     { "user",     "user",             "运行环 3 用户态演示", cmd_user },
     { "browser",  "browser [网址]",   "打开浏览器 (可直接带网址)", cmd_browser },
     { "settings", "settings",         "设置 (读写 /etc/settings.conf)", cmd_settings },
-    { "passwd",   "passwd",           "改密码 (写 /etc/passwd)", cmd_passwd },
-    { "logout",   "logout",           "注销, 回登录页",      cmd_logout },
+    { "register", "register",         "注册账号 (上报设备/版本, 统计使用量)", cmd_register },
+    { "update",   "update",           "检查系统更新 (拉服务器版本清单)", cmd_update },
+    { "account",  "account",          "显示设备 ID / 注册状态 / 开机次数", cmd_account },
     { "run",      "run <ELF 路径>",   "装载并运行用户态 ELF",  cmd_run },
     { "pkg",      "pkg <子命令>",     "包管理器: list/installed/install/run/remove/info", cmd_pkg },
     { "net",      "net [子命令]",      "网络: info/dhcp/probe/ping/dns/get/test", cmd_net },
@@ -1305,7 +1311,7 @@ void WJZKernel_shell_banner(void) {
 
 void WJZKernel_shell_prompt(void) {
     WJZKernel_console_set_color(sh_fg(COL_LIGHTGREEN, COL_GREEN), sh_bg());
-    WJZKernel_console_puts(WJZKernel_login_user());
+    WJZKernel_console_puts("wjz");
     WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
     WJZKernel_console_puts("@os:");
     WJZKernel_console_set_color(sh_fg(COL_LIGHTBLUE, COL_BLUE), sh_bg());
@@ -1318,7 +1324,6 @@ void WJZKernel_shell(void) {
     WJZKernel_shell_banner();
 
     for (;;) {
-        if (g_logout) { g_logout = 0; break; }
         WJZKernel_shell_prompt();
 
         if (!read_line()) continue;             /* Ctrl-C / Ctrl-D */

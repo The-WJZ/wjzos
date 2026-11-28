@@ -53,7 +53,7 @@ CHEW_SRC = chewing/src/compat.c chewing/src/chewingio.c \
 
 C_SRC = main.c klib.c mm.c sched.c task.c vfs.c ipc.c \
         idt.c timer.c device.c console.c shell.c \
-        fb.c font.c cursor.c cpu.c usermode.c browser.c term.c settings.c login.c \
+        fb.c font.c cursor.c cpu.c usermode.c browser.c term.c settings.c account.c \
         heap.c chewing_port.c ime.c libc/shim.c pci.c net.c http.c html.c tls.c \
         dhcp.c py.c initrd.c virtio_blk.c ext2.c \
         $(CHEW_SRC) \

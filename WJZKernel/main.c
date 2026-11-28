@@ -673,6 +673,10 @@ void kernel_main(void) {
         }
     }
 
+    /* ── 账号/统计: 生成设备 ID、开机次数 +1, 写 account.conf ──
+     * 放在磁盘挂载之后, /mnt/account.conf 才读得到、也镜像得回去。 */
+    WJZKernel_account_boot();
+
     /* ── 阶段 3: 设备驱动 ── */
     kprint("[内核] 初始化设备驱动...\n");
     WJZKernel_display_t display;
@@ -757,12 +761,11 @@ void kernel_main(void) {
         kprint("\n");
     }
 
-    /* ── 登录 (passwd 里密码非空时才出登录页) ── */
-    for (;;) {
-        WJZKernel_login_run();
-        WJZKernel_shell();              /* 返回 = 执行了 logout */
-        WJZKernel_console_clear();
-    }
+    WJZKernel_shell();
+
+    /* shell 意外返回 */
+    kprint("[内核] 终端意外退出!\n");
+    WJZKernel_power_action(WJZKERNEL_POWER_POWEROFF);
 }
 
 /* ═══════════════════════════════════════════════════════════════
