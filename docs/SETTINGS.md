@@ -124,7 +124,7 @@ initrd 的默认配置写在 `build-test/mkinitrd.sh` 里（`/etc/settings.conf`
   email=<邮箱>
   registered=0/1
   boots=<开机次数>
-  endpoint=http://10.0.2.2:8080
+  endpoint=http://192.168.1.221:8080
   ```
 
 - 设备 ID：拿 e1000 的 MAC 做两轮 FNV 得到 16 位十六进制；没有网卡时用开机
@@ -146,7 +146,44 @@ initrd 的默认配置写在 `build-test/mkinitrd.sh` 里（`/etc/settings.conf`
   否则向导输出会被设置页的帧缓冲盖住。
 
 服务端只要按上面的路径回 200 + 一段 JSON 就行，参考
-`build-test/reg_server.py`（本地假服务器，QEMU 里 10.0.2.2 就是宿主机）。
+`build-test/reg_server.py`（局域网统计服务器，监听 `0.0.0.0:8080`，数据落
+`build-test/reg-store.json`，浏览器打开 `http://<本机IP>:8080/` 就是统计页）。
+
+### 同一局域网怎么用（含 UTM）
+
+1. 服务器端（这台 Windows）：
+
+   ```powershell
+   E:\toolchain\msys64\clang64\bin\python.exe E:\wjzos\build-test\reg_server.py 8080
+   ```
+
+   还要放行 8080 入站，否则别的机器连不进来（需要管理员）：
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "WJZOS reg server 8080" -Direction Inbound `
+     -Protocol TCP -LocalPort 8080 -Action Allow -Profile Any
+   ```
+
+2. 系统这端：默认上报地址就是 `http://192.168.1.221:8080`，换机器/换网改它：
+
+   ```
+   wjz@os:# account server 192.168.1.100:8080
+   wjz@os:# account            # 核对"上报地址"这一行
+   ```
+
+   不带协议时自动补 `http://`，改完写进 `account.conf`。
+
+3. UTM 里网络模式决定能不能通：
+
+   - **共享网络（Shared，默认）**：guest 是 `192.168.64.x`，网关 `192.168.64.1`，
+     经宿主 NAT 出去，能访问宿主的 `192.168.1.221`。
+   - **桥接（Bridged）**：guest 直接拿 `192.168.1.x`，此时宿主机防火墙必须放行 8080。
+
+   内核默认静态地址是 QEMU 那套 `10.0.2.15/10.0.2.2`，在 UTM 下不动它就连不上，
+   所以开机先 `net dhcp`，再 `register`。
+
+4. 验证：`register` → 输用户名/邮箱 → `y`，出现"注册成功（HTTP 200）"；
+   宿主浏览器开 `http://192.168.1.221:8080/`，设备数和累计开机各加一。
 
 命令行里 `account` 随时看设备 ID、注册状态、开机次数和上报地址。
 
@@ -194,3 +231,4 @@ cd desktop/crates/wjz-settings && cargo run --release
 - 响应式断点（窄屏收起侧栏、手机宽度改单列）还没做
 - 国际化、搜索框、插件设置页（ClassIsland 那套 `SettingsExpander` 的扩展机制）
 - Iced 的 debug 版启动要 20 秒左右（wgpu 初始化 + 250MB 二进制），日常用 release 版
+
