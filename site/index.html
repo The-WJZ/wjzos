@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0B0E14">
   <meta name="description" content="WJZOS 0.1.16：x86_64 自研微内核操作系统。从引导到 Shell 全部自研。下载 44.4 MB ISO，在 QEMU 或 UTM 中运行。">
-  <title>WJZOS — 一个 20 MB 的自研操作系统</title>
+  <title>WJZOS — 一个 44.4 MB 的自研操作系统</title>
   <link rel="stylesheet" href="style.css">
   <script src="main.js" defer></script>
 </head>
@@ -25,15 +25,14 @@
     <section class="hero section container">
       <div class="hero-copy">
         <p class="eyebrow"><span class="status-dot"></span> INDEPENDENT KERNEL PROJECT</p>
-        <h1>一个 <span class="accent">20 MB</span> 的<br>自研操作系统</h1>
+        <h1>一个 <span class="accent">44.4 MB</span> 的<br>自研操作系统</h1>
         <p class="hero-subtitle">WJZOS 0.1.16 · x86_64 微内核 · 从引导到 Shell 全部自己写</p>
         <p class="hero-description">不是 Linux 发行版，也不依赖 Linux 内核。一个从引导、设备驱动到终端环境独立实现的操作系统实验项目。</p>
         <div class="hero-actions">
           <a class="button button-primary" href="download.html">下载 0.1.16 <span>· 44.4 MB</span></a>
-          <!-- TODO: 源码仓库地址 -->
-          <a class="button button-secondary" href="#" aria-label="源码仓库地址待补充">查看源码 <span aria-hidden="true">↗</span></a>
+          <a class="button button-secondary" href="https://github.com/The-WJZ/wjzos" target="_blank" rel="noopener">查看源码 <span aria-hidden="true">↗</span></a>
         </div>
-        <div class="hero-meta"><span>BIOS + UEFI</span><span>256 MB 可启动</span><span>MIT License</span></div>
+        <div class="hero-meta"><span>BIOS + UEFI</span><span>256 MB 内存可启动</span><span>MIT License</span></div>
       </div>
       <div class="terminal-card" aria-label="终端示意，非真实系统截图">
         <div class="terminal-top"><span class="terminal-lights"><i></i><i></i><i></i></span><span>WJZOS / KERNEL CONSOLE</span><span class="terminal-live">● READY</span></div>
@@ -59,7 +58,7 @@
       <div class="card-grid three">
         <article class="info-card"><span class="card-index">01</span><div class="line-icon" aria-hidden="true">⌘</div><h3>自研微内核</h3><p>x86_64 架构，内核约 20,000 行 C、57 个源文件。从引导到 Shell 均为自研实现。</p></article>
         <article class="info-card"><span class="card-index">02</span><div class="line-icon" aria-hidden="true">▤</div><h3>内核内建界面</h3><p>启动后进入内核终端。设置页、账户页、浏览器与 MiniPy 都集成在系统环境中。</p></article>
-        <article class="info-card"><span class="card-index">03</span><div class="line-icon" aria-hidden="true">20</div><h3>20 MB 就能跑</h3><p>ISO 约 20.2 MB，BIOS 与 UEFI 双引导；光盘可直接启动，也可 dd 到 U 盘。BIOS 下 96 MB 内存实测可启动。</p></article>
+        <article class="info-card"><span class="card-index">03</span><div class="line-icon" aria-hidden="true">44</div><h3>44.4 MB 就能跑</h3><p>ISO 为 44.4 MB（46,510,080 字节），BIOS 与 UEFI 双引导；光盘可直接启动，也可 dd 到 U 盘。BIOS 下 96 MB 内存实测可启动。</p></article>
       </div>
     </section>
 

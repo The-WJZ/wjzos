@@ -67,8 +67,8 @@ home = home.replace(
     '<a class="button button-primary" href="#/download"><span class="btn-label">下载 0.1.16</span> <span class="btn-sub">· 44.4 MB</span></a>',
 )
 home = home.replace(
-    '<a class="button button-secondary" href="#" aria-label="源码仓库地址待补充">查看源码 <span aria-hidden="true">↗</span></a>',
-    '<a class="button button-secondary" href="#" aria-label="源码仓库地址待补充"><span>查看源码</span><span aria-hidden="true">↗</span></a>',
+    '<a class="button button-secondary" href="https://github.com/The-WJZ/wjzos" target="_blank" rel="noopener">查看源码 <span aria-hidden="true">↗</span></a>',
+    '<a class="button button-secondary" href="https://github.com/The-WJZ/wjzos" target="_blank" rel="noopener"><span>查看源码</span><span aria-hidden="true">↗</span></a>',
 )
 home = home.replace(
     '<a class="button button-primary" href="download.html">前往下载 <span>→</span></a>',
@@ -86,11 +86,11 @@ docs_frag = adapt_links(docs_frag)
 dl_frag = inner_main(download)
 dl_frag = dl_frag.replace(
     '<a class="button button-primary download-button" href="/download/wjzos-0.1.16.iso" download>下载 WJZOS 0.1.16 <span>44.4 MB ↓</span></a>',
-    '<a class="button button-primary download-button" href="./wjzos.iso" download="wjzos-0.1.16.iso"><span class="btn-label">下载 WJZOS 0.1.16</span> <span class="btn-sub">44.4 MB ↓</span></a>',
+    '<a class="button button-primary download-button" href="https://gh-proxy.org/https://raw.githubusercontent.com/The-WJZ/wjzos/main/wjzos.iso" download="wjzos-0.1.16.iso"><span class="btn-label">下载 WJZOS 0.1.16</span> <span class="btn-sub">44.4 MB ↓</span></a>',
 )
 dl_frag = dl_frag.replace(
     '<p class="latest-url">固定最新地址：<a href="/wjzos.iso"><code>/wjzos.iso</code></a> 永远指向最新版本。可将此地址加入书签。</p>',
-    '<p class="latest-url">固定最新地址：<a href="./wjzos.iso" download="wjzos-0.1.16.iso"><code>wjzos.iso</code></a> 永远指向最新版本。可将此地址加入书签。</p>',
+    '<p class="latest-url">主按钮使用国内加速镜像（第三方公益代理，指向 GitHub 上的同一文件）；如镜像失败，可改用 <a href="./wjzos.iso" download="wjzos-0.1.16.iso"><code>GitHub 直连</code></a>，下载后请用上方 SHA256 校验。</p>',
 )
 dl_frag = dl_frag.replace(
     '<p><strong>暂无 GUI 桌面：</strong>启动后进入的是内核终端，不是图形桌面环境。</p>',
@@ -192,7 +192,7 @@ doc = (
     '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
     '  <meta name="theme-color" content="#0B0E14">\n'
     '  <meta name="description" content="WJZOS 0.1.16：x86_64 自研微内核操作系统。从引导到 Shell 全部自研。44.4 MB ISO，在 QEMU 或 UTM 中运行。">\n'
-    '  <title>WJZOS — 一个 20 MB 的自研操作系统</title>\n'
+    '  <title>WJZOS — 一个 44.4 MB 的自研操作系统</title>\n'
     '  <style>\n' + css + '\n  </style>\n'
     '</head>\n<body>\n'
     '  <a class="skip-link" href="#main">跳到主要内容</a>\n'
@@ -222,8 +222,10 @@ assert doc.count('data-view=') == 3
 assert 'class="btn-label"' in doc and 'class="btn-sub"' in doc
 assert old_rule not in doc
 assert 'iso-availability' not in doc
-assert doc.count('href="./wjzos.iso"') == 2, doc.count('href="./wjzos.iso"')
+assert doc.count('href="./wjzos.iso"') == 1, doc.count('href="./wjzos.iso"')
+assert doc.count('href="https://gh-proxy.org/https://raw.githubusercontent.com/The-WJZ/wjzos/main/wjzos.iso"') == 1
 assert doc.count('download="wjzos-0.1.16.iso"') == 2
+assert '20 MB' not in doc and '20.2 MB' not in doc
 for marker in ('id="about"', 'id="features"', 'id="run"', 'id="versions"', 'data-tab="qemu"', 'data-tab="utm"'):
     assert marker in doc, marker
 
