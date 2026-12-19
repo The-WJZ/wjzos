@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0B0E14">
   <meta name="description" content="WJZOS 0.1.16：x86_64 自研微内核操作系统。从引导到 Shell 全部自研。44.4 MB ISO，在 QEMU 或 UTM 中运行。">
-  <title>WJZOS — 一个 20 MB 的自研操作系统</title>
+  <title>WJZOS — 一个 44.4 MB 的自研操作系统</title>
   <style>
 /* WJZOS — minimal kernel-project design system */
 :root {
@@ -236,14 +236,14 @@ h3 { margin-bottom: 8px; font-size: 17px; line-height: 1.4; }
 <section class="hero section container">
       <div class="hero-copy">
         <p class="eyebrow"><span class="status-dot"></span> INDEPENDENT KERNEL PROJECT</p>
-        <h1>一个 <span class="accent">20 MB</span> 的<br>自研操作系统</h1>
+        <h1>一个 <span class="accent">44.4 MB</span> 的<br>自研操作系统</h1>
         <p class="hero-subtitle">WJZOS 0.1.16 · x86_64 微内核 · 从引导到 Shell 全部自己写</p>
         <p class="hero-description">不是 Linux 发行版，也不依赖 Linux 内核。一个从引导、设备驱动到终端环境独立实现的操作系统实验项目。</p>
         <div class="hero-actions">
           <a class="button button-primary" href="#/download"><span class="btn-label">下载 0.1.16</span> <span class="btn-sub">· 44.4 MB</span></a>
-          <a class="button button-secondary" href="#" aria-label="源码仓库地址待补充"><span>查看源码</span><span aria-hidden="true">↗</span></a>
+          <a class="button button-secondary" href="https://github.com/The-WJZ/wjzos" target="_blank" rel="noopener"><span>查看源码</span><span aria-hidden="true">↗</span></a>
         </div>
-        <div class="hero-meta"><span>BIOS + UEFI</span><span>256 MB 可启动</span><span>MIT License</span></div>
+        <div class="hero-meta"><span>BIOS + UEFI</span><span>256 MB 内存可启动</span><span>MIT License</span></div>
       </div>
       <div class="terminal-card" aria-label="终端示意，非真实系统截图">
         <div class="terminal-top"><span class="terminal-lights"><i></i><i></i><i></i></span><span>WJZOS / KERNEL CONSOLE</span><span class="terminal-live">● READY</span></div>
@@ -269,7 +269,7 @@ h3 { margin-bottom: 8px; font-size: 17px; line-height: 1.4; }
       <div class="card-grid three">
         <article class="info-card"><span class="card-index">01</span><div class="line-icon" aria-hidden="true">⌘</div><h3>自研微内核</h3><p>x86_64 架构，内核约 20,000 行 C、57 个源文件。从引导到 Shell 均为自研实现。</p></article>
         <article class="info-card"><span class="card-index">02</span><div class="line-icon" aria-hidden="true">▤</div><h3>内核内建界面</h3><p>启动后进入内核终端。设置页、账户页、浏览器与 MiniPy 都集成在系统环境中。</p></article>
-        <article class="info-card"><span class="card-index">03</span><div class="line-icon" aria-hidden="true">20</div><h3>20 MB 就能跑</h3><p>ISO 约 20.2 MB，BIOS 与 UEFI 双引导；光盘可直接启动，也可 dd 到 U 盘。BIOS 下 96 MB 内存实测可启动。</p></article>
+        <article class="info-card"><span class="card-index">03</span><div class="line-icon" aria-hidden="true">44</div><h3>44.4 MB 就能跑</h3><p>ISO 为 44.4 MB（46,510,080 字节），BIOS 与 UEFI 双引导；光盘可直接启动，也可 dd 到 U 盘。BIOS 下 96 MB 内存实测可启动。</p></article>
       </div>
     </section>
 
@@ -363,8 +363,8 @@ h3 { margin-bottom: 8px; font-size: 17px; line-height: 1.4; }
       <div class="download-card-head"><div><span class="eyebrow">LATEST RELEASE</span><h2>WJZOS <span class="accent">0.1.16</span></h2><p>发布日期：2026-12-19</p></div><span class="file-type">ISO IMAGE</span></div>
       <div class="spec-grid"><div><span>文件名</span><strong class="mono">wjzos-0.1.16.iso</strong></div><div><span>文件大小</span><strong>46,510,080 字节 / 约 44.4 MB</strong></div><div><span>启动方式</span><strong>BIOS + UEFI，光盘或 U 盘均可</strong></div><div><span>许可证</span><strong>MIT</strong></div></div>
       <div class="hash-area"><div><span class="field-label">SHA256</span><code id="sha256">83C6284C96ADC15A3A62EA9B98520DA9A870A3CD9475D00BC319FE15341CA434</code></div><button class="button button-secondary copy-button" type="button" data-copy="83C6284C96ADC15A3A62EA9B98520DA9A870A3CD9475D00BC319FE15341CA434"><span class="copy-label">复制 SHA256</span></button></div>
-      <a class="button button-primary download-button" href="./wjzos.iso" download="wjzos-0.1.16.iso"><span class="btn-label">下载 WJZOS 0.1.16</span> <span class="btn-sub">44.4 MB ↓</span></a>
-      <p class="latest-url">固定最新地址：<a href="./wjzos.iso" download="wjzos-0.1.16.iso"><code>wjzos.iso</code></a> 永远指向最新版本。可将此地址加入书签。</p>
+      <a class="button button-primary download-button" href="https://gh-proxy.org/https://raw.githubusercontent.com/The-WJZ/wjzos/main/wjzos.iso" download="wjzos-0.1.16.iso"><span class="btn-label">下载 WJZOS 0.1.16</span> <span class="btn-sub">44.4 MB ↓</span></a>
+      <p class="latest-url">主按钮使用国内加速镜像（第三方公益代理，指向 GitHub 上的同一文件）；如镜像失败，可改用 <a href="./wjzos.iso" download="wjzos-0.1.16.iso"><code>GitHub 直连</code></a>，下载后请用上方 SHA256 校验。</p>
     </section>
 
     <section class="content-section"><div class="section-heading"><div><p class="eyebrow">01 / VERIFY</p><h2>校验文件完整性</h2></div></div><p class="section-lead">下载完成后，计算本地文件的 SHA256，并与上方值逐字符比较。</p>
