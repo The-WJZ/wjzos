@@ -184,7 +184,7 @@ header = '''  <header class="site-header">
     </div>
   </header>'''
 
-footer = '''  <footer class="site-footer"><div class="container footer-inner"><a class="brand" href="#/home"><span class="brand-mark">W</span><span>WJZOS</span></a><p>Independent x86_64 microkernel project.</p><div class="footer-links"><a href="#/docs">文档</a><a href="#/download">下载</a><a href="#/home">首页</a><a href="#" aria-label="联系邮箱待补充">联系邮箱</a></div><span class="license">MIT License · © 2026 WJZOS</span></div></footer>'''
+footer = '''  <footer class="site-footer"><div class="container footer-inner"><a class="brand" href="#/home"><span class="brand-mark">W</span><span>WJZOS</span></a><p>Independent x86_64 microkernel project.</p><div class="footer-links"><a href="#/docs">文档</a><a href="#/download">下载</a><a href="#/home">首页</a><a href="https://afdian.com/a/Thewjz" target="_blank" rel="noopener">爱发电支持</a></div><span class="license">MIT License · © 2026 WJZOS</span></div></footer>'''
 
 doc = (
     '<!doctype html>\n<html lang="zh-CN">\n<head>\n'

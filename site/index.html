@@ -31,8 +31,9 @@
         <div class="hero-actions">
           <a class="button button-primary" href="download.html">下载 0.1.16 <span>· 44.4 MB</span></a>
           <a class="button button-secondary" href="https://github.com/The-WJZ/wjzos" target="_blank" rel="noopener">查看源码 <span aria-hidden="true">↗</span></a>
+          <a class="button button-secondary" href="https://afdian.com/a/Thewjz" target="_blank" rel="noopener"><span>爱发电支持</span><span aria-hidden="true">♥</span></a>
         </div>
-        <div class="hero-meta"><span>BIOS + UEFI</span><span>256 MB 内存可启动</span><span>MIT License</span></div>
+        <div class="hero-meta"><span>BIOS + UEFI</span><span>32 MB 内存可启动</span><span>MIT License</span></div>
       </div>
       <div class="terminal-card" aria-label="终端示意，非真实系统截图">
         <div class="terminal-top"><span class="terminal-lights"><i></i><i></i><i></i></span><span>WJZOS / KERNEL CONSOLE</span><span class="terminal-live">● READY</span></div>
@@ -48,8 +49,8 @@
         </div>
       </div>
       <div class="command-strip">
-        <div><span class="command-label">QUICK START</span><code>qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256</code></div>
-        <button class="copy-button" type="button" data-copy="qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256" aria-label="复制 QEMU 启动命令"><span class="copy-icon" aria-hidden="true">▢</span><span class="copy-label">复制</span></button>
+        <div><span class="command-label">QUICK START</span><code>qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 32</code></div>
+        <button class="copy-button" type="button" data-copy="qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 32" aria-label="复制 QEMU 启动命令"><span class="copy-icon" aria-hidden="true">▢</span><span class="copy-label">复制</span></button>
       </div>
     </section>
 
@@ -58,7 +59,7 @@
       <div class="card-grid three">
         <article class="info-card"><span class="card-index">01</span><div class="line-icon" aria-hidden="true">⌘</div><h3>自研微内核</h3><p>x86_64 架构，内核约 20,000 行 C、57 个源文件。从引导到 Shell 均为自研实现。</p></article>
         <article class="info-card"><span class="card-index">02</span><div class="line-icon" aria-hidden="true">▤</div><h3>内核内建界面</h3><p>启动后进入内核终端。设置页、账户页、浏览器与 MiniPy 都集成在系统环境中。</p></article>
-        <article class="info-card"><span class="card-index">03</span><div class="line-icon" aria-hidden="true">44</div><h3>44.4 MB 就能跑</h3><p>ISO 为 44.4 MB（46,510,080 字节），BIOS 与 UEFI 双引导；光盘可直接启动，也可 dd 到 U 盘。BIOS 下 96 MB 内存实测可启动。</p></article>
+        <article class="info-card"><span class="card-index">03</span><div class="line-icon" aria-hidden="true">44</div><h3>44.4 MB 就能跑</h3><p>ISO 为 44.4 MB（46,510,080 字节），BIOS 与 UEFI 双引导；光盘可直接启动，也可 dd 到 U 盘。BIOS 下 32 MB 内存实测可启动。</p></article>
       </div>
     </section>
 
@@ -87,17 +88,17 @@
           <ol class="steps">
             <li><span>下载</span><p>获取 <a href="download.html">wjzos-0.1.16.iso</a>，放到工作目录。</p></li>
             <li><span>安装</span><p>确认系统已安装 QEMU，并可调用 <code>qemu-system-x86_64</code>。</p></li>
-            <li><span>启动</span><p>执行下面的命令，分配 256 MB 内存。</p></li>
+            <li><span>启动</span><p>执行下面的命令，分配 32 MB 内存。</p></li>
             <li><span>操作</span><p>启动后进入内核终端，使用键盘与指针进行交互。</p></li>
           </ol>
-          <div class="code-block"><code>qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256</code><button class="copy-button" type="button" data-copy="qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256">复制命令</button></div>
+          <div class="code-block"><code>qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 32</code><button class="copy-button" type="button" data-copy="qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 32">复制命令</button></div>
         </section>
         <section class="tab-panel" id="panel-utm" role="tabpanel" aria-labelledby="tab-utm" data-panel="utm" hidden>
           <div class="step-heading"><span class="step-number">02</span><div><h3>使用 UTM（iPad）启动</h3><p>选择 x86_64 半虚拟化环境。</p></div></div>
           <ol class="steps">
             <li><span>下载</span><p>在 iPad 上下载 <a href="download.html">WJZOS 0.1.16 ISO</a>。</p></li>
             <li><span>新建虚拟机</span><p>在 UTM 中创建 x86_64 虚拟机，使用半虚拟化配置。</p></li>
-            <li><span>挂载镜像</span><p>将 wjzos-0.1.16.iso 作为启动介质，分配至少 256 MB 内存。</p></li>
+            <li><span>挂载镜像</span><p>将 wjzos-0.1.16.iso 作为启动介质，分配至少 32 MB 内存。</p></li>
             <li><span>启动</span><p>启动虚拟机。系统进入内核终端后即可开始操作。</p></li>
           </ol>
           <p class="notice">不同 UTM 版本的菜单名称可能不同；这里描述的是配置步骤，不代表所有设备均已验证。</p>
@@ -129,6 +130,6 @@
     </section>
   </main>
 
-  <footer class="site-footer"><div class="container footer-inner"><a class="brand" href="index.html"><span class="brand-mark">W</span><span>WJZOS</span></a><p>Independent x86_64 microkernel project.</p><div class="footer-links"><a href="docs.html">文档</a><a href="download.html">下载</a><a href="#" aria-label="联系邮箱待补充">联系邮箱 <!-- TODO: 联系邮箱 --></a></div><span class="license">MIT License · © 2026 WJZOS</span></div></footer>
+  <footer class="site-footer"><div class="container footer-inner"><a class="brand" href="index.html"><span class="brand-mark">W</span><span>WJZOS</span></a><p>Independent x86_64 microkernel project.</p><div class="footer-links"><a href="docs.html">文档</a><a href="download.html">下载</a><a href="https://afdian.com/a/Thewjz" target="_blank" rel="noopener">爱发电支持</a></div><span class="license">MIT License · © 2026 WJZOS</span></div></footer>
 </body>
 </html>
