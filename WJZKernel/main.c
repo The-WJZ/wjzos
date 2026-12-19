@@ -87,32 +87,42 @@ void serial_putc(char c) {
  * console 未 init 也没关系: g_cx/g_cy 静态初值就是 (0,0), 直接写
  * 0xB8000。
  */
-/* settings.conf 里的 boot_log=0 时, 这之后的开机日志一律不打印 */
-static int g_klog = 1;
+/* 开机日志: 默认静默 (屏幕上只有一行启动提示和一行版本号),
+ * settings.conf 里 boot_log=1 才把初始化过程逐条打到屏幕上。
+ * 串口不受开关影响, 永远是全量日志, 排障时看串口即可。 */
+static int g_klog = 0;
+
+/* 日志字符: 上屏看 g_klog, 串口始终输出 */
+static void kputc(char c) {
+    if (g_klog) WJZKernel_console_putc(c);
+    else        serial_putc(c);
+}
 
 static void kprint(const char *s) {
-    if (!g_klog) return;
+    while (*s) kputc(*s++);
+}
+
+/* 错误/警告: 不管 boot_log 开关都上屏 —— 静默也不能把故障藏起来 */
+static void kwarn(const char *s) {
     while (*s) WJZKernel_console_putc(*s++);
 }
 
 static void kprint_hex(uint64_t val) {
     const char *hex = "0123456789abcdef";
-    if (!g_klog) return;
     for (int i = 60; i >= 0; i -= 4)
-        WJZKernel_console_putc(hex[(val >> i) & 0xf]);
+        kputc(hex[(val >> i) & 0xf]);
 }
 
 /* 十进制输出 (parse_multiboot2 打印 MB 数用) */
 static void kprint_dec(uint64_t val) {
     char tmp[21];
     int  n = 0;
-    if (!g_klog) return;
-    if (val == 0) { WJZKernel_console_putc('0'); return; }
+    if (val == 0) { kputc('0'); return; }
     while (val > 0 && n < (int)sizeof(tmp)) {
         tmp[n++] = (char)('0' + (val % 10));
         val /= 10;
     }
-    while (n > 0) WJZKernel_console_putc(tmp[--n]);
+    while (n > 0) kputc(tmp[--n]);
 }
 
 /* theme 只影响文本控制台/标签栏: 1 明亮 = 浅底深字, 其他 = 深色。
@@ -123,7 +133,7 @@ static void apply_theme_from_settings(void) {
     WJZKernel_term_apply_theme(light);
     if (light) {
         WJZKernel_console_clear();
-        kprint("WJZOS 0.1.3  ·  明亮主题 (此前的开机日志已清屏, 串口仍保留)\n\n");
+        kprint("WJZOS " WJZ_VERSION "  ·  明亮主题 (此前的开机日志已清屏, 串口仍保留)\n\n");
     }
 }
 
@@ -304,7 +314,8 @@ extern void *multiboot_info;
 #define MB2_MAGIC          0x36D76289u
 #define MB1_MAGIC          0x2BADB002u
 #define MB2_TAG_END        0
-#define MB2_TAG_BASIC_MEM  1
+#define MB2_TAG_CMDLINE    1
+#define MB2_TAG_BASIC_MEM  4
 #define MB2_TAG_MODULE     3
 #define MB2_TAG_MMAP       6
 #define MB2_MMAP_AVAILABLE 1
@@ -393,7 +404,13 @@ static void parse_multiboot2(void) {
         if (type == MB2_TAG_END) break;
         if (size < 8) break;                     /* 坏 tag, 别越界 */
 
-        if (type == MB2_TAG_BASIC_MEM && size >= 16) {
+        if (type == MB2_TAG_CMDLINE && size >= 8) {
+            const char *s = (const char *)(tag + 8);
+            uint32_t n = size - 8;
+            if (n >= sizeof(g_boot.cmdline)) n = sizeof(g_boot.cmdline) - 1;
+            memcpy(g_boot.cmdline, s, n);
+            g_boot.cmdline[n] = '\0';
+        } else if (type == MB2_TAG_BASIC_MEM && size >= 16) {
             upper_kb = *(uint32_t *)(tag + 12);
         } else if (type == MB2_TAG_MODULE && size >= 16) {
             /* type 3: [u32 mod_start][u32 mod_end][u32 cmdline][u32 reserved]
@@ -460,6 +477,20 @@ static void parse_multiboot1(void) {
 
     const uint8_t *info = (const uint8_t *)multiboot_info;
     uint32_t flags = *(const uint32_t *)(info + 0);
+
+    /* bit 2: cmdline (QEMU -append / GRUB 都能给) */
+    if (flags & (1u << 2)) {
+        uint32_t caddr = *(const uint32_t *)(info + 16);
+        const char *s = (const char *)(uintptr_t)caddr;
+        if (s) {
+            uint32_t i = 0;
+            while (s[i] && i < sizeof(g_boot.cmdline) - 1) {
+                g_boot.cmdline[i] = s[i];
+                i++;
+            }
+            g_boot.cmdline[i] = '\0';
+        }
+    }
 
     /* bit 6: mmap 可用 */
     if (flags & (1u << 6)) {
@@ -553,14 +584,15 @@ void kernel_main(void) {
     /* 先把屏幕清干净, 否则开机日志会和 SeaBIOS/iPXE 的残留文字叠在一起 */
     WJZKernel_console_init();
 
-    /* 顶部标签栏必须在任何开机日志之前就位, 否则头几行会被栏压住 */
-    WJZKernel_term_init();
+    /* 顶部标签栏挪到开机动画之后再画: 动画要占满整屏, 先画会被盖掉 */
 
     /* ── 阶段 0: 串口调试 ── */
     serial_init();
+    /* 静默启动: 屏幕上只留这一行, 让人知道机器活着; 详细日志进串口 */
+    kwarn("WJZOS " WJZ_VERSION "  正在启动...\n");
     kprint("\n");
     kprint("==========================================\n");
-    kprint("          WJZOS v0.1.3  自制微内核\n");
+    kprint("          WJZOS v" WJZ_VERSION "  自制微内核\n");
     kprint("==========================================\n");
     kprint("\n");
 
@@ -568,6 +600,16 @@ void kernel_main(void) {
     kprint("[内核] 初始化中断与定时器...\n");
     WJZKernel_idt_init();
     WJZKernel_timer_init();
+
+    /* ── 开机动画: WJZOS 五个大字 + 进度条, 约 1.2 秒 ──
+     * 必须排在 timer_init 之后 (排帧靠 timer_sleep_ms), 又在标签栏
+     * 和所有上屏日志之前 (它要独占整块屏幕, 播完再清屏)。 */
+    WJZKernel_boot_animation();
+    WJZKernel_console_clear();
+    WJZKernel_console_puts("WJZOS " WJZ_VERSION "  正在启动...\n");
+
+    /* 顶部标签栏必须在任何开机日志之前就位, 否则头几行会被栏压住 */
+    WJZKernel_term_init();
 
     /* ── 阶段 1: 内存管理 ── */
     kprint("[内核] 解析启动信息...\n");
@@ -630,7 +672,7 @@ void kernel_main(void) {
         kprint(" KB) ...\n");
         int nfiles = WJZKernel_initrd_load(g_boot.initrd_base, g_boot.initrd_size);
         if (nfiles <= 0)
-            kprint("[内核] initrd: 没有解出文件\n");
+            kwarn("[启动] initrd 解包失败, /bin 会是空的\n");
     } else {
         kprint("[内核] initrd: 启动信息里没有 module\n");
     }
@@ -639,7 +681,7 @@ void kernel_main(void) {
      * 文件在 initrd 或磁盘上, 所以只能等 initrd 解包完之后读; 之前那些
      * 内存/VFS/initrd 的结构性日志压不掉, 也不该压 (出问题时唯一的线索)。 */
     WJZKernel_settings_preload();
-    g_klog = WJZKernel_settings_boot("boot_log", 1);
+    g_klog = WJZKernel_settings_boot("boot_log", 0);
 
     /* ── 块设备 + 磁盘文件系统 ──
      * 提前到驱动初始化之前: 放在这里, /mnt/settings.conf 里的设置
@@ -658,17 +700,37 @@ void kernel_main(void) {
                     kprint("[内核] 磁盘: ext2 已挂载到 /mnt\n");
                     /* 磁盘上有 /mnt/settings.conf 就以它为准 (上次改过的值) */
                     WJZKernel_settings_preload();
-                    g_klog = WJZKernel_settings_boot("boot_log", 1);
+                    g_klog = WJZKernel_settings_boot("boot_log", 0);
                     apply_theme_from_settings();
                 } else {
-                    kprint("[内核] 磁盘: ext2 挂载失败\n");
+                    kwarn("[启动] ext2 挂载失败, 商店装的应用不会保存\n");
                 }
             } else {
-                kprint("[内核] 磁盘: 不是 ext2 (或不支持的块大小), 未挂载\n");
+                kwarn("[启动] 磁盘不是 ext2, 未挂载 (/mnt 不可写)\n");
             }
         } else {
             kprint("[内核] 块设备: 没有 virtio-blk (");
             kprint_dec((unsigned long)(-rc));
+            kprint(")\n");
+        }
+    }
+
+    /* ── ISO 启动盘上的 A/B 内核槽 ──
+     * 只有"混合 ISO 当可写 virtio 硬盘"启动时才有启动盘; 光盘启动时
+     * boot_dev 为空, 这里静默跳过, 不影响第二档的下载到 /mnt。 */
+    {
+        int brc = WJZKernel_bootslot_init();
+        if (brc == 0) {
+            const char *p = strstr(g_boot.cmdline, "wjzos.slot=");
+            if (p && (p[11] == 'a' || p[11] == 'b'))
+                WJZKernel_bootslot_set_running(p[11]);
+            kprint("[内核] A/B 内核槽: 就绪, 当前 ");
+            char c[2] = { WJZKernel_bootslot_running(), 0 };
+            kprint(c);
+            kprint("\n");
+        } else if (WJZKernel_blk_boot_dev() >= 0) {
+            kprint("[内核] A/B 内核槽: 不可用 (");
+            kprint_dec((uint64_t)(-brc));
             kprint(")\n");
         }
     }
@@ -695,7 +757,7 @@ void kernel_main(void) {
             kprint("[内核] 显示模式: VGA 文本\n");
         }
     } else {
-        kprint("[内核] 显示: 初始化失败 (仅串口)\n");
+        kwarn("[启动] 显示初始化失败, 只有串口输出\n");
     }
 
     WJZKernel_input_init();
@@ -717,13 +779,13 @@ void kernel_main(void) {
             kprint(WJZKernel_net_ip_str());
             kprint(")\n");
         } else {
-            kprint("[内核] 网络: 没有可用网卡\n");
+            kwarn("[启动] 没有可用网卡, 商店和浏览器用不了\n");
         }
     }
 
     /* ── 开机自检 (settings.conf: selftest=1) ──
      * 只是把各子系统的状态汇总成几行, 不做修复; 结果同时受 boot_log 控制。 */
-    if (WJZKernel_settings_boot("selftest", 1)) boot_selftest();
+    if (WJZKernel_settings_boot("selftest", 0)) boot_selftest();
 
     /* ── 阶段 4: 调度器 + 特权级 ── */
     kprint("[内核] 初始化调度器...\n");
@@ -753,12 +815,16 @@ void kernel_main(void) {
     /* start_mode: 0=桌面 1=命令行 2=上次会话。桌面壳还没做, 所以三种
      * 情况都落到终端; 这里把实际行为明说一下, 免得设置里选了"桌面"却
      * 以为配置没生效。 */
+    /* start_mode: 0=桌面 1=命令行 2=上次会话。
+     * 桌面已经有了（桌面壳太轻，2 也按桌面走）；只有明确选命令行才跳过。 */
     {
         int sm = WJZKernel_settings_boot("start_mode", 0);
         kprint("[启动] start_mode=");
         kprint(sm == 1 ? "命令行" : (sm == 2 ? "上次会话" : "桌面"));
-        if (sm != 1) kprint(" (桌面环境尚未实现, 仍进终端)");
         kprint("\n");
+        if (sm != 1) {
+            WJZKernel_desktop();      /* 点桌面上的「终端」会返回这里 */
+        }
     }
 
     WJZKernel_shell();

@@ -538,7 +538,9 @@ static void tcp_input(const uint8_t *ip, int len) {
                 memcpy(g_tcp.rbuf + g_tcp.rlen, t + off, (size_t)take);
                 g_tcp.rlen += take;
             }
-            g_tcp.rcv_nxt = seq + (uint32_t)seglen;
+            /* 缓冲塞不下时只确认真正收下的字节数: 以前不管收没收到都把
+             * rcv_nxt 推满, 等于替对端确认了被丢掉的数据, 下载会静默缺一段。 */
+            g_tcp.rcv_nxt = seq + (uint32_t)take;
             tcp_ack_now();
         } else if ((int32_t)(seq - g_tcp.rcv_nxt) < 0) {
             tcp_ack_now();               /* 重复段 */
@@ -547,8 +549,14 @@ static void tcp_input(const uint8_t *ip, int len) {
     }
 
     if (flags & TCP_FIN) {
-        g_tcp.rcv_nxt = seq + (uint32_t)seglen + 1;
-        g_tcp.closed = 1;
+        /* 只有 FIN 落在已收到的数据末尾才算真的结束。
+         * 以前不管顺序直接 closed, 中间丢过段时会把还没收到的数据
+         * 一起"确认"掉, 下载就在 90% 处报连接中断。 */
+        uint32_t end = seq + (uint32_t)seglen;
+        if (end == g_tcp.rcv_nxt) {
+            g_tcp.rcv_nxt = end + 1;
+            g_tcp.closed = 1;
+        }
         tcp_ack_now();
     }
 }

@@ -84,8 +84,8 @@ PY
 cat > "$ROOT/etc/settings.conf" <<'CONF'
 # WJZOS settings — 键名与 desktop/crates/wjz-settings 对齐
 start_mode=0
-boot_log=1
-selftest=1
+boot_log=0
+selftest=0
 crash_mode=0
 resolution=0
 bpp=0

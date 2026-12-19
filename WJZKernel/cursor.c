@@ -139,6 +139,16 @@ void WJZKernel_cursor_set(int32_t cx, int32_t cy) {
     WJZKernel_cursor_show();
 }
 
+/* 位置不变, 重新采一次背景。整块重绘之后调用, 不会把旧像素贴回去。 */
+void WJZKernel_cursor_refresh(void) {
+    if (!s_ready) return;
+    s_visible = 0;          /* 旧位置那点已经不重要了, 不要 restore */
+    cursor_clamp();
+    cursor_save();
+    cursor_draw();
+    s_visible = 1;
+}
+
 /* 返回圆心坐标 (方便以后做点击命中判定) */
 int WJZKernel_cursor_position(int32_t *x, int32_t *y) {
     if (!s_ready) return 0;

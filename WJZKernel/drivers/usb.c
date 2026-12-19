@@ -30,7 +30,7 @@
 
 /* USB 枚举的调试输出: settings.conf 里 boot_log=0 时整段静音 */
 #define usb_logf(...) \
-    do { if (WJZKernel_settings_boot("boot_log", 1)) WJZKernel_console_printf(__VA_ARGS__); } while (0)
+    do { if (WJZKernel_settings_boot("boot_log", 0)) WJZKernel_console_printf(__VA_ARGS__); } while (0)
 
 /* ── UHCI 寄存器 (IO BAR0) ────────────────────────────────────── */
 #define U_USBCMD    0x00
@@ -88,12 +88,13 @@ typedef struct __attribute__((packed)) {
 typedef struct {
     int      used;
     int      kind;          /* 1 = 键盘, 2 = 鼠标/数位板 */
+    int      hci;           /* 1 = UHCI, 2 = EHCI */
     uint8_t  addr;
     uint8_t  ep;
     uint8_t  maxp;
     uint8_t  toggle;
     uint8_t  iface;
-    uhci_td_t *td;          /* 常驻的中断 TD */
+    uhci_td_t *td;          /* 常驻的中断 TD (UHCI) */
 } uhci_hid_t;
 
 #define UHCI_MAX_HID 4
@@ -113,6 +114,10 @@ static struct {
 
 static uhci_hid_t g_hid[UHCI_MAX_HID];
 
+/* 当前在枚举的控制器: 1 = UHCI, 2 = EHCI。控制传输按它分派。 */
+static int g_hci;
+static uint8_t g_next_addr = 1;      /* 下一个要分配的 USB 地址 (1..127) */
+
 /* 控制器要 DMA 的几块内存: 帧列表 / 控制队列头 / 控制 TD / 中断队列头 /
  * 传输缓冲。放在 BSS 里, 物理地址低, 保证控制器能读到。 */
 static uint32_t   g_st_fl[1024] __attribute__((aligned(4096)));
@@ -123,6 +128,99 @@ static uint8_t    g_st_buf[4096] __attribute__((aligned(4096)));
 static uhci_td_t  g_st_htd[UHCI_MAX_HID] __attribute__((aligned(16)));
 static uhci_qh_t  g_st_hiqh[UHCI_MAX_HID] __attribute__((aligned(16)));
 static uint8_t    g_st_hidrd[256] __attribute__((aligned(16)));
+
+/* ── EHCI 寄存器 / 数据结构 ────────────────────────────────────────
+ * q35 (UTM 用的机型) 有 3 个 UHCI + 1 个 EHCI, 但 usb-kbd / usb-tablet
+ * 在 QEMU 里默认挂在 EHCI 上 (总线 usb-bus.0), 三个 UHCI 口全是空的。
+ * 只认 UHCI 就会出现"能进系统但一个字也打不进去"。这里再补一条 EHCI。 */
+#define E_CAPLEN    0x00
+#define E_HCSPARAM  0x04
+/* 下面的偏移都是**相对运行寄存器基址** (base + CAPLENGTH), 不是 BAR 绝对偏移:
+ * USBCMD 就在运行区第一个字, 早先按 BAR+0x10 去读写, 打到的是保留区,
+ * 表现为"写进去读回来一样、HCRESET 永远不完成"。 */
+#define E_USBCMD    0x00
+#define E_USBSTS    0x04
+#define E_USBINTR   0x08
+#define E_FRINDEX   0x0C
+#define E_CTRLDSS   0x10
+#define E_PERIODIC  0x14
+#define E_ASYNC     0x18
+#define E_CONFIG    0x40
+#define E_PORTSC    0x44
+
+#define E_CMD_RS     0x00000001u
+#define E_CMD_HCRST  0x00000002u
+#define E_CMD_PSE    0x00000010u
+#define E_CMD_ASE    0x00000020u
+#define E_CMD_IAAD   0x00000040u   /* 异步门铃: 写完 qTD 敲一下, 调度器才会重看列表 */
+#define E_STS_HALT   0x00001000u
+
+#define E_PORT_CCS   0x00000001u
+#define E_PORT_CSC   0x00000002u
+#define E_PORT_PE    0x00000004u
+#define E_PORT_PEC   0x00000008u
+#define E_PORT_PR    0x00000100u
+#define E_PORT_PP    0x00001000u
+
+/* qTD token: bit7 = Active, bit8..9 = PID(0 OUT/1 IN/2 SETUP),
+ * bit10..11 = CERR, bit15 = IOC, bit16..30 = 剩余字节, bit31 = togg */
+#define EQ_ACTIVE    0x00000080u
+#define EQ_HALTED    0x00000040u
+#define EQ_BUFERR    0x00000020u
+#define EQ_BABBLE    0x00000010u
+#define EQ_XACTERR   0x00000008u
+
+#define EQ_PID(v)    ((uint32_t)(v) << 8)
+#define EQ_BYTES(v)  ((uint32_t)(v) << 16)
+
+/* 注意: 必须让 sizeof 正好是 32 / 64 字节。EHCI 的链接指针低 5 位是标志位,
+ * 控制器用 addr & ~0x1f 取实际地址, 所以结构体自身必须按 32/64 字节对齐,
+ * 且数组里每个元素也要落在对齐边界上 (packed 48 字节的 QH 排成数组时,
+ * 第 2 个元素就在 +0x30, 被控制器当成 +0x20 去读, 直接判成非法链接并把
+ * 控制器 reset 掉: 表现就是"第一笔控制传输成功, 之后全部超时")。 */
+typedef struct __attribute__((packed, aligned(32))) {
+    uint32_t next;        /* 下一个 qTD (32 字节对齐, 低 5 位 = 0) */
+    uint32_t alt;         /* 备用 qTD; 1 = 终止 */
+    uint32_t token;
+    uint32_t buf[5];
+} ehci_qtd_t;
+
+typedef struct __attribute__((packed, aligned(64))) {
+    uint32_t next;        /* 水平链接: bit0 T, bit2:1 类型 (1 = QH) */
+    uint32_t epchar;      /* 设备地址 / 端点 / 速度 / 最大包 */
+    uint32_t epcap;
+    uint32_t cur_qtd;
+    uint32_t next_qtd;
+    uint32_t alt_qtd;
+    uint32_t token;
+    uint32_t buf[5];
+} ehci_qh_t;
+
+_Static_assert(sizeof(ehci_qtd_t) == 32, "EHCI qTD 必须是 32 字节");
+_Static_assert(sizeof(ehci_qh_t)  == 64, "EHCI QH 必须是 64 字节");
+
+static struct {
+    int       present;
+    uint32_t  base;       /* MMIO 基址 (CAPLENGTH 在这里) */
+    uint32_t  op;         /* 运行寄存器基址 = base + CAPLENGTH */
+    uint32_t  nports;
+    uint32_t *fl;         /* 周期帧列表 (1024 项, 4K 对齐) */
+    ehci_qh_t *cqh;       /* 控制队列头 (保留, 实际用轮换池) */
+    ehci_qtd_t *cqtd;     /* 控制 qTD (3 个) */
+    uint8_t   *sbuf;      /* setup 包缓冲 (整页) */
+    uint8_t   *dbuf;      /* 数据缓冲 (整页) */
+} g_e;
+
+static uint32_t   g_e_fl[1024] __attribute__((aligned(4096)));
+static uint32_t   g_fl_sig = 0xFFFFFFFFu;   /* 帧列表当前对应的设备集合 */
+static ehci_qh_t  g_e_cqhs[4]   __attribute__((aligned(64)));   /* 控制 QH 轮换池 */
+static ehci_qh_t  g_e_head     __attribute__((aligned(64)));   /* 异步列表头 */
+static ehci_qtd_t g_e_cqts[4][3] __attribute__((aligned(32)));  /* qTD 轮换池 */
+static uint8_t    g_e_sbuf[4096] __attribute__((aligned(4096)));
+static uint8_t    g_e_dbuf[4096] __attribute__((aligned(4096)));
+static ehci_qh_t  g_e_iqh[UHCI_MAX_HID]  __attribute__((aligned(64)));
+static ehci_qtd_t g_e_iqtd[UHCI_MAX_HID] __attribute__((aligned(32)));
+static uint8_t    g_e_ibuf[UHCI_MAX_HID][4096] __attribute__((aligned(4096)));
 
 /* ── 寄存器访问 ──────────────────────────────────────────────────
  * 规范上说 UHCI 的寄存器在 BAR0 的 MMIO 里, 但 QEMU 的 PIIX3 UHCI
@@ -147,6 +245,15 @@ static inline uint32_t i32(uint32_t off) {
 }
 
 static uint32_t phys(const void *p) { return (uint32_t)(uintptr_t)p; }
+
+/* 控制器分派用的前置声明 (EHCI 在文件后段实现) */
+static int  ehci_start(void);
+static int  ehci_control(uint8_t addr, const uint8_t *setup,
+                         void *data, int len, int in);
+static int  ehci_poll_slot(int idx, uint8_t *out, int max);
+static void ehci_arm_index(int idx);
+static void ehci_enum_ports(int *found);
+static int  usb_setup_device(uint8_t addr);
 
 /* ── 控制器初始化 ─────────────────────────────────────────────── */
 
@@ -354,9 +461,9 @@ static int uhci_control(uint8_t addr, const uint8_t *setup,
 
     uhci_fl_clear();
     g_u.cqh->element = 1;
-    /* 控制传输结束会把帧列表清空, 把已启用的 HID 全部重新挂回去 */
+    /* 控制传输结束会把帧列表清空, 把已启用的 UHCI HID 全部重新挂回去 */
     for (int i = 0; i < UHCI_MAX_HID; i++)
-        if (g_hid[i].used) { uhci_arm_interrupt(&g_hid[i]); break; }
+        if (g_hid[i].used && g_hid[i].hci == 1) { uhci_arm_interrupt(&g_hid[i]); break; }
 
     for (int i = 0; i < ntd; i++) {
         uint32_t sts = g_u.ctd[i].status;
@@ -372,13 +479,20 @@ static int uhci_control(uint8_t addr, const uint8_t *setup,
     return rc;
 }
 
+/* 控制传输统一入口: 按当前控制器分派 */
+static int usb_ctl(uint8_t addr, const uint8_t *setup,
+                   void *data, int len, int in) {
+    if (g_hci == 2) return ehci_control(addr, setup, data, len, in);
+    return uhci_control(addr, setup, data, len, in);
+}
+
 /* 标准请求 */
 static int usb_get_descriptor(uint8_t addr, uint8_t type, uint8_t idx,
                               void *out, int len) {
     uint8_t setup[8] = { 0x80, 0x06,
                          (uint8_t)(idx), (uint8_t)type,
                          0, 0, (uint8_t)len, (uint8_t)(len >> 8) };
-    return uhci_control(addr, setup, out, len, 1);
+    return usb_ctl(addr, setup, out, len, 1);
 }
 
 /* 同样的请求, 但按"类请求"发 (bmRequestType=0xA1)。个别固件只认这种形式。 */
@@ -388,7 +502,7 @@ static int usb_get_descriptor_class(uint8_t addr, uint8_t type, uint8_t idx,
                          (uint8_t)(idx), (uint8_t)type,
                          (uint8_t)iface, 0,
                          (uint8_t)len, (uint8_t)(len >> 8) };
-    return uhci_control(addr, setup, out, len, 1);
+    return usb_ctl(addr, setup, out, len, 1);
 }
 static int usb_get_descriptor_iface(uint8_t addr, uint8_t type, uint8_t idx,
                                     uint8_t iface, void *out, int len) {
@@ -396,23 +510,23 @@ static int usb_get_descriptor_iface(uint8_t addr, uint8_t type, uint8_t idx,
                          (uint8_t)(idx), (uint8_t)type,
                          (uint8_t)iface, 0,
                          (uint8_t)len, (uint8_t)(len >> 8) };
-    return uhci_control(addr, setup, out, len, 1);
+    return usb_ctl(addr, setup, out, len, 1);
 }
 
 static int usb_set_address(uint8_t addr) {
     uint8_t setup[8] = { 0x00, 0x05, (uint8_t)addr, 0, 0, 0, 0, 0 };
-    return uhci_control(0, setup, NULL, 0, 0);
+    return usb_ctl(0, setup, NULL, 0, 0);
 }
 
 static int usb_set_config(uint8_t addr, uint8_t cfg) {
     uint8_t setup[8] = { 0x00, 0x09, (uint8_t)cfg, 0, 0, 0, 0, 0 };
-    return uhci_control(addr, setup, NULL, 0, 0);
+    return usb_ctl(addr, setup, NULL, 0, 0);
 }
 
 static int usb_hid_set_protocol(uint8_t addr, uint8_t iface, uint8_t proto) {
     uint8_t setup[8] = { 0x21, 0x0B, (uint8_t)proto, 0,
                           (uint8_t)iface, 0, 0, 0 };
-    return uhci_control(addr, setup, NULL, 0, 0);
+    return usb_ctl(addr, setup, NULL, 0, 0);
 }
 
 /* ── 端口枚举 ─────────────────────────────────────────────────── */
@@ -686,7 +800,11 @@ static void uhci_arm_interrupt(uhci_hid_t *h) {
     uhci_fl_chain();
 }
 
-int WJZKernel_usb_hid_count(void) { return g_u.hid_count; }
+int WJZKernel_usb_hid_count(void) {
+    int n = 0;
+    for (int i = 0; i < UHCI_MAX_HID; i++) if (g_hid[i].used) n++;
+    return n;
+}
 int WJZKernel_usb_hid_kind(int i) {
     if (i < 0 || i >= UHCI_MAX_HID) return 0;
     return g_hid[i].used ? g_hid[i].kind : 0;
@@ -694,9 +812,11 @@ int WJZKernel_usb_hid_kind(int i) {
 
 /* 轮询一个 HID 设备; 有数据返回长度, 没数据返回 0, 出错 <0 */
 int WJZKernel_usb_hid_poll(int idx, uint8_t *out, int max) {
-    if (!g_u.present || idx < 0 || idx >= UHCI_MAX_HID) return 0;
+    if (idx < 0 || idx >= UHCI_MAX_HID) return 0;
     uhci_hid_t *h = &g_hid[idx];
-    if (!h->used || !h->td) return 0;
+    if (!h->used) return 0;
+    if (h->hci == 2) return ehci_poll_slot(idx, out, max);
+    if (!g_u.present || !h->td) return 0;
 
     uint32_t sts = h->td->status;
 
@@ -726,15 +846,420 @@ int WJZKernel_usb_hid_poll(int idx, uint8_t *out, int max) {
     return len;
 }
 
+/* ── EHCI ────────────────────────────────────────────────────────
+ *
+ * 只做高速设备 (EHCI 根口上的设备本来就是高速的), 控制传输 + 中断 IN。
+ * 批量/等时/split 不做 —— 键盘和 usb-tablet 用不上。
+ *
+ * 调度: 控制 QH 挂在异步列表 (自环), 中断 QH 挂周期帧列表 (1024 项,
+ * 每项都指向 QH 链, 这样硬件每个微帧都会去试一次, NAK 就留着下次再试)。
+ */
+
+static inline uint32_t er(uint32_t off) {
+    return *(volatile uint32_t *)(uintptr_t)(g_e.op + off);
+}
+static inline void ew(uint32_t off, uint32_t v) {
+    *(volatile uint32_t *)(uintptr_t)(g_e.op + off) = v;
+    __asm__ volatile("mfence" ::: "memory");
+}
+
+typedef struct {
+    int found;
+    WJZKernel_pci_dev_t dev;
+} ehci_pick_t;
+
+static int ehci_probe_cb(WJZKernel_pci_dev_t *dev, void *ctx) {
+    if (dev->class_code != 0x0C) return 0;
+    uint8_t sub = WJZKernel_pci_read8(dev->bus, dev->dev, dev->func, 0x0A);
+    if (sub != 0x03) return 0;
+    uint8_t pi = WJZKernel_pci_read8(dev->bus, dev->dev, dev->func, 0x09);
+    /* 顺手把 USB 控制器都打出来: UTM 里出问题时能直接看到在哪条控制器上 */
+    usb_logf("[usb] PCI %x:%x class=0C/03 progIF=%x\n",
+                             (unsigned)dev->vendor, (unsigned)dev->device, (unsigned)pi);
+    ehci_pick_t *p = (ehci_pick_t *)ctx;
+    if (pi == 0x20 && !p->found) {
+        p->dev = *dev;
+        p->found = 1;
+    }
+    return 0;
+}
+
+static int eh_wait_qtd(ehci_qtd_t *q, int ms) {
+    /* 必须用 sleep 轮询, 不能纯自旋: 虚拟机的控制器是 QEMU 主循环里的
+     * 异步任务 (BH), 卡在 pause 自旋里它没机会跑, qTD 永远 ACTIVE ——
+     * 第一轮能成只是因为前面正好睡过一会儿, 之后每一轮都"超时"。 */
+    uint64_t deadline = WJZKernel_timer_monotonic_ns() + (uint64_t)ms * 1000000ull;
+    while (((volatile ehci_qtd_t *)q)->token & EQ_ACTIVE) {
+        if (WJZKernel_timer_monotonic_ns() > deadline) return -1;
+        WJZKernel_timer_sleep_ms(1);
+    }
+    return 0;
+}
+
+static int ehci_start(void) {
+    ehci_pick_t pick;
+    pick.found = 0;
+    memset(&pick.dev, 0, sizeof(pick.dev));
+    WJZKernel_pci_scan(ehci_probe_cb, &pick);
+    if (!pick.found) return -2;
+
+    WJZKernel_pci_enable(&pick.dev, 0, 1, 1);
+
+    uint32_t base = 0;
+    for (int i = 0; i < 6; i++) {
+        uint32_t b = pick.dev.bar[i];
+        if (b == 0 || b == 0xFFFFFFFFu || (b & 1u)) continue;
+        base = b & ~0x0Fu;
+        break;
+    }
+    if (!base) return -3;
+
+    g_e.base = base;
+    uint8_t caplen = *(volatile uint8_t *)(uintptr_t)base;
+    g_e.op   = base + (uint32_t)caplen;
+    uint32_t hcs = *(volatile uint32_t *)(uintptr_t)(base + E_HCSPARAM);
+    g_e.nports = hcs & 0x0F;
+
+    usb_logf("[usb] EHCI %x:%x MMIO=%x CAPLEN=%d 端口=%d\n",
+                             (unsigned)pick.dev.vendor, (unsigned)pick.dev.device,
+                             (unsigned)base, (int)caplen, (int)g_e.nports);
+
+    /* 复位 */
+    usb_logf("[usb] EHCI 复位前 USBCMD=%x USBSTS=%x\n", er(E_USBCMD), er(E_USBSTS));
+    ew(E_USBCMD, 0);
+    WJZKernel_timer_sleep_ms(2);
+    ew(E_USBCMD, E_CMD_HCRST);
+    int ok = 0;
+    for (int i = 0; i < 50; i++) {
+        if (!(er(E_USBCMD) & E_CMD_HCRST)) { ok = 1; break; }
+        WJZKernel_timer_sleep_ms(2);
+    }
+    usb_logf("[usb] EHCI 复位后 USBCMD=%x USBSTS=%x (%s)\n",
+                             er(E_USBCMD), er(E_USBSTS), ok ? "ok" : "超时");
+    if (!ok) return -4;
+
+    g_e.fl   = g_e_fl;
+    g_e.cqh  = &g_e_cqhs[0];
+    g_e.cqtd = g_e_cqts[0];
+    g_e.sbuf = g_e_sbuf;
+    g_e.dbuf = g_e_dbuf;
+
+    memset(g_e.fl, 0, sizeof(g_e_fl));
+    for (int i = 0; i < 1024; i++) g_e.fl[i] = 1;
+    g_fl_sig = 0xFFFFFFFFu;          /* 迫使 ehci_fl_chain 重新挂链 */
+    memset(g_e_cqhs, 0, sizeof(g_e_cqhs));
+    memset(g_e.cqtd, 0, sizeof(ehci_qtd_t) * 3);
+
+    /* 异步列表的“头” QH: 必须带 H 位 (reclamation 起点) 和 HALTED token,
+     * 这是 EHCI 规范里固定要有的那一个; 真正干活的 QH 链在它后面。
+     * 早先把控制 QH 自己当头用 (H = 0), 控制器直接把整条列表当空表,
+     * qTD 一直 ACTIVE, 表现为"有设备但读不到描述符"。 */
+    memset(&g_e_head, 0, sizeof(g_e_head));
+    g_e_head.next     = phys(&g_e_head) | 0x2u;
+    g_e_head.epchar   = (1u << 15) | (2u << 12);
+    g_e_head.next_qtd = 1;
+    g_e_head.alt_qtd  = 1;
+    g_e_head.token    = EQ_HALTED;
+
+    /* 控制 QH 挂在头后面, 头指回控制 QH (循环) */
+    g_e.cqh->next     = phys(&g_e_head) | 0x2u;
+    g_e.cqh->next_qtd = 1;
+    g_e.cqh->alt_qtd  = 1;
+    g_e_head.next     = phys(g_e.cqh) | 0x2u;
+
+    ew(E_USBCMD, 0);
+    ew(E_USBSTS, 0x3Fu);
+    ew(E_USBINTR, 0);
+    ew(E_FRINDEX, 0);
+    ew(E_CTRLDSS, 0);
+    ew(E_PERIODIC, phys(g_e.fl));
+    ew(E_ASYNC, phys(&g_e_head));
+    ew(E_CONFIG, 1);                       /* 所有端口归 EHCI */
+    ew(E_USBCMD, E_CMD_RS | E_CMD_PSE | E_CMD_ASE);
+
+    uint64_t spin = 0;
+    while (er(E_USBSTS) & E_STS_HALT) {
+        if (++spin > 2000000ULL) {
+            usb_logf("[usb] EHCI 起不来, USBCMD=%x USBSTS=%x\n",
+                                     er(E_USBCMD), er(E_USBSTS));
+            return -6;
+        }
+        WJZKernel_timer_sleep_ms(1);
+    }
+    usb_logf("[usb] EHCI 就绪, USBCMD=%x USBSTS=%x\n", er(E_USBCMD), er(E_USBSTS));
+
+    g_e.present = 1;
+    return 0;
+}
+
+/* 控制传输: setup + 可选数据 + 状态, 全部走异步列表里的控制 QH */
+static int ehci_control(uint8_t addr, const uint8_t *setup,
+                        void *data, int len, int in) {
+    if (!g_e.present) return -1;
+    if (len > 4000) len = 4000;
+    static int ctl_n;
+    ctl_n++;
+    usb_logf("[usb] EHCI ctl#%d addr=%d len=%d in=%d\n", ctl_n, (int)addr, len, in);
+
+    memcpy(g_e.sbuf, setup, 8);
+
+    /* QH 和 qTD 都轮换用 4 组: 控制器侧按 qTD 地址缓存队列状态, 老用同一个
+     * 地址会被当成"这串已经跑完了", 第二轮起就不执行。 */
+    static int cq_rot;
+    int slot = cq_rot++ & 3;
+    ehci_qtd_t *qs = g_e_cqts[slot];
+    ehci_qh_t  *qh = &g_e_cqhs[slot];
+    memset(qs, 0, sizeof(ehci_qtd_t) * 3);
+    memset(qh, 0, sizeof(ehci_qh_t));
+
+    ehci_qtd_t *q0 = &qs[0];
+    ehci_qtd_t *q1 = &qs[1];
+    ehci_qtd_t *q2 = &qs[2];
+
+    /* setup 阶段: PID=2, DATA0 */
+    q0->next   = phys(q1);
+    q0->alt    = 1;
+    q0->token  = EQ_ACTIVE | EQ_PID(2) | (3u << 10) | EQ_BYTES(8);
+    q0->buf[0] = phys(g_e.sbuf);
+
+    ehci_qtd_t *dat = NULL;
+    ehci_qtd_t *st;
+    if (len > 0) {
+        memset(g_e.dbuf, 0, 4096);
+        dat = q1;
+        dat->next   = phys(q2);
+        dat->alt    = 1;
+        dat->token  = EQ_ACTIVE | EQ_PID(in ? 1 : 0) | (3u << 10) | (1u << 31) | EQ_BYTES((uint32_t)len);
+        dat->buf[0] = phys(g_e.dbuf);
+        st = q2;
+    } else {
+        st = q1;
+    }
+
+    /* 状态阶段: 方向反过来, 0 字节, DATA1 */
+    st->next   = 1;
+    st->alt    = 1;
+    st->token  = EQ_ACTIVE | EQ_PID(in ? 0 : 1) | (3u << 10) | (1u << 31) | (1u << 15);
+    st->buf[0] = phys(g_e.sbuf);
+
+    qh->next     = phys(&g_e_head) | 0x2u;
+    qh->epchar   = (uint32_t)addr | (0u << 8) | (2u << 12) | (64u << 16) | (8u << 28);
+    qh->next_qtd = phys(q0);
+    qh->alt_qtd  = 1;
+    g_e_head.next = phys(qh) | 0x2u;
+    __asm__ volatile("mfence" ::: "memory");
+
+    /* 清掉挂起的中断位, 再敲异步门铃让控制器从列表头重新解析 */
+    ew(E_USBSTS, er(E_USBSTS) & 0x3Fu);
+    ew(E_USBCMD, (er(E_USBCMD) | E_CMD_RS | E_CMD_ASE | E_CMD_IAAD) & ~E_CMD_HCRST);
+    for (int i = 0; i < 20; i++) {
+        if (er(E_USBSTS) & 0x20u) break;          /* 等 IAA 应答 */
+        WJZKernel_timer_sleep_ms(1);
+    }
+    ew(E_USBSTS, er(E_USBSTS) & 0x3Fu);
+
+    int rc = 0;
+    if (eh_wait_qtd(q0, 60) != 0) rc = -1;
+    else if (dat && eh_wait_qtd(dat, 60) != 0) rc = -1;
+    else if (eh_wait_qtd(st, 60) != 0) rc = -1;
+
+    if (rc != 0)
+        usb_logf("[usb] EHCI 传输超时: setup=%x data=%x st=%x qh(cur=%x next=%x tok=%x) sts=%x cmd=%x\n",
+                                 q0->token, dat ? dat->token : 0, st->token,
+                                 qh->cur_qtd, qh->next_qtd, qh->token,
+                                 er(E_USBSTS), er(E_USBCMD));
+
+    usb_logf("[usb] EHCI ctl#%d 结束: rc=%d q0=%x st=%x\n", ctl_n, rc, q0->token, st->token);
+
+    for (int i = 0; i < 3; i++) {
+        uint32_t tok = qs[i].token;
+        if (tok & (EQ_HALTED | EQ_BUFERR | EQ_BABBLE | EQ_XACTERR)) {
+            usb_logf("[usb] EHCI 传输错误: qtd%d token=%x\n", i, tok);
+            rc = -2;
+        }
+    }
+
+    if (rc == 0 && len > 0 && in && data) memcpy(data, g_e.dbuf, (size_t)len);
+    return rc;
+}
+
+/* 中断 QH 链 → 周期帧列表 (每个微帧都试一次)
+ * 只有"有哪些设备"变了才需要重写: 帧列表里的链接指向正在被控制器解析的
+ * QH, 每轮轮询都全量重写会把 QH 的 next 字段短暂清掉, 控制器读到 0 这种
+ * 非法链接就会 "processing error - resetting ehci HC", 表现是整个输入
+ * 突然卡死。 */
+static void ehci_fl_chain(void) {
+    uint32_t sig = 0;
+    for (int i = 0; i < UHCI_MAX_HID; i++)
+        if (g_hid[i].used && g_hid[i].hci == 2) sig |= 1u << i;
+    if (sig == g_fl_sig) return;
+    g_fl_sig = sig;
+
+    ehci_qh_t *head = NULL;
+    for (int i = UHCI_MAX_HID - 1; i >= 0; i--) {
+        if (!g_hid[i].used || g_hid[i].hci != 2) continue;
+        ehci_qh_t *q = &g_e_iqh[i];
+        q->next = head ? (phys(head) | 0x2u) : 1u;
+        head = q;
+    }
+    for (int i = 0; i < 1024; i++)
+        g_e.fl[i] = head ? (phys(head) | 0x2u) : 1u;
+    __asm__ volatile("mfence" ::: "memory");
+}
+
+static void ehci_arm_index(int idx) {
+    if (idx < 0 || idx >= UHCI_MAX_HID) return;
+    uhci_hid_t *h = &g_hid[idx];
+    if (!h->used || h->hci != 2) return;
+
+    ehci_qtd_t *q = &g_e_iqtd[idx];
+    ehci_qh_t *qh = &g_e_iqh[idx];
+
+    /* 1) 先填 qTD, token 最后写 ACTIVE; 其余字段各写一次 */
+    q->next = 1;
+    q->alt  = 1;
+    q->buf[0] = phys(g_e_ibuf[idx]);
+    for (int i = 1; i < 5; i++) q->buf[i] = 0;
+    __asm__ volatile("mfence" ::: "memory");
+    q->token = EQ_ACTIVE | EQ_PID(1) | (3u << 10) | ((uint32_t)h->toggle << 31) |
+               EQ_BYTES(h->maxp);
+
+    /* 2) QH 的静态字段只在第一次挂上时初始化, 之后绝不 memset —— 
+     * 控制器随时可能读它, 清成 0 就是非法链接, 会被 reset */
+    if (!qh->epchar) {
+        qh->next    = 1;
+        qh->epcap   = 0;
+        qh->cur_qtd = 0;
+        qh->next_qtd = 1;
+        qh->alt_qtd = 1;
+        qh->token   = 0;
+        qh->epchar  = (uint32_t)h->addr | ((uint32_t)h->ep << 8) |
+                      (2u << 12) | ((uint32_t)h->maxp << 16);
+        __asm__ volatile("mfence" ::: "memory");
+    }
+
+    /* 3) 只更新 overlay 的 "下一 qTD" 指针: 单次 32 位写, 控制器要么读
+     * 到旧的终止符 (这一帧先跳过), 要么读到新的 qTD, 不会看到半截状态 */
+    qh->cur_qtd  = 0;
+    qh->token    = 0;
+    __asm__ volatile("mfence" ::: "memory");
+    qh->next_qtd = phys(q);
+    __asm__ volatile("mfence" ::: "memory");
+
+    ehci_fl_chain();
+}
+
+/* 控制器被固件/QEMU 复位过 (USBSTS.HALT 又起来了) 时把它拉回来:
+ * 重新给寄存器写一遍基址再启动, 并重挂所有中断 QH。 */
+static void ehci_kick(void) {
+    if (!g_e.present) return;
+    if (!(er(E_USBSTS) & E_STS_HALT)) return;
+
+    usb_logf("[usb] EHCI 处于停机状态, 重新启动控制器 (USBCMD=%x)\n", er(E_USBCMD));
+    ew(E_USBCMD, 0);
+    ew(E_USBSTS, 0x3Fu);
+    ew(E_ASYNC, phys(&g_e_head));
+    ew(E_PERIODIC, phys(g_e.fl));
+    ew(E_CONFIG, 1);
+    ew(E_USBCMD, E_CMD_RS | E_CMD_PSE | E_CMD_ASE);
+    g_fl_sig = 0xFFFFFFFFu;
+    for (int i = 0; i < UHCI_MAX_HID; i++)
+        if (g_hid[i].used && g_hid[i].hci == 2) ehci_arm_index(i);
+}
+
+static int ehci_poll_slot(int idx, uint8_t *out, int max) {
+    if (idx < 0 || idx >= UHCI_MAX_HID || !g_e.present) return 0;
+    ehci_kick();
+    uhci_hid_t *h = &g_hid[idx];
+    ehci_qtd_t *q = &g_e_iqtd[idx];
+    uint32_t tok = ((volatile ehci_qtd_t *)q)->token;
+
+    if (tok & EQ_ACTIVE) return 0;                /* 还在传 (含 NAK) */
+
+    if (tok & (EQ_HALTED | EQ_BUFERR | EQ_BABBLE | EQ_XACTERR)) {
+        ehci_arm_index(idx);
+        return -1;
+    }
+
+    uint32_t remain = (tok >> 16) & 0x7FFFu;
+    int len = (int)h->maxp - (int)remain;
+    if (len < 0) len = 0;
+    if (len > max) len = max;
+    if (len > 0) memcpy(out, g_e_ibuf[idx], (size_t)len);
+
+    memset(g_e_ibuf[idx], 0, 4096);
+    h->toggle ^= 1;
+    ehci_arm_index(idx);
+    return len;
+}
+
+static int ehci_port_reset(int port) {
+    uint32_t off = E_PORTSC + (uint32_t)(port - 1) * 4u;
+    uint32_t sc  = er(off);
+    if (!(sc & E_PORT_CCS)) return -1;
+
+    if (sc & E_PORT_CSC) ew(off, E_PORT_CSC);
+    ew(off, (sc & E_PORT_PP) | E_PORT_PR);
+    uint64_t spins = 0;
+    while (er(off) & E_PORT_PR) {
+        if (++spins > 120ULL) break;      /* 最多等 ~120ms, 用睡而不是自旋 */
+        WJZKernel_timer_sleep_ms(1);
+    }
+    WJZKernel_timer_sleep_ms(10);
+
+    ew(off, (sc & E_PORT_PP) | E_PORT_PE);    /* PE 是写 1 置位 */
+    WJZKernel_timer_sleep_ms(10);
+
+    sc = er(off);
+    if (sc & E_PORT_CSC) ew(off, E_PORT_CSC);
+    if (sc & E_PORT_PEC) ew(off, E_PORT_PEC);
+    return (sc & E_PORT_PE) ? 0 : -2;
+}
+
+static void ehci_enum_ports(int *found) {
+    if (!g_e.present) return;
+    g_hci = 2;
+    for (int p = 1; p <= (int)g_e.nports; p++) {
+        uint32_t sc = er(E_PORTSC + (uint32_t)(p - 1) * 4u);
+        usb_logf("[usb] EHCI 端口 %d: PORTSC=%x%s\n", p, sc,
+                                 (sc & E_PORT_CCS) ? " (有设备)" : "");
+        if (!(sc & E_PORT_CCS)) continue;
+
+        /* 端口复位/枚举最多试 3 次: UTM 里虚拟机慢, 第一次复位后设备
+         * 经常还没把 enable 位置起来, 一次失败就把键盘整条跳过了。 */
+        int rc = -1, k = 0;
+        for (int attempt = 0; attempt < 3 && k <= 0; attempt++) {
+            rc = ehci_port_reset(p);
+            usb_logf("[usb] EHCI 端口 %d 复位(第 %d 次): rc=%d PORTSC=%x\n",
+                                     p, attempt + 1, rc,
+                                     er(E_PORTSC + (uint32_t)(p - 1) * 4u));
+            if (rc != 0) { WJZKernel_timer_sleep_ms(30); continue; }
+            k = usb_setup_device(g_next_addr++);
+            if (k <= 0) {
+                usb_logf("[usb] EHCI 端口 %d 枚举返回 %d, 重试\n", p, k);
+                WJZKernel_timer_sleep_ms(30);
+            }
+        }
+        if (k > 0) {
+            (*found)++;
+            usb_logf("[usb] EHCI 端口 %d: %s 就绪\n", p,
+                                     k == 1 ? "HID 键盘" :
+                                     k == 2 ? "HID 鼠标" :
+                                     k == 4 ? "USB 集线器 (下游已展开)" :
+                                              "HID 绝对指针 (数位板/触控)");
+        } else if (k < 0) {
+            usb_logf("[usb] EHCI 端口 %d: 枚举失败 (%d)\n", p, k);
+        }
+    }
+}
+
 /* ── 初始化 + 枚举 ────────────────────────────────────────────── */
 
-static uint8_t g_next_addr = 1;      /* 下一个要分配的 USB 地址 (1..127) */
-
-static int uhci_setup_device(uint8_t addr);
+static int usb_setup_device(uint8_t addr);
 static int usb_hub_open(uint8_t addr);
 
 /* 设备已在地址 addr 上就绪 (SET_ADDRESS 已完成): 读描述符、认类型、注册 */
-static int uhci_setup_device(uint8_t addr) {
+static int usb_setup_device(uint8_t addr) {
     uint8_t iface = 0, ep = 0, maxp = 0;
 
     uint8_t dev8[8];
@@ -796,10 +1321,12 @@ static int uhci_setup_device(uint8_t addr) {
                                      i, blen, (unsigned)cfg[i + 1]);
             i += blen;
         }
-        usb_logf("[usb] cfg 原始:");
-        for (int i = 0; i < total && i < 64; i++)
-            WJZKernel_console_printf(" %x", (unsigned)cfg[i]);
-        WJZKernel_console_puts("\n");
+        if (WJZKernel_settings_boot("boot_log", 0)) {
+            usb_logf("[usb] cfg 原始:");
+            for (int i = 0; i < total && i < 64; i++)
+                WJZKernel_console_printf(" %x", (unsigned)cfg[i]);
+            WJZKernel_console_puts("\n");
+        }
     }
 
     hid_abs_t abs_layout;
@@ -918,6 +1445,7 @@ static int uhci_setup_device(uint8_t addr) {
 
     h->used   = 1;
     h->kind   = kind;
+    h->hci    = g_hci;
     h->addr   = addr;
     h->iface  = iface;
     h->ep     = ep;
@@ -937,8 +1465,8 @@ static int uhci_setup_device(uint8_t addr) {
     } else {
         usb_hid_set_protocol(addr, h->iface, 0);   /* 0 = boot protocol */
     }
-    uhci_arm_interrupt(h);
-    g_u.hid_count++;
+    if (h->hci == 2) ehci_arm_index(slot);
+    else             uhci_arm_interrupt(h);
     return kind;
 }
 
@@ -963,7 +1491,7 @@ static int hub_req(uint8_t addr, uint8_t bm, uint8_t req, uint16_t val,
                          (uint8_t)val, (uint8_t)(val >> 8),
                          (uint8_t)port, 0,
                          (uint8_t)len, (uint8_t)(len >> 8) };
-    return uhci_control(addr, setup, data, len, in);
+    return usb_ctl(addr, setup, data, len, in);
 }
 
 static int hub_port_status(uint8_t addr, uint8_t port, uint16_t *status,
@@ -1027,7 +1555,7 @@ static int usb_hub_open(uint8_t addr) {
         }
 
         uint8_t child = g_next_addr++;
-        int k = uhci_setup_device(child);
+        int k = usb_setup_device(child);
         usb_logf("[usb] hub 端口 %d -> addr %d: %s\n", p, (int)child,
                                  k > 0 ? "就绪" : (k == 0 ? "跳过" : "失败"));
         if (k > 0) found++;
@@ -1036,13 +1564,13 @@ static int usb_hub_open(uint8_t addr) {
     return found;
 }
 
-/* 根端口: 复位 → 分配地址 → 交给 uhci_setup_device */
+/* 根端口: 复位 → 分配地址 → 交给 usb_setup_device */
 static int uhci_enum_device(int port) {
     int rst = uhci_port_reset(port);
     usb_logf("[usb] 端口 %d 复位: rc=%d PORTSC=%x\n",
                              port, rst, (unsigned)uhci_portsc(port));
     if (rst != 0) return -1;
-    return uhci_setup_device(g_next_addr++);
+    return usb_setup_device(g_next_addr++);
 }
 
 int WJZKernel_usb_hid_abs(int idx, WJZKernel_hid_abs_t *out) {
@@ -1064,31 +1592,37 @@ int WJZKernel_usb_hid_abs(int idx, WJZKernel_hid_abs_t *out) {
 }
 
 int WJZKernel_usb_init(void) {
-    int rc = uhci_start();
-    if (rc != 0) {
-        usb_logf("[usb] UHCI 未就绪 (rc=%d)\n", rc);
-        return rc;
+    int found = 0;
+
+    /* 1) UHCI (老机型: i440fx / PIIX3, QEMU 的默认 pc 机型) */
+    if (uhci_start() == 0) {
+        g_hci = 1;
+        for (int port = 1; port <= 2; port++) {
+            uint16_t sc = uhci_portsc(port);
+            usb_logf("[usb] 端口 %d: PORTSC=%x%s\n", port,
+                                     (unsigned)sc, (sc & PORT_CCS) ? " (有设备)" : "");
+            if (!(sc & PORT_CCS)) continue;
+
+            /* addr 0 只能有一个设备, 所以一个一个来; 地址由 g_next_addr 统一分配 */
+            int k = uhci_enum_device(port);
+            if (k > 0) {
+                found++;
+                usb_logf("[usb] 端口 %d: %s 就绪\n", port,
+                                         k == 1 ? "HID 键盘" :
+                                         k == 2 ? "HID 鼠标" :
+                                         k == 4 ? "USB 集线器 (下游已展开)" :
+                                                  "HID 绝对指针 (数位板/触控)");
+            } else if (k < 0) {
+                usb_logf("[usb] 端口 %d: 枚举失败 (%d)\n", port, k);
+            }
+        }
+    } else {
+        usb_logf("[usb] UHCI 未就绪\n");
     }
 
-    int found = 0;
-    for (int port = 1; port <= 2; port++) {
-        uint16_t sc = uhci_portsc(port);
-        usb_logf("[usb] 端口 %d: PORTSC=%x%s\n", port,
-                                 (unsigned)sc, (sc & PORT_CCS) ? " (有设备)" : "");
-        if (!(sc & PORT_CCS)) continue;
-
-        /* addr 0 只能有一个设备, 所以一个一个来; 地址由 g_next_addr 统一分配 */
-        int k = uhci_enum_device(port);
-        if (k > 0) {
-            found++;
-            usb_logf("[usb] 端口 %d: %s 就绪\n", port,
-                                     k == 1 ? "HID 键盘" :
-                                     k == 2 ? "HID 鼠标" :
-                                     k == 4 ? "USB 集线器 (下游已展开)" :
-                                              "HID 绝对指针 (数位板/触控)");
-        } else if (k < 0) {
-            usb_logf("[usb] 端口 %d: 枚举失败 (%d)\n", port, k);
-        }
+    /* 2) EHCI (q35 / UTM: 键盘和数位板挂在这条控制器上, UHCI 三个口全是空的) */
+    if (ehci_start() == 0) {
+        ehci_enum_ports(&found);
     }
 
     if (!found) {

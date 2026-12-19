@@ -159,8 +159,10 @@ int WJZKernel_initrd_load(uint64_t base, uint64_t size) {
         p = data + align4(filesize);
     }
 
-    WJZKernel_console_printf("[initrd] 解包完成: %d 个文件, %d 个目录"
-                             " (跳过 %d, 失败 %d)\n",
-                             files, dirs, skipped, failed);
+    /* 汇总行只在 boot_log 开着时打; 单个文件失败上面的报错仍然照打 */
+    if (WJZKernel_settings_boot("boot_log", 0))
+        WJZKernel_console_printf("[initrd] 解包完成: %d 个文件, %d 个目录"
+                                 " (跳过 %d, 失败 %d)\n",
+                                 files, dirs, skipped, failed);
     return files;
 }

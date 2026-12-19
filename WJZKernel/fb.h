@@ -42,6 +42,10 @@ void WJZKernel_fb_blit_1bpp(uint32_t x, uint32_t y, const uint8_t *glyph,
 /* 整屏上移 pixels 行, 底部用黑色填充 */
 void WJZKernel_fb_scroll_up(uint32_t pixels);
 
+/* 把一块区域按 num/den 压暗 (弹窗背景遮罩) */
+void WJZKernel_fb_dim(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                      uint32_t num, uint32_t den);
+
 /* 只把 [y0, y0+h) 这块区域上移 pixels 行, 区域底部填黑;
  * 区域以外 (比如顶部标签栏) 一个像素都不动 */
 void WJZKernel_fb_scroll_up_region(uint32_t y0, uint32_t h, uint32_t pixels);

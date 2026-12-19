@@ -107,4 +107,15 @@ int WJZKernel_http_get(const char *url, char *out, int out_max, int *out_len,
 /* 从 http.c 拿一下最近一次响应的状态码 (调试用) */
 int WJZKernel_http_last_status(void);
 
+/* 流式下载: 正文按块交给 sink, 不占大缓冲。只支持 http:// + Content-Length。
+ * on_start 拿总长度并准备落盘 (返回非 0 中止); on_data 返回非 0 中止。 */
+typedef struct {
+    int (*on_start)(int total, void *ud);
+    int (*on_data)(const void *data, int len, void *ud);
+    void *ud;
+} WJZKernel_http_sink_t;
+
+int WJZKernel_http_download(const char *url, const WJZKernel_http_sink_t *sink,
+                            int *out_len, char *err, int err_max);
+
 #endif

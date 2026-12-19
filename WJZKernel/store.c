@@ -1,0 +1,408 @@
+/* store.c —— 应用商店的 C 胶水层
+ *
+ * 商店逻辑本身是 Rust (ruststore/src/lib.rs)，编译成 staticlib 链进内核。
+ * 这个文件只把内核里现成的能力包成几个平坦的 C 函数给 Rust 用：
+ * 控制台输出、HTTP 下载、ext2 读写、运行用户态 ELF、列目录。
+ *
+ * 这样 Rust 那边不需要知道 vfs/ext2/task 的任何细节，也不会因为内核
+ * ABI 变动而重编一大片代码。
+ */
+#include "WJZKernel.h"
+#include "fb.h"
+#include "font.h"
+#include "cursor.h"
+#include <string.h>
+#include <stdlib.h>
+
+/* http.c / net.c 里的实现没写进 WJZKernel.h，这里补声明 */
+extern int WJZKernel_http_get(const char *url, char *out, int out_max, int *out_len,
+                              char *err, int err_max);
+extern int WJZKernel_net_ready(void);
+
+/* Rust 入口 */
+extern void wjz_store_run(int argc, char **argv) __attribute__((weak));
+
+#define STORE_DEST "/mnt/apps"
+#define STORE_MAX  (64 * 1024)
+
+static uint8_t s_store_chk[STORE_MAX];
+
+/* ── 输出 ───────────────────────────────────────────── */
+void wjz_puts(const char *s) { WJZKernel_console_puts(s); }
+void wjz_putc(int c) { WJZKernel_console_putc((char)c); }
+
+/* ── 网络 ───────────────────────────────────────────── */
+int wjz_net_ready(void) { return WJZKernel_net_ready() ? 1 : 0; }
+
+/* 商店的下载源: 用账户页里配置的上报地址, 别写死 10.0.2.2 */
+const char *wjz_server(void) { return WJZKernel_account_endpoint(); }
+
+int wjz_http_get(const char *url, char *out, int cap, int *out_len) {
+    static char err[128];
+    err[0] = 0;
+    int rc = WJZKernel_http_get(url, out, cap, out_len, err, (int)sizeof(err));
+    if (rc != 0 && err[0]) WJZKernel_console_printf("  http: %s\n", err);
+    return rc;
+}
+
+/* ── 文件 ───────────────────────────────────────────── */
+int wjz_path_exists(const char *path) {
+    WJZKernel_fd_t fd = WJZKernel_vfs_open(path, 0, 0);
+    if (fd < 0) return 0;
+    WJZKernel_vfs_close(fd);
+    return 1;
+}
+
+static int store_ensure_dest(void) {
+    if (!WJZKernel_ext2_ready()) return -1;
+    if (WJZKernel_ext2_isdir(STORE_DEST)) return 0;
+    int r = WJZKernel_ext2_mkdir(STORE_DEST);
+    return r < 0 ? r : 0;
+}
+
+int wjz_ext2_ready(void) { return WJZKernel_ext2_ready(); }
+
+/* 没有 ext2 盘时退到 /tmp (tmpfs)，重启就没了 —— 商店会在提示里说清楚 */
+static int store_save_ramfs(const char *path, const void *data, int len) {
+    WJZKernel_fd_t fd = WJZKernel_vfs_open(path, 0x100 | 0x200, 0644);
+    if (fd < 0) return -3;
+    int off = 0;
+    while (off < len) {
+        WJZKernel_ssize_t n = WJZKernel_vfs_write(fd, (const uint8_t *)data + off,
+                                                  (WJZKernel_size_t)(len - off));
+        if (n <= 0) break;
+        off += (int)n;
+    }
+    WJZKernel_vfs_close(fd);
+    if (off != len) return -5;
+
+    fd = WJZKernel_vfs_open(path, 0, 0);
+    if (fd < 0) return -4;
+    int total = 0;
+    while (total < len) {
+        WJZKernel_ssize_t n = WJZKernel_vfs_read(fd, s_store_chk + total, (WJZKernel_size_t)(len - total));
+        if (n <= 0) break;
+        total += (int)n;
+    }
+    WJZKernel_vfs_close(fd);
+    if (total != len) return -5;
+    return memcmp(s_store_chk, data, (size_t)len) == 0 ? 0 : -6;
+}
+
+int wjz_save_file(const char *path, const void *data, int len) {
+    if (len <= 0 || len > STORE_MAX) return -1;
+
+    if (!WJZKernel_ext2_ready()) {
+        return store_save_ramfs(path, data, len);
+    }
+    if (store_ensure_dest() != 0) return -2;
+    if (wjz_path_exists(path)) WJZKernel_ext2_unlink(path);
+
+    int ino = WJZKernel_ext2_create(path, data, (uint32_t)len, 0x81ED);
+    if (ino <= 0) return -3;
+
+    /* 写回读校验: ext2 的位图/间接块最容易出错，读回来一致才算装上 */
+    WJZKernel_fd_t fd = WJZKernel_vfs_open(path, 0, 0);
+    if (fd < 0) return -4;
+    int total = 0;
+    while (total < len) {
+        WJZKernel_ssize_t n = WJZKernel_vfs_read(fd, s_store_chk + total, (WJZKernel_size_t)(len - total));
+        if (n <= 0) break;
+        total += (int)n;
+    }
+    WJZKernel_vfs_close(fd);
+    if (total != len) return -5;
+    if (memcmp(s_store_chk, data, (size_t)len) != 0) return -6;
+    return 0;
+}
+
+int wjz_list_dir(const char *dir, int idx, char *name, int max, int *is_dir) {
+    return WJZKernel_ext2_listdir(dir, idx, name, max, is_dir);
+}
+
+/* 读一个文件到内存 (商店离线装包用: initrd 里的 /pkg/*.elf)。
+ * 返回 0 成功, <0 打不开; *out_len 是读到的字节数。 */
+int wjz_load_file(const char *path, char *buf, int cap, int *out_len) {
+    if (out_len) *out_len = 0;
+    WJZKernel_fd_t fd = WJZKernel_vfs_open(path, 0, 0);
+    if (fd < 0) return -1;
+    int total = 0;
+    while (total < cap) {
+        WJZKernel_ssize_t n = WJZKernel_vfs_read(fd, (uint8_t *)buf + total,
+                                                 (WJZKernel_size_t)(cap - total));
+        if (n <= 0) break;
+        total += (int)n;
+    }
+    WJZKernel_vfs_close(fd);
+    if (total <= 0) return -2;
+    if (out_len) *out_len = total;
+    return 0;
+}
+
+int wjz_run_file(const char *path) {
+    char *cargv[2];
+    cargv[0] = (char *)path;
+    cargv[1] = NULL;
+    WJZKernel_task_t *t = WJZKernel_task_create(path, cargv, NULL);
+    if (!t) return -1;
+    WJZKernel_sched_add(t);
+    WJZKernel_task_wait_all();
+    return 0;
+}
+
+void wjz_panic_halt(const char *msg) {
+    WJZKernel_console_puts(msg);
+    for (;;) __asm__ volatile("hlt");
+}
+
+/* shell 命令本身在 shell.c 里注册（那张命令表是 static），这里只提供
+ * wjz_store_run 的实现依赖。store.c 在没链接 Rust 模块时也能单独编译。 */
+
+/* ═══════════════════════════════════════════════════════════════
+ *  图形界面薄封装 —— 给 Rust 商店的 UI 层用
+ *
+ *  Rust 那边只认像素和字符串，不认识 vfs/fb 的内部结构，所以把
+ *  fill / text / 输入事件 / 光标 / 屏幕保存这几件事包成平坦的 C 函数。
+ * ═══════════════════════════════════════════════════════════════ */
+
+static int ui_utf8_next(const unsigned char *p, uint32_t *cp) {
+    if (p[0] < 0x80) { *cp = p[0]; return 1; }
+    if ((p[0] & 0xE0) == 0xC0) { *cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F); return 2; }
+    if ((p[0] & 0xF0) == 0xE0) {
+        *cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+        return 3;
+    }
+    if ((p[0] & 0xF8) == 0xF0) {
+        *cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+              ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+        return 4;
+    }
+    *cp = p[0];
+    return 1;
+}
+
+void wjz_ui_size(int *w, int *h) {
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    if (!fb || !fb->valid) { if (w) *w = 0; if (h) *h = 0; return; }
+    if (w) *w = (int)fb->width;
+    if (h) *h = (int)fb->height;
+}
+
+void wjz_ui_fill(int x, int y, int w, int h, unsigned rgb) {
+    if (w <= 0 || h <= 0) return;
+    WJZKernel_fb_fill((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h, (uint32_t)rgb);
+}
+
+/* 一个码点画 16 行; 半角 8 宽、全角 16 宽, scale 可整数放大 */
+void wjz_ui_text(int x, int y, const char *s, int scale, unsigned fg, unsigned bg) {
+    if (!s) return;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        uint32_t cp;
+        int n = ui_utf8_next(p, &cp);
+        const uint8_t *g;
+        int gw;
+        if (cp < 0x80) { g = WJZKernel_font_ascii((uint8_t)cp); gw = 8; }
+        else           { g = WJZKernel_font_cjk(cp);            gw = 16; }
+        if (!g) { g = WJZKernel_font_ascii('?'); gw = 8; }
+        for (int gy = 0; gy < 16 && g; gy++) {
+            for (int gx = 0; gx < gw; gx++) {
+                int on = (g[gy * ((gw + 7) / 8) + (gx >> 3)] >> (7 - (gx & 7))) & 1;
+                for (int sy = 0; sy < scale; sy++)
+                    for (int sx = 0; sx < scale; sx++)
+                        WJZKernel_fb_putpixel((uint32_t)(x + gx * scale + sx),
+                                              (uint32_t)(y + gy * scale + sy),
+                                              on ? fg : bg);
+            }
+        }
+        x += (cp < 0x80 ? 8 : 16) * scale;
+        p += n;
+    }
+}
+
+int wjz_ui_text_w(const char *s, int scale) {
+    if (!s) return 0;
+    const unsigned char *p = (const unsigned char *)s;
+    int w = 0;
+    while (*p) {
+        uint32_t cp;
+        int n = ui_utf8_next(p, &cp);
+        w += (cp < 0x80 ? 8 : 16) * scale;
+        p += n;
+    }
+    return w;
+}
+
+/* 透明底文字: 只画亮像素, 不碰背景 —— 叠在渐变壁纸/半透明栏上不留色块
+ * (wjz_ui_text 会把 bg 也填上, 传 0 就是黑底, 旧桌面截图里那些黑框就是它) */
+void wjz_ui_text_tr(int x, int y, const char *s, int scale, unsigned fg) {
+    if (!s) return;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        uint32_t cp;
+        int n = ui_utf8_next(p, &cp);
+        const uint8_t *g;
+        int gw;
+        if (cp < 0x80) { g = WJZKernel_font_ascii((uint8_t)cp); gw = 8; }
+        else           { g = WJZKernel_font_cjk(cp);            gw = 16; }
+        if (!g) { g = WJZKernel_font_ascii('?'); gw = 8; }
+        for (int gy = 0; gy < 16 && g; gy++) {
+            for (int gx = 0; gx < gw; gx++) {
+                int on = (g[gy * ((gw + 7) / 8) + (gx >> 3)] >> (7 - (gx & 7))) & 1;
+                if (!on) continue;
+                for (int sy = 0; sy < scale; sy++)
+                    for (int sx = 0; sx < scale; sx++)
+                        WJZKernel_fb_putpixel((uint32_t)(x + gx * scale + sx),
+                                              (uint32_t)(y + gy * scale + sy), fg);
+            }
+        }
+        x += (cp < 0x80 ? 8 : 16) * scale;
+        p += n;
+    }
+}
+
+/* 半透明叠色: 把 rgb 按 alpha (0..255) 混到目标矩形已有像素上。
+ * 桌面用它画毛玻璃菜单栏 / Dock / 下拉菜单 / 关于本机窗口的阴影。 */
+void wjz_ui_blend(int x, int y, int w, int h, unsigned rgb, int alpha) {
+    if (w <= 0 || h <= 0 || alpha <= 0) return;
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    if (!fb || !fb->valid) return;
+    if (alpha >= 255) {
+        if (x < 0 || y < 0) return;
+        WJZKernel_fb_fill((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h, (uint32_t)rgb);
+        return;
+    }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x >= (int)fb->width || y >= (int)fb->height) return;
+    if (x + w > (int)fb->width)  w = (int)fb->width - x;
+    if (y + h > (int)fb->height) h = (int)fb->height - y;
+    if (w <= 0 || h <= 0) return;
+
+    int sr = (int)((rgb >> 16) & 0xFF);
+    int sg = (int)((rgb >> 8) & 0xFF);
+    int sb = (int)(rgb & 0xFF);
+    int ia = 255 - alpha;
+    for (int yy = y; yy < y + h; yy++) {
+        for (int xx = x; xx < x + w; xx++) {
+            uint32_t d = WJZKernel_fb_getpixel((uint32_t)xx, (uint32_t)yy);
+            int dr = (int)((d >> 16) & 0xFF);
+            int dg = (int)((d >> 8) & 0xFF);
+            int db = (int)(d & 0xFF);
+            int rr = (sr * alpha + dr * ia) / 255;
+            int gg = (sg * alpha + dg * ia) / 255;
+            int bb = (sb * alpha + db * ia) / 255;
+            WJZKernel_fb_putpixel((uint32_t)xx, (uint32_t)yy,
+                                  (uint32_t)((rr << 16) | (gg << 8) | bb));
+        }
+    }
+}
+
+/* 进/出全屏应用: 存屏幕、收终端光标和文本光标, 退出时原样还原。
+ * 必须支持嵌套: 桌面 → 商店 → (退出商店回桌面) → (退出桌面回终端)，
+ * 每层各自记住自己进来时的那一屏。 */
+static uint8_t *s_ui_snap[4];
+static uint32_t s_ui_snap_len[4];
+static int s_ui_depth;
+
+void wjz_ui_enter(void) {
+    WJZKernel_cursor_hide();
+    WJZKernel_console_caret(0);
+    WJZKernel_console_screen_mute(1);
+    if (s_ui_depth >= 4) { s_ui_depth++; return; }   /* 理论上到不了 */
+    uint32_t cap = WJZKernel_snap_cap();
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    uint32_t len = 0;
+    if (buf) {
+        int n = WJZKernel_snap_encode(buf, cap, 0);
+        len = (n > 0) ? (uint32_t)n : 0;
+    }
+    s_ui_snap[s_ui_depth] = buf;
+    s_ui_snap_len[s_ui_depth] = len;
+    s_ui_depth++;
+}
+
+void wjz_ui_leave(void) {
+    if (s_ui_depth <= 0) return;
+    s_ui_depth--;
+    if (s_ui_depth >= 4) return;
+    uint8_t *buf = s_ui_snap[s_ui_depth];
+    uint32_t len = s_ui_snap_len[s_ui_depth];
+    if (buf && len) WJZKernel_snap_decode(buf, len, 0);
+    if (buf) free(buf);
+    s_ui_snap[s_ui_depth] = NULL;
+    s_ui_snap_len[s_ui_depth] = 0;
+    WJZKernel_console_caret(1);
+    /* 还原的是进来前那一屏, 指针脚下存的还是本界面的旧像素: 用 refresh
+     * 重新采一次底图, 不能 show (show 会把旧像素贴回新还原的画面上)。 */
+    WJZKernel_cursor_refresh();
+    /* 最后一层退出时才恢复屏幕输出: 桌面 → 商店 是两层嵌套,
+     * 商店退出后桌面还在, 后台日志依旧不能糊上去。 */
+    if (s_ui_depth == 0) {
+        WJZKernel_console_screen_mute(0);
+        /* 静音期间 shell 打的提示符没上屏, 回到终端得补一行,
+         * 否则屏幕上只剩一个孤零零的光标。 */
+        WJZKernel_shell_repaint();
+    }
+}
+
+/* 0=藏 1=显示 2=定位 */
+void wjz_ui_cursor(int mode, int x, int y) {
+    if (mode == 0)      WJZKernel_cursor_hide();
+    /* 1 用 refresh 而不是 show: 调用点多半刚整块重绘过,
+     * show 会把重绘前存的背景贴回来, 屏幕上就多出一个色块。 */
+    else if (mode == 1) WJZKernel_cursor_refresh();
+    else                WJZKernel_cursor_set(x, y);
+}
+
+static int ui_cx = -1, ui_cy = -1;
+
+/*
+ * 阻塞读一个事件。给 Rust 的形态尽量扁平:
+ *   type: 0=键盘 1=触摸 2=鼠标   key/ch: 键盘事件才有
+ *   x/y: 鼠标/触摸落到屏幕上的位置(绝对像素)   down: 左键/按下
+ * 返回 0 表示读到事件, <0 表示没有输入设备。
+ */
+int wjz_ui_read(int *type, unsigned *key, int *ch, int *x, int *y, int *down) {
+    WJZKernel_input_event_t ev;
+    ev.type = WJZKERNEL_EVENT_KEY;
+    /* WJZKernel_input_read 成功返回 0（不是 1），负值才算失败 */
+    if (WJZKernel_input_read(&ev) != 0) return -1;
+
+    if (type) *type = (int)ev.type;
+    if (key) *key = 0;
+    if (ch) *ch = 0;
+    if (down) *down = 0;
+
+    if (ev.type == WJZKERNEL_EVENT_KEY) {
+        if (key) *key = ev.key.keycode;
+        if (ch) *ch = (unsigned char)ev.key.ch;
+        return 0;
+    }
+
+    /* 鼠标: abs 走绝对坐标, 否则按增量移动, 位置由这里维护 */
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    int w = fb ? (int)fb->width : 1024;
+    int h = fb ? (int)fb->height : 768;
+    if (ui_cx < 0) { ui_cx = w / 2; ui_cy = h / 2; }
+    if (ev.type == WJZKERNEL_EVENT_MOUSE) {
+        if (ev.mouse.abs) { ui_cx = ev.mouse.abs_x; ui_cy = ev.mouse.abs_y; }
+        /* dy 是 PS/2 语义 (向上为正), 屏幕坐标向下为正, 必须减不能加 ——
+         * 加的话真实鼠标往上推、指针往下走。绝对坐标设备不走这条。 */
+        else { ui_cx += ev.mouse.dx; ui_cy -= ev.mouse.dy; }
+        if (down) *down = (ev.mouse.buttons & 1) ? 1 : 0;
+    } else {                        /* 触摸 */
+        ui_cx = ev.touch.x;
+        ui_cy = ev.touch.y;
+        if (down) *down = ev.touch.down ? 1 : 0;
+    }
+    if (ui_cx < 0) ui_cx = 0;
+    if (ui_cy < 0) ui_cy = 0;
+    if (ui_cx >= w) ui_cx = w - 1;
+    if (ui_cy >= h) ui_cy = h - 1;
+    WJZKernel_cursor_set(ui_cx, ui_cy);
+    if (x) *x = ui_cx;
+    if (y) *y = ui_cy;
+    return 0;
+}
+

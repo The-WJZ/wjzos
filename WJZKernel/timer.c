@@ -188,6 +188,42 @@ void WJZKernel_timer_fire(void) {
 
 /* ── 电源 ───────────────────────────────────────────────────── */
 
+/* 三重故障复位：装一个 limit=0 的 IDT, 再 int3 -> #GP(找不到门) ->
+ * 双故障 -> CPU 自己复位。这是 x86 上唯一不依赖固件、芯片组或 8042 配合的
+ * 复位手段, 作为所有软复位回退的最后一级。 */
+typedef struct {
+    uint16_t limit;
+    uint64_t base;
+} __attribute__((packed)) wjz_idtr_t;
+
+static void power_triple_fault(void) {
+    wjz_idtr_t null_idt;
+    null_idt.limit = 0;
+    null_idt.base  = 0;
+    __asm__ volatile("lidt %0" :: "m"(null_idt));
+    __asm__ volatile("int3");
+    for (;;) __asm__ volatile("hlt");
+}
+
+/* 限时等 8042 输入缓冲清空。
+ * 端口不存在时 inb(0x64) 返回 0xFF, 而 0xFF & 0x02 恒为真 —— 原来那句
+ * `while (inb(0x64) & 0x02)` 会把机器钉死在这里（cli 之后连中断都没有,
+ * 看起来就是"输入 reboot 卡死"）。所以这里必须有上限, 并且把 0xFF 当成
+ * "没有控制器"直接放弃。返回 1 = 控制器可用且缓冲已空。 */
+static int power_wait_8042(void) {
+    for (int i = 0; i < 200000; i++) {
+        unsigned char st = inb(0x64);
+        if (st == 0xFF) return 0;          /* 端口无响应 */
+        if (!(st & 0x02)) return 1;        /* IBF 已清空 */
+        __asm__ volatile("pause");
+    }
+    return 0;                              /* 一直忙, 当它不可用 */
+}
+
+static void power_pause_loop(int n) {
+    while (n-- > 0) __asm__ volatile("pause");
+}
+
 int WJZKernel_power_action(int action) {
     switch (action) {
     case WJZKERNEL_POWER_POWEROFF:
@@ -204,14 +240,27 @@ int WJZKernel_power_action(int action) {
 
     case WJZKERNEL_POWER_REBOOT:
         __asm__ volatile("cli");
-        /* 键盘控制器复位脉冲 */
-        while (inb(0x64) & 0x02) __asm__ volatile("pause");
-        outb(0x64, 0xFE);
-        /* 回退: 8042 / 端口 0xCF9 */
-        outb(0x64, 0xD1);
-        outb(0x60, 0xFE);
+
+        /* 1) 8042 复位脉冲。只有控制器真的应答才发, 否则跳过。 */
+        if (power_wait_8042()) {
+            outb(0x64, 0xFE);
+            power_pause_loop(200000);
+        }
+
+        /* 2) PCI 复位控制寄存器 (ICH/Q35 等): 先 0x02 再 0x06 */
+        if (power_wait_8042()) {         /* 顺手把 0xD1/0x60 的旧路子补完 */
+            outb(0x64, 0xD1);
+            power_pause_loop(1000);
+            outb(0x60, 0xFE);
+            power_pause_loop(200000);
+        }
+        outb(0xCF9, 0x02);
+        power_pause_loop(200000);
         outb(0xCF9, 0x06);
-        for (;;) __asm__ volatile("hlt");
+        power_pause_loop(200000);
+
+        /* 3) 还活着就三重故障, 这条在 QEMU 和真机上都会真的复位 */
+        power_triple_fault();
         break;
 
     case WJZKERNEL_POWER_SUSPEND:

@@ -87,17 +87,27 @@ ISO 里没有 Windows 程序，设置页编在内核里：shell 敲 `settings` �
   `/mnt/settings.conf`，下次进设置页优先读 `/mnt` 那份，所以重启后设置还在。
   （ext2 的 vfs_ops 不支持 O_CREAT，镜像是 `ext2_unlink` + `ext2_create` 整文件写，
   注意 `ext2_create` 成功时返回新 inode 号而不是 0。）
-- 操作：Esc 退出、Tab 或数字 1–5 切页、↑↓ 选择、Enter/←→ 改值、鼠标点右侧控件，
-  右上角 `×` 关闭。
+- 操作：Esc 退出、Tab 或数字 1–6 切页（解锁开发者后多一页 7）、↑↓ 选择、
+  Enter/←→ 改值、鼠标点右侧控件，右上角 `×` 关闭。
 - 目前真正接进启动流程的键：
-  - `boot_log=0`：initrd 解包之后的开机日志（驱动、网络、磁盘、调度、USB 枚举）
-    全部静音；内存/VFS/initrd 这几行结构性日志保留，出问题时有线索。
+  - `boot_log`（默认 `0` = 关）：已挪到「开发者」页。开机屏幕上只留一行
+    `WJZOS 0.1.7  正在启动...` 和最后一行版本提示；内存/VFS/驱动/网络/磁盘/
+    调度/USB 枚举这些日志不再上屏，但仍然完整写串口（排障看串口即可）。
+    改成 `1` 恢复逐条上屏。
+  - 故障提示不受 `boot_log` 影响：显示初始化失败、没有可用网卡、磁盘不是 ext2、
+    initrd 解包失败都会打一行 `[启动] …`，静默启动也不会把故障藏起来。
   - `touch_abs=0`：USB 绝对坐标设备（UTM/usb-tablet、触控屏）改成按相对
     鼠标解释，发两次报告的差值，指针不再"跳到"按下的位置。
-  - `selftest=1`：开机打印一段 `[自检]` 汇总（内存/显示/输入/磁盘/网络），
-    没有网卡记一条警告；`selftest=0` 就不跑。
-  - `start_mode`：会打印实际行为（`[启动] start_mode=桌面 …`），但桌面环境
-    还没做，三种取值目前都落到终端——这是明说，不是配置没生效。
+  - `touch_flip_y=0/1`（默认 0）：绝对坐标设备上下方向翻转。默认不翻：
+    实测 QEMU/UTM 的 `usb-tablet` 上报的 Y 已是"从上往下"，再翻就上下颠倒。
+    改成 1 会变成手指往上、指针往下。（0.1.6 起改完立即生效，不用重启）
+  - `touch_flip_x=0/1`（默认 0）：左右方向翻转，同上。
+  - 命令行等价物：`ptr` 看三项状态，`ptr y` / `ptr x` / `ptr abs` 各翻转一项，
+    立即写回 `settings.conf` 并生效。
+  - `selftest`（默认 `0` = 关）：`1` 时开机打印一段 `[自检]` 汇总（内存/显示/
+    输入/磁盘/网络），没有网卡记一条警告；`0` 就不跑。
+  - `start_mode`：`boot_log=1` 时会打印实际行为（`[启动] start_mode=桌面 …`），
+    但桌面环境还没做，三种取值目前都落到终端——这是明说，不是配置没生效。
   - `theme=1`（明亮）：整块文本控制台换成黑字白底，标签栏换成浅灰栏底 +
     白色选中页签 + `#0078D4` 强调色，shell 横幅/提示符/index 里目录名同步
     换浅色取色；`theme=0/2` 保持原来的深色。
@@ -124,7 +134,7 @@ initrd 的默认配置写在 `build-test/mkinitrd.sh` 里（`/etc/settings.conf`
   email=<邮箱>
   registered=0/1
   boots=<开机次数>
-  endpoint=http://192.168.1.221:8080
+  endpoint=http://192.168.1.221
   ```
 
 - 设备 ID：拿 e1000 的 MAC 做两轮 FNV 得到 16 位十六进制；没有网卡时用开机
@@ -139,35 +149,52 @@ initrd 的默认配置写在 `build-test/mkinitrd.sh` 里（`/etc/settings.conf`
   ```
 
   成功（HTTP 2xx）才把 `registered=1`；失败也保存本地，联网后再跑一次即可。
-- 更新：`update` 命令 GET `<endpoint>/api/latest?ver=0.1.3&device=..`，
-  把服务器返回的 JSON 正文打出来，版本号由人判断。
+- 更新：`update` 命令 GET `<endpoint>/api/latest?ver=0.1.7&device=..`，
+  打印服务器清单并自己比对 `version`：相同回「已是最新版本」，不同则提示
+  有新版本 + `url`，并说明当前是只读光盘、换内核要下载后换盘。
+  只做「查」，不做下载/替换（没有可写的 `/boot`，Live ISO 里内核是只读的）。
 - 设置页第六页「账户」：设备 ID / 注册状态（只读）+「注册账号」「检查更新」
-  两个动作按钮。按钮只把动作记下来并退出页面，由 shell 在页面外执行，
-  否则向导输出会被设置页的帧缓冲盖住。
+  两个动作按钮。「注册账号」还要键盘输入姓名邮箱，所以仍然退出页面由 shell
+  执行；「检查更新」已经改成页内弹窗（`WJZKernel_account_check_update()` +
+  `WJZKernel_dialog()`），不再跳回终端。
+
+## 弹窗 / 开发者页 / 开机动画
+
+- `dialog.c`：系统通用弹窗。`WJZKernel_dialog(title, body, 按钮1, 按钮2,
+  hotword, dark, &clicks)` 是模态的（鼠标点按钮、Esc 关闭、Enter = 第一个
+  按钮），正文里的 `hotword` 点满 3 次返回 `WJZ_DLG_HOT`；`WJZKernel_dialog_busy()`
+  是没按钮的等待框；`WJZKernel_toast()` 是底部短提示（停 `hold_ms` 后返回，
+  调用方自己重画页面）。
+- 开发者页默认隐藏（`dev_unlock=0`）。「关于」页把版本号连点 3 次 → 弹
+  「啥都没有」/「好的」「确定」→ 再在正文点 3 下 → `dev_unlock=1`、
+  提示「已打开开发者」，左侧多出「开发者」页，`boot_log` 开关就在那里。
+  解锁会写进 `settings.conf`，重启后仍然是解锁状态。
+- `bootanim.c`：开机动画。帧缓冲和定时器就位后播约 1.2 秒——WJZOS 五个大字
+  逐字升起、进度条走满、补一行版本号，然后清屏交回控制台。没有帧缓冲直接跳过。
 
 服务端只要按上面的路径回 200 + 一段 JSON 就行，参考
-`build-test/reg_server.py`（局域网统计服务器，监听 `0.0.0.0:8080`，数据落
-`build-test/reg-store.json`，浏览器打开 `http://<本机IP>:8080/` 就是统计页）。
+`build-test/reg_server.py`（局域网统计服务器，监听 `0.0.0.0:80`，数据落
+`build-test/reg-store.json`，浏览器打开 `http://<本机IP>/stats` 就是统计页）。
 
 ### 同一局域网怎么用（含 UTM）
 
 1. 服务器端（这台 Windows）：
 
    ```powershell
-   E:\toolchain\msys64\clang64\bin\python.exe E:\wjzos\build-test\reg_server.py 8080
+   E:\toolchain\msys64\clang64\bin\python.exe E:\wjzos\build-test\reg_server.py 80
    ```
 
-   还要放行 8080 入站，否则别的机器连不进来（需要管理员）：
+   还要放行 80 入站，否则别的机器连不进来（需要管理员）：
 
    ```powershell
-   New-NetFirewallRule -DisplayName "WJZOS reg server 8080" -Direction Inbound `
-     -Protocol TCP -LocalPort 8080 -Action Allow -Profile Any
+   New-NetFirewallRule -DisplayName "WJZOS reg server 80" -Direction Inbound `
+     -Protocol TCP -LocalPort 80 -Action Allow -Profile Any
    ```
 
-2. 系统这端：默认上报地址就是 `http://192.168.1.221:8080`，换机器/换网改它：
+2. 系统这端：默认上报地址就是 `http://192.168.1.221`（端口 80），换机器/换网改它：
 
    ```
-   wjz@os:# account server 192.168.1.100:8080
+   wjz@os:# account server 192.168.1.100
    wjz@os:# account            # 核对"上报地址"这一行
    ```
 
@@ -177,13 +204,13 @@ initrd 的默认配置写在 `build-test/mkinitrd.sh` 里（`/etc/settings.conf`
 
    - **共享网络（Shared，默认）**：guest 是 `192.168.64.x`，网关 `192.168.64.1`，
      经宿主 NAT 出去，能访问宿主的 `192.168.1.221`。
-   - **桥接（Bridged）**：guest 直接拿 `192.168.1.x`，此时宿主机防火墙必须放行 8080。
+   - **桥接（Bridged）**：guest 直接拿 `192.168.1.x`，此时宿主机防火墙必须放行 80。
 
    内核默认静态地址是 QEMU 那套 `10.0.2.15/10.0.2.2`，在 UTM 下不动它就连不上，
    所以开机先 `net dhcp`，再 `register`。
 
 4. 验证：`register` → 输用户名/邮箱 → `y`，出现"注册成功（HTTP 200）"；
-   宿主浏览器开 `http://192.168.1.221:8080/`，设备数和累计开机各加一。
+   宿主浏览器开 `http://192.168.1.221/stats`，设备数和累计开机各加一。
 
 命令行里 `account` 随时看设备 ID、注册状态、开机次数和上报地址。
 

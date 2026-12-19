@@ -30,6 +30,9 @@
 /* shell 级当前目录 (VFS 没有 per-process cwd) */
 static char g_cwd[CWD_MAX] = "/";
 
+/* 1 = shell 正卡在 read_line 里等输入 (界面层退出时可以安全补提示符) */
+static volatile int s_shell_waiting;
+
 /* 供标签栏保存/恢复每个终端的工作目录 */
 void WJZKernel_shell_cwd_get(char *out, int n) {
     if (!out || n <= 0) return;
@@ -142,6 +145,7 @@ static int read_line(void) {
     int  *plen = WJZKernel_term_len();
     *plen = 0;
     buf[0] = '\0';
+    s_shell_waiting = 1;                 /* 界面层据此判断要不要补提示符 */
 
     for (;;) {
         /* 输入法提交的 UTF-8 字节优先, 排队吐完之后才读键盘 */
@@ -160,6 +164,7 @@ static int read_line(void) {
         if (c == '\n' || c == '\r') {
             WJZKernel_console_putc('\n');
             buf[len] = '\0';
+            s_shell_waiting = 0;
             return 1;
         }
         if (c == '\b' || c == 127) {
@@ -183,10 +188,11 @@ static int read_line(void) {
             WJZKernel_console_puts("^C\n");
             buf[0] = '\0';
             *plen = 0;
+            s_shell_waiting = 0;
             return 0;
         }
         if (c == 4) {                          /* Ctrl-D */
-            if (len == 0) return 0;
+            if (len == 0) { s_shell_waiting = 0; return 0; }
             continue;
         }
         if (c == '\t') c = ' ';
@@ -243,10 +249,30 @@ static void cmd_echo(int argc, char **argv) {
 
 static void cmd_version(int argc, char **argv) {
     (void)argc; (void)argv;
-    WJZKernel_console_puts("WJZOS 0.1.3 x86_64\n");
+    WJZKernel_console_puts("WJZOS " WJZ_VERSION " x86_64\n");
     WJZKernel_console_printf("内核编译于 %s %s\n", __DATE__, __TIME__);
     WJZKernel_console_printf("已运行 %u 秒\n",
                              (unsigned)WJZKernel_timer_monotonic_sec());
+}
+
+static void cmd_ptr(int argc, char **argv) {
+    const char *keys[3] = { "touch_flip_y", "touch_flip_x", "touch_abs" };
+    const char *names[3] = { "上下翻转", "左右翻转", "绝对坐标" };
+
+    if (argc >= 2) {
+        const char *a = argv[1];
+        int i = -1;
+        if (!strcmp(a, "y") || !strcmp(a, "up") || !strcmp(a, "ud")) i = 0;
+        else if (!strcmp(a, "x") || !strcmp(a, "lr")) i = 1;
+        else if (!strcmp(a, "abs")) i = 2;
+        if (i >= 0) WJZKernel_settings_set(keys[i], -1);
+    }
+
+    WJZKernel_console_puts("触控 (已写回 settings.conf):\n");
+    for (int i = 0; i < 3; i++)
+        WJZKernel_console_printf("  %-8s %s\n", names[i],
+            WJZKernel_settings_live(keys[i], i == 0 || i == 2) ? "开" : "关");
+    WJZKernel_console_puts("用法: touch y|x|abs  (切换一项, 立即生效不用重启)\n");
 }
 
 static void cmd_mem(int argc, char **argv) {
@@ -303,21 +329,28 @@ static void cmd_date(int argc, char **argv) {
         WJZKernel_console_puts("注意: 实时时钟未同步, 显示为 1970 年起点\n");
     }
 
+    /* RTC 里存的是 UTC (虚拟机和多数主板都是), 设置里的「时区」决定加多少 */
+    static const int OFF_H[5] = { -8, -4, 0, 4, 8 };
+    int oi = WJZKernel_settings_live("utc_offset", 4);
+    if (oi < 0 || oi > 4) oi = 4;
+    int64_t secs = ts.tv_sec + (int64_t)OFF_H[oi] * 3600;
+
     static const char *wday[] = {"四","五","六","日","一","二","三"};
 
-    int64_t days = ts.tv_sec / 86400;
-    int64_t rem  = ts.tv_sec % 86400;
+    int64_t days = secs / 86400;
+    int64_t rem  = secs % 86400;
     if (rem < 0) { rem += 86400; days -= 1; }
 
     int y; unsigned m, d;
     civil_from_days(days, &y, &m, &d);
 
-    WJZKernel_console_printf("%d年%u月%u日 %02llu:%02llu:%02llu 星期%s\n",
+    WJZKernel_console_printf("%d年%u月%u日 %02llu:%02llu:%02llu 星期%s (UTC%s%d)\n",
         y, m, d,
         (unsigned long long)(rem / 3600),
         (unsigned long long)((rem / 60) % 60),
         (unsigned long long)(rem % 60),
-        wday[(int)(((days % 7) + 7) % 7)]);
+        wday[(int)(((days % 7) + 7) % 7)],
+        OFF_H[oi] >= 0 ? "+" : "", OFF_H[oi]);
 }
 
 static void cmd_pwd(int argc, char **argv) {
@@ -518,7 +551,22 @@ static void cmd_register(int argc, char **argv) {
 }
 
 static void cmd_update(int argc, char **argv) {
-    (void)argc; (void)argv;
+    /* update -d / update download: 查完直接下到 /mnt 并校验 */
+    if (argc > 1 && (strcmp(argv[1], "-d") == 0 ||
+                     strcmp(argv[1], "download") == 0)) {
+        WJZKernel_account_update_download();
+        return;
+    }
+    /* update -i / update install: 写进非当前 A/B 槽, 重启生效 */
+    if (argc > 1 && (strcmp(argv[1], "-i") == 0 ||
+                     strcmp(argv[1], "install") == 0)) {
+        char err[128] = "";
+        WJZKernel_console_puts("\n  安装更新到本机 A/B 槽...\n");
+        int rc = WJZKernel_account_install_update(err, (int)sizeof(err), 0);
+        if (rc != 0)
+            WJZKernel_console_printf("  安装失败: %s\n", err[0] ? err : "未知错误");
+        return;
+    }
     WJZKernel_account_update();
 }
 
@@ -933,10 +981,19 @@ static void cmd_sleep(int argc, char **argv) {
  */
 
 #define PKG_REPO      "/pkg"
-#define PKG_DEST      "/mnt/apps"
+#define PKG_DEST_DISK "/mnt/apps"
+#define PKG_DEST_RAM  "/tmp/apps"
 #define PKG_MAX_BYTES (64 * 1024)
 
 static uint8_t s_pkg_buf[PKG_MAX_BYTES];
+
+/* 装到哪儿: 有可写 ext2 就装盘 (重启还在), 没有就退到 tmpfs。
+ * iPad/UTM 这种只挂了 ISO 的机器没有 /mnt, 以前 install 直接拒绝、
+ * run 又打不开文件, 看着像坏了 —— 现在两边行为一致: 内存盘也能用,
+ * 只是提示"重启会丢"。 */
+static const char *pkg_dest(void) {
+    return WJZKernel_ext2_ready() ? PKG_DEST_DISK : PKG_DEST_RAM;
+}
 
 /* 把文件整读进给定缓冲, 返回字节数, <0 失败 */
 static int pkg_slurp_into(const char *path, uint8_t *buf, int max) {
@@ -961,24 +1018,26 @@ static int pkg_slurp(const char *path) {
 }
 
 static int pkg_ensure_dest(void) {
+    const char *d = pkg_dest();
     if (!WJZKernel_ext2_ready()) {
-        WJZKernel_console_puts("没有可写的 ext2 盘 (需要 QEMU 的 -drive if=virtio)\n");
-        return -1;
+        /* 内存盘: 建 /tmp/apps, 已经存在时返回非 0 也无所谓 */
+        WJZKernel_vfs_mkdir(d, 0755);
+        return 0;
     }
-    if (!WJZKernel_ext2_isdir(PKG_DEST)) {
-        int r = WJZKernel_ext2_mkdir(PKG_DEST);
+    if (!WJZKernel_ext2_isdir(d)) {
+        int r = WJZKernel_ext2_mkdir(d);
         if (r < 0) {
-            WJZKernel_console_printf("建目录 %s 失败 (%d)\n", PKG_DEST, r);
+            WJZKernel_console_printf("建目录 %s 失败 (%d)\n", d, r);
             return -1;
         }
-        WJZKernel_console_printf("已创建 %s\n", PKG_DEST);
+        WJZKernel_console_printf("已创建 %s\n", d);
     }
     return 0;
 }
 
 static int pkg_installed(const char *name) {
     char path[CWD_MAX * 2];
-    snprintf(path, sizeof(path), "%s/%s.elf", PKG_DEST, name);
+    snprintf(path, sizeof(path), "%s/%s.elf", pkg_dest(), name);
     WJZKernel_fd_t fd = WJZKernel_vfs_open(path, 0, 0);
     if (fd < 0) return 0;
     WJZKernel_vfs_close(fd);
@@ -1020,16 +1079,21 @@ static void pkg_print_repo(void) {
 }
 
 static void pkg_list_installed(void) {
+    const char *d = pkg_dest();
     if (!WJZKernel_ext2_ready()) {
-        WJZKernel_console_puts("没有可读的 ext2 盘\n");
+        WJZKernel_console_printf("%s (内存盘, 重启会丢):\n", d);
+        WJZKernel_console_puts("  用 ls " );
+        WJZKernel_console_puts(d);
+        WJZKernel_console_puts(" 看文件\n");
         return;
     }
-    WJZKernel_console_puts(PKG_DEST ":\n");
+    WJZKernel_console_puts(d);
+    WJZKernel_console_puts(":\n");
     int shown = 0;
     for (int i = 0; i < 64; i++) {
         char name[128];
         int is_dir = 0;
-        if (WJZKernel_ext2_listdir(PKG_DEST, i, name, sizeof(name), &is_dir) != 0) break;
+        if (WJZKernel_ext2_listdir(d, i, name, sizeof(name), &is_dir) != 0) break;
         WJZKernel_console_puts("  ");
         WJZKernel_console_puts(name);
         WJZKernel_console_puts(is_dir ? "/\n" : "\n");
@@ -1041,7 +1105,9 @@ static void pkg_list_installed(void) {
 static void cmd_pkg(int argc, char **argv) {
     if (argc < 2) {
         WJZKernel_console_puts("用法: pkg [list|installed|install <名字>|remove <名字>|run <名字>|info <名字>]\n");
-        WJZKernel_console_puts("  仓库: " PKG_REPO "   安装位置: " PKG_DEST "\n");
+        WJZKernel_console_puts("  仓库: " PKG_REPO "   安装位置: "); 
+        WJZKernel_console_puts(pkg_dest());
+        WJZKernel_console_puts("\n");
         return;
     }
 
@@ -1066,7 +1132,7 @@ static void cmd_pkg(int argc, char **argv) {
     char src[CWD_MAX * 2];
     char dst[CWD_MAX * 2];
     snprintf(src, sizeof(src), "%s/%s.elf", PKG_REPO, name);
-    snprintf(dst, sizeof(dst), "%s/%s.elf", PKG_DEST, name);
+    snprintf(dst, sizeof(dst), "%s/%s.elf", pkg_dest(), name);
 
     if (strcmp(sub, "install") == 0) {
         if (pkg_ensure_dest() != 0) return;
@@ -1076,6 +1142,31 @@ static void cmd_pkg(int argc, char **argv) {
             WJZKernel_console_printf("仓库里没有 %s (%s)\n", name, src);
             return;
         }
+
+        /* 没有 ext2: 写内存盘。写法和商店一样, 写完读回来比对 */
+        if (!WJZKernel_ext2_ready()) {
+            if (pkg_installed(name)) WJZKernel_vfs_unlink(dst);
+            WJZKernel_fd_t fd = WJZKernel_vfs_open(dst, 0x100 | 0x200, 0644);
+            if (fd < 0) {
+                WJZKernel_console_printf("写内存盘失败: 打不开 %s\n", dst);
+                return;
+            }
+            int off = 0;
+            while (off < size) {
+                WJZKernel_ssize_t n = WJZKernel_vfs_write(fd,
+                                       s_pkg_buf + off, (WJZKernel_size_t)(size - off));
+                if (n <= 0) break;
+                off += (int)n;
+            }
+            WJZKernel_vfs_close(fd);
+            if (off != size) {
+                WJZKernel_console_printf("写内存盘失败: 写入 %d / %d\n", off, size);
+                return;
+            }
+            WJZKernel_console_printf("完成: %s (%d 字节, 装在内存盘, 重启会丢)\n", dst, size);
+            return;
+        }
+
         if (pkg_installed(name)) {
             /* 覆盖安装: 先删旧的, 免得目录里出现两条同名项 */
             WJZKernel_ext2_unlink(dst);
@@ -1103,6 +1194,10 @@ static void cmd_pkg(int argc, char **argv) {
     }
 
     if (strcmp(sub, "run") == 0) {
+        if (!pkg_installed(name)) {
+            WJZKernel_console_printf("%s 还没装, 先 pkg install %s\n", name, name);
+            return;
+        }
         char *cargv[2];
         cargv[0] = dst;
         cargv[1] = NULL;
@@ -1116,8 +1211,8 @@ static void cmd_pkg(int argc, char **argv) {
     }
 
     if (strcmp(sub, "remove") == 0) {
-        if (!WJZKernel_ext2_ready()) { WJZKernel_console_puts("没有 ext2 盘\n"); return; }
-        int r = WJZKernel_ext2_unlink(dst);
+        int r = WJZKernel_ext2_ready() ? WJZKernel_ext2_unlink(dst)
+                                       : WJZKernel_vfs_unlink(dst);
         if (r < 0) WJZKernel_console_printf("卸载失败 (%d)\n", r);
         else WJZKernel_console_printf("已移除 %s\n", name);
         return;
@@ -1128,7 +1223,7 @@ static void cmd_pkg(int argc, char **argv) {
         if (size > 0) WJZKernel_console_printf("仓库里的 %s: %d 字节\n", name, size);
         else WJZKernel_console_printf("仓库里没有 %s\n", name);
 
-        if (!WJZKernel_ext2_ready()) return;
+        if (!pkg_installed(name)) { WJZKernel_console_puts("未安装\n"); return; }
         int isz = pkg_slurp(dst);
         if (isz > 0) WJZKernel_console_printf("已安装: %s (%d 字节)\n", dst, isz);
         else WJZKernel_console_puts("未安装\n");
@@ -1190,7 +1285,7 @@ static void cmd_info(int argc, char **argv) {
     uint64_t free_ = WJZKernel_mm_free_pages_count();
 
     WJZKernel_console_puts("系统信息\n");
-    WJZKernel_console_puts("  内核      WJZOS 0.1.3 (x86_64)\n");
+    WJZKernel_console_puts("  内核      WJZOS " WJZ_VERSION " (x86_64)\n");
     WJZKernel_console_printf("  运行时间  %u 秒\n",
                              (unsigned)WJZKernel_timer_monotonic_sec());
     WJZKernel_console_printf("  内存      %llu MB 总量 / %llu MB 空闲\n",
@@ -1212,6 +1307,21 @@ typedef struct {
 
 static void cmd_help(int argc, char **argv);
 
+/* ── 应用商店 ──────────────────────────────────────────
+ * 逻辑在 WJZKernel/ruststore (Rust, no_std staticlib)，store.c 是胶水。
+ * 这里必须是强引用: 弱引用不会让链接器从 .a 里取出目标文件，
+ * 结果就是符号永远为 0（踩过）。 */
+extern void wjz_store_run(int argc, char **argv);
+static void cmd_store(int argc, char **argv) {
+    wjz_store_run(argc, argv);
+}
+
+/* 进图形桌面；桌面里点「终端」就回到这个提示符 */
+static void cmd_desktop(int argc, char **argv) {
+    (void)argc; (void)argv;
+    WJZKernel_desktop();
+}
+
 static const shell_cmd_t g_commands[] = {
     { "help",     "help [命令]",      "列出可用命令",        cmd_help },
     { "clear",    "clear",            "清屏",                cmd_clear },
@@ -1225,10 +1335,12 @@ static const shell_cmd_t g_commands[] = {
     { "browser",  "browser [网址]",   "打开浏览器 (可直接带网址)", cmd_browser },
     { "settings", "settings",         "设置 (读写 /etc/settings.conf)", cmd_settings },
     { "register", "register",         "注册账号 (上报设备/版本, 统计使用量)", cmd_register },
-    { "update",   "update",           "检查系统更新 (拉服务器版本清单)", cmd_update },
+    { "update",   "update [-d|-i]",  "检查更新; -d 下载到 /mnt 校验, -i 装进 A/B 槽", cmd_update },
     { "account",  "account",          "显示设备 ID / 注册状态 / 开机次数", cmd_account },
     { "run",      "run <ELF 路径>",   "装载并运行用户态 ELF",  cmd_run },
     { "pkg",      "pkg <子命令>",     "包管理器: list/installed/install/run/remove/info", cmd_pkg },
+    { "store",    "store [ui]",       "应用商店 (Rust 图形界面): 空参进 UI, 也可 list/install", cmd_store },
+    { "desktop",  "desktop",          "图形桌面 (图标启动商店/设置; 终端图标回来)", cmd_desktop },
     { "net",      "net [子命令]",      "网络: info/dhcp/probe/ping/dns/get/test", cmd_net },
     { "lspci",    "lspci",            "列出 PCI 设备 (排查网卡用)", cmd_lspci },
     { "python",   "python <文件.py>", "运行 Python 脚本 (内置 MiniPy)", cmd_python },
@@ -1244,6 +1356,7 @@ static const shell_cmd_t g_commands[] = {
     { "blk",      "blk",              "块设备状态 (容量/I/O 错误)", cmd_blk },
     { "sleep",    "sleep <毫秒>",     "休眠指定毫秒",        cmd_sleep },
     { "version",  "version",          "版本信息",            cmd_version },
+    { "ptr",      "ptr [y|x|abs]",    "触控方向/绝对坐标开关 (立即生效)", cmd_ptr },
     { "reboot",   "reboot",           "重启机器",            cmd_reboot },
     { "poweroff", "poweroff",         "关机",                cmd_poweroff },
     { NULL, NULL, NULL, NULL }
@@ -1298,24 +1411,17 @@ static int sh_bg(void) { return WJZKernel_term_theme_is_light() ? 15 : 0; }
 static int sh_fg(int dark, int light) { return WJZKernel_term_theme_is_light() ? light : dark; }
 
 void WJZKernel_shell_banner(void) {
-    /* 不清屏: 保留上面已经打印完的中文启动日志, 像正常系统启动那样。
-     * 想清屏可以用 clear 命令。 */
+    /* 一行就够: 版本 + 唯一的入口提示。
+     * 开机日志、自检、运行秒数这类信息都在 info / uptime / settings 里按需看,
+     * 不做开场白 (以前的方框 banner + "内核就绪, 已运行 N 秒" 全是废话)。 */
     WJZKernel_console_set_color(sh_fg(COL_LIGHTCYAN, COL_BLUE), sh_bg());
-    WJZKernel_console_puts("  +------------------------------------------+\n");
-    WJZKernel_console_puts("  |                                          |\n");
-    WJZKernel_console_puts("  |     W J Z O S   0 . 1 . 3                |\n");
-    WJZKernel_console_puts("  |     WJZ 终端                             |\n");
-    WJZKernel_console_puts("  |                                          |\n");
-    WJZKernel_console_puts("  +------------------------------------------+\n");
+    WJZKernel_console_puts("WJZOS " WJZ_VERSION);
     WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
-    WJZKernel_console_puts("\n");
-    WJZKernel_console_printf("  内核就绪, 已运行 %u 秒\n\n",
-                             (unsigned)WJZKernel_timer_monotonic_sec());
     WJZKernel_console_puts("  输入 ");
     WJZKernel_console_set_color(sh_fg(COL_YELLOW, COL_BLUE), sh_bg());
     WJZKernel_console_puts("help");
     WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
-    WJZKernel_console_puts(" 查看可用命令。\n\n");
+    WJZKernel_console_puts(" 查看命令\n\n");
 }
 
 void WJZKernel_shell_prompt(void) {
@@ -1338,4 +1444,17 @@ void WJZKernel_shell(void) {
         if (!read_line()) continue;             /* Ctrl-C / Ctrl-D */
         execute(WJZKernel_term_line());
     }
+}
+
+/* ── 从全屏界面回到终端时补一行提示符 ─────────────────────────
+ * 静音期间 shell 打的提示符不上屏 (桌面/商店整屏占着), 退出界面后
+ * 屏幕上只剩光标。这个函数只在 shell 正卡在 read_line 里等输入时
+ * 才动作: 提示符 + 已经敲了一半的内容重画一遍, 用户不会看到空屏。 */
+void WJZKernel_shell_repaint(void) {
+    if (!s_shell_waiting) return;
+    char *buf = WJZKernel_term_line();
+    int len = *WJZKernel_term_len();
+    WJZKernel_console_puts("\n");
+    WJZKernel_shell_prompt();
+    for (int i = 0; i < len; i++) WJZKernel_console_putc((char)buf[i]);
 }

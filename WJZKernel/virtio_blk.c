@@ -1,18 +1,11 @@
 /*
  * virtio_blk.c — virtio-blk 块设备 (legacy PCI, QEMU 默认的 if=virtio)
  *
- * 为什么先做 virtio 而不是 AHCI:
- *   · 协议小, 一个请求 = "头 + 数据 + 状态" 三段, 不用碰命令表/FIS;
- *   · QEMU 一条 `-drive if=virtio` 就能挂上, 验收成本低;
- *   · 它是虚拟机的"原生"块设备, 后面接 ext2 就能有真正的持久存储。
- *
- * legacy 模式 (virtio 0.9.5) 的寄存器都在 BAR0 的 IO 空间里, 队列用
- * "PFN" 方式挂: 把 desc/avail/used 三块放在同一段物理连续内存里,
- * 写一个页帧号进去就行 —— 比 modern 模式的 capability 遍历简单得多。
- *
- * 注意: 所有 vring / 请求缓冲都必须是**物理连续**的, 而且设备拿的是
- * 物理地址。本内核把低 4GB 直映射 (虚拟==物理), buddy 也在这段里分配,
- * 所以在这里 (uint64_t)(uintptr_t)ptr 就是物理地址。
+ * 支持多块盘: UTM 里常见 "ISO 当可写启动盘 + ext2 数据盘" 两块 virtio。
+ * 初始化时逐块探测:
+ *   · 超级块 0xEF53        -> ext2 数据盘 (/mnt)
+ *   · LBA 64 处 "CD001"    -> ISO9660 启动盘 (A/B 内核槽)
+ * 默认块设备指向数据盘; 没有数据盘时退回第一块, 保证老的单盘用法不变。
  */
 
 #include "WJZKernel.h"
@@ -36,8 +29,8 @@
 #define VIRTIO_STATUS_DRIVER_OK   4
 #define VIRTIO_STATUS_FAILED      128
 
-#define VIRTIO_BLK_T_IN  0        /* 读 */
-#define VIRTIO_BLK_T_OUT 1        /* 写 (暂不实现, 只读挂载用不到) */
+#define VIRTIO_BLK_T_IN  0
+#define VIRTIO_BLK_T_OUT 1
 
 #define VRING_DESC_F_NEXT  1
 #define VRING_DESC_F_WRITE 2
@@ -52,7 +45,7 @@ typedef struct __attribute__((packed)) {
 typedef struct __attribute__((packed)) {
     uint16_t flags;
     uint16_t idx;
-    uint16_t ring[1];      /* 实际长度 = queue_size */
+    uint16_t ring[1];
 } vring_avail_t;
 
 typedef struct __attribute__((packed)) {
@@ -72,7 +65,6 @@ typedef struct __attribute__((packed)) {
     uint64_t sector;
 } virtio_blk_req_t;
 
-/* ── 端口 I/O ─────────────────────────────────────────────────── */
 static inline void outb_(uint16_t port, uint8_t v) {
     __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port));
 }
@@ -98,46 +90,54 @@ static inline uint32_t inl_(uint16_t port) {
     return v;
 }
 
-/* ── 状态 ─────────────────────────────────────────────────────── */
 #define VQ_MAX 256
+#define VIO_MAX_DEVS 4
 
-static struct {
+typedef struct {
     int      present;
-    uint16_t io;            /* BAR0 的 IO 基址 */
+    uint16_t io;
     uint16_t qsize;
     vring_desc_t *desc;
     vring_avail_t *avail;
     vring_used_t *used;
     uint16_t last_used;
-    uint64_t capacity;      /* 512 字节扇区数 */
+    uint64_t capacity;
     uint64_t io_errors;
-} g_vio;
+    uint8_t *vq_mem;
+    uint32_t vq_order;
+} vio_dev_t;
 
-static uint8_t *g_vq_mem;
-static uint32_t g_vq_order;
+static vio_dev_t g_vio[VIO_MAX_DEVS];
+static int g_vio_count;
+static int g_cur = -1;        /* WJZKernel_blk_read/write 用的默认盘 */
+static int g_data = -1;       /* ext2 数据盘 */
+static int g_boot = -1;       /* ISO9660 启动盘 */
 
-/* 每次请求单页: 头(16B) + 数据(<=3072B) + 状态(1B), 都在一页里 */
 #define VIO_DATA_OFF 512
-#define VIO_MAX_SECTORS 6          /* 6×512 = 3072, 放得下 */
+#define VIO_MAX_SECTORS 6
 
-int WJZKernel_blk_present(void) { return g_vio.present; }
-uint64_t WJZKernel_blk_capacity(void) { return g_vio.capacity; }
+int WJZKernel_blk_count(void) { return g_vio_count; }
+int WJZKernel_blk_present(void) { return g_vio_count > 0 && g_cur >= 0; }
+uint64_t WJZKernel_blk_capacity(void) {
+    return (g_cur >= 0) ? g_vio[g_cur].capacity : 0;
+}
+uint64_t WJZKernel_blk_dev_capacity(int dev) {
+    return (dev >= 0 && dev < g_vio_count) ? g_vio[dev].capacity : 0;
+}
+int WJZKernel_blk_data_dev(void) { return g_data; }
+int WJZKernel_blk_boot_dev(void) { return g_boot; }
 
-static int vio_find(WJZKernel_pci_dev_t *out) {
-    int found = 0;
-    WJZKernel_pci_dev_t d;
-    if (WJZKernel_pci_find(0x01, 0x00, &d) == 0 &&
-        d.vendor == 0x1AF4 && (d.device == 0x1001 || d.device == 0x1042)) {
-        *out = d;
-        found = 1;
-    }
-    return found ? 0 : -1;
+int WJZKernel_blk_select(int dev) {
+    if (dev < 0 || dev >= g_vio_count || !g_vio[dev].present) return -1;
+    g_cur = dev;
+    return 0;
 }
 
-/* 提交一个请求并等它完成 (同步轮询, 不做中断 —— 块设备读一次
- * 几毫秒, 轮询比装中断省事, 而且内核现在没有 per-device 中断路由) */
-static int vio_request(uint32_t type, uint64_t lba, void *data, uint32_t bytes) {
-    if (!g_vio.present) return -1;
+/* 提交一个请求并等它完成 (同步轮询) */
+static int vio_request(int dev, uint32_t type, uint64_t lba, void *data, uint32_t bytes) {
+    if (dev < 0 || dev >= g_vio_count) return -1;
+    vio_dev_t *v = &g_vio[dev];
+    if (!v->present) return -1;
 
     uint8_t *page = WJZKernel_mm_alloc_pages(0);
     if (!page) return -1;
@@ -148,56 +148,51 @@ static int vio_request(uint32_t type, uint64_t lba, void *data, uint32_t bytes) 
     hdr->reserved = 0;
     hdr->sector   = lba;
 
-    /* 写请求: 数据得先搬进这一页, 设备只会按描述符读 */
     if (type == VIRTIO_BLK_T_OUT && data)
         memcpy(page + VIO_DATA_OFF, data, bytes);
 
     uint8_t *status = page + WJZKERNEL_PAGE_SIZE - 1;
-    *status = 0xFF;                       /* 设备写 0 = 成功 */
+    *status = 0xFF;
 
-    g_vio.desc[0].addr  = (uint64_t)(uintptr_t)page;
-    g_vio.desc[0].len   = sizeof(virtio_blk_req_t);
-    g_vio.desc[0].flags = VRING_DESC_F_NEXT;
-    g_vio.desc[0].next  = 1;
+    v->desc[0].addr  = (uint64_t)(uintptr_t)page;
+    v->desc[0].len   = sizeof(virtio_blk_req_t);
+    v->desc[0].flags = VRING_DESC_F_NEXT;
+    v->desc[0].next  = 1;
 
-    g_vio.desc[1].addr  = (uint64_t)(uintptr_t)(page + VIO_DATA_OFF);
-    g_vio.desc[1].len   = bytes;
-    g_vio.desc[1].flags = VRING_DESC_F_NEXT |
-                          ((type == VIRTIO_BLK_T_IN) ? VRING_DESC_F_WRITE : 0);
-    g_vio.desc[1].next  = 2;
+    v->desc[1].addr  = (uint64_t)(uintptr_t)(page + VIO_DATA_OFF);
+    v->desc[1].len   = bytes;
+    v->desc[1].flags = VRING_DESC_F_NEXT |
+                       ((type == VIRTIO_BLK_T_IN) ? VRING_DESC_F_WRITE : 0);
+    v->desc[1].next  = 2;
 
-    g_vio.desc[2].addr  = (uint64_t)(uintptr_t)status;
-    g_vio.desc[2].len   = 1;
-    g_vio.desc[2].flags = VRING_DESC_F_WRITE;
-    g_vio.desc[2].next  = 0;
+    v->desc[2].addr  = (uint64_t)(uintptr_t)status;
+    v->desc[2].len   = 1;
+    v->desc[2].flags = VRING_DESC_F_WRITE;
+    v->desc[2].next  = 0;
 
-    /* avail: 只有一个描述符链, 头永远是 desc[0] */
-    uint16_t slot = (uint16_t)(g_vio.avail->idx % g_vio.qsize);
-    g_vio.avail->ring[slot] = 0;
+    uint16_t slot = (uint16_t)(v->avail->idx % v->qsize);
+    v->avail->ring[slot] = 0;
     __asm__ volatile("mfence" ::: "memory");
-    g_vio.avail->idx++;
-    __asm__ volatile("mfence" ::: "memory");
-
-    outw_(g_vio.io + VIO_QUEUE_NOTIFY, 0);
+    v->avail->idx++;
     __asm__ volatile("mfence" ::: "memory");
 
-    /* 等 used->idx 前进: 从 last_used 等到 last_used+1。
-     * 必须用 volatile 读: 设备是异步写这块内存的, 普通读会被编译器
-     * 提到循环外面, 于是"等到死"或"直接过"。 */
-    uint16_t want = (uint16_t)(g_vio.last_used + 1);
+    outw_(v->io + VIO_QUEUE_NOTIFY, 0);
+    __asm__ volatile("mfence" ::: "memory");
+
+    uint16_t want = (uint16_t)(v->last_used + 1);
     uint64_t spin = 0;
-    while (*(volatile uint16_t *)&g_vio.used->idx != want) {
+    while (*(volatile uint16_t *)&v->used->idx != want) {
         __asm__ volatile("pause");
-        if (++spin > 20000000ULL) {      /* ~几秒的超时, 别死循环 */
-            g_vio.io_errors++;
+        if (++spin > 20000000ULL) {
+            v->io_errors++;
             WJZKernel_mm_free_pages(page, 0);
             return -1;
         }
     }
-    g_vio.last_used = want;
+    v->last_used = want;
 
     int rc = (*status == 0) ? 0 : -1;
-    if (rc != 0) g_vio.io_errors++;
+    if (rc != 0) v->io_errors++;
 
     if (type == VIRTIO_BLK_T_IN && rc == 0 && data)
         memcpy(data, page + VIO_DATA_OFF, bytes);
@@ -206,110 +201,158 @@ static int vio_request(uint32_t type, uint64_t lba, void *data, uint32_t bytes) 
     return rc;
 }
 
-/* 读 count 个 512 字节扇区 */
-int WJZKernel_blk_read(uint64_t lba, void *buf, uint32_t count) {
-    if (!g_vio.present || !buf || count == 0) return -1;
-
-    if (lba + count > g_vio.capacity) return -1;
+int WJZKernel_blk_read_dev(int dev, uint64_t lba, void *buf, uint32_t count) {
+    if (dev < 0 || dev >= g_vio_count || !buf || count == 0) return -1;
+    vio_dev_t *v = &g_vio[dev];
+    if (!v->present || lba + count > v->capacity) return -1;
 
     uint8_t *out = buf;
     while (count > 0) {
         uint32_t n = count > VIO_MAX_SECTORS ? VIO_MAX_SECTORS : count;
-        if (vio_request(VIRTIO_BLK_T_IN, lba, out, n * 512) != 0) return -1;
-        lba  += n;
+        if (vio_request(dev, VIRTIO_BLK_T_IN, lba, out, n * 512) != 0) return -1;
+        lba += n;
         count -= n;
-        out  += n * 512;
+        out += n * 512;
     }
     return 0;
 }
 
-/* 写 count 个 512 字节扇区 */
-int WJZKernel_blk_write(uint64_t lba, const void *buf, uint32_t count) {
-    if (!g_vio.present || !buf || count == 0) return -1;
-    if (lba + count > g_vio.capacity) return -1;
+int WJZKernel_blk_write_dev(int dev, uint64_t lba, const void *buf, uint32_t count) {
+    if (dev < 0 || dev >= g_vio_count || !buf || count == 0) return -1;
+    vio_dev_t *v = &g_vio[dev];
+    if (!v->present || lba + count > v->capacity) return -1;
 
     const uint8_t *in = buf;
     while (count > 0) {
         uint32_t n = count > VIO_MAX_SECTORS ? VIO_MAX_SECTORS : count;
-        if (vio_request(VIRTIO_BLK_T_OUT, lba, (void *)in, n * 512) != 0) return -1;
-        lba  += n;
+        if (vio_request(dev, VIRTIO_BLK_T_OUT, lba, (void *)in, n * 512) != 0) return -1;
+        lba += n;
         count -= n;
-        in   += n * 512;
+        in += n * 512;
     }
     return 0;
 }
 
-int WJZKernel_virtio_blk_init(void) {
-    WJZKernel_pci_dev_t dev;
+int WJZKernel_blk_read(uint64_t lba, void *buf, uint32_t count) {
+    return WJZKernel_blk_read_dev(g_cur, lba, buf, count);
+}
 
-    if (g_vio.present) return 0;
-    if (vio_find(&dev) != 0) return -1;
+int WJZKernel_blk_write(uint64_t lba, const void *buf, uint32_t count) {
+    return WJZKernel_blk_write_dev(g_cur, lba, buf, count);
+}
 
-    uint32_t bar0 = dev.bar[0];
-    if (!(bar0 & 1)) {
-        /* QEMU 的 legacy virtio-blk 是 IO BAR; 如果不是, 说明是 modern
-         * (device 0x1040+) 或配置异常, 这里不做 MMIO 版本 */
-        return -2;
-    }
-    WJZKernel_pci_enable(&dev, 1, 0, 1);     /* IO + bus master */
-    g_vio.io = (uint16_t)(bar0 & ~3u);
+/* 一块 virtio-blk 的初始化; 成功返回 0 */
+static int vio_init_one(WJZKernel_pci_dev_t *dev, int idx) {
+    vio_dev_t *v = &g_vio[idx];
+    memset(v, 0, sizeof(*v));
 
-    /* 复位 → 认设备 → 设驱动 */
-    outb_(g_vio.io + VIO_STATUS, 0);
+    uint32_t bar0 = dev->bar[0];
+    if (!(bar0 & 1)) return -2;         /* 只支持 legacy IO BAR */
+    WJZKernel_pci_enable(dev, 1, 0, 1);
+    v->io = (uint16_t)(bar0 & ~3u);
+
+    outb_(v->io + VIO_STATUS, 0);
     uint64_t spin = 0;
-    while (inb_(g_vio.io + VIO_STATUS) != 0) {
+    while (inb_(v->io + VIO_STATUS) != 0) {
         __asm__ volatile("pause");
         if (++spin > 1000000ULL) return -3;
     }
-    outb_(g_vio.io + VIO_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
-    outb_(g_vio.io + VIO_STATUS,
-          VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
+    outb_(v->io + VIO_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
+    outb_(v->io + VIO_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
 
-    /* 特性协商: 一个都不要 (只用最基础的分段请求) */
-    (void)inl_(g_vio.io + VIO_DEVICE_FEATURES);
-    outl_(g_vio.io + VIO_GUEST_FEATURES, 0);
+    (void)inl_(v->io + VIO_DEVICE_FEATURES);
+    outl_(v->io + VIO_GUEST_FEATURES, 0);
 
-    /* 队列 0: 大小由设备决定 (QEMU 一般是 256) */
-    outw_(g_vio.io + VIO_QUEUE_SEL, 0);
-    uint16_t qsize = inw_(g_vio.io + VIO_QUEUE_SIZE);
+    outw_(v->io + VIO_QUEUE_SEL, 0);
+    uint16_t qsize = inw_(v->io + VIO_QUEUE_SIZE);
     if (!qsize || qsize > VQ_MAX) return -4;
-    (void)inw_(g_vio.io + VIO_QUEUE_PFN);     /* 非 0 = 队列已经在用 */
+    (void)inw_(v->io + VIO_QUEUE_PFN);
 
-    /* vring 一段连续物理内存: desc | avail | (对齐到页) used | (对齐到页) */
     uint32_t desc_bytes  = (uint32_t)qsize * sizeof(vring_desc_t);
-    uint32_t avail_bytes = 4 + 2 + 2 + 2 * qsize;   /* flags idx ring[n] used_event */
+    uint32_t avail_bytes = 4 + 2 + 2 + 2 * qsize;
     uint32_t used_base   = (desc_bytes + avail_bytes + 4095u) & ~4095u;
-    uint32_t used_bytes  = 4 + 2 + 4 + 8 * qsize;   /* flags idx ring[n] avail_event */
+    uint32_t used_bytes  = 4 + 2 + 4 + 8 * qsize;
     uint32_t need        = (used_base + used_bytes + 4095u) & ~4095u;
 
-    g_vq_order = 0;
-    while (((uint32_t)WJZKERNEL_PAGE_SIZE << g_vq_order) < need) g_vq_order++;
+    uint32_t order = 0;
+    while (((uint32_t)WJZKERNEL_PAGE_SIZE << order) < need) order++;
 
-    g_vq_mem = WJZKernel_mm_alloc_pages((int)g_vq_order);
-    if (!g_vq_mem) return -5;
-    memset(g_vq_mem, 0, need);
+    uint8_t *mem = WJZKernel_mm_alloc_pages((int)order);
+    if (!mem) return -5;
+    memset(mem, 0, need);
 
-    g_vio.qsize = qsize;
-    g_vio.desc  = (vring_desc_t *)g_vq_mem;
-    g_vio.avail = (vring_avail_t *)(g_vq_mem + desc_bytes);
-    g_vio.used  = (vring_used_t *)(g_vq_mem + used_base);
-    g_vio.last_used = 0;
+    v->qsize = qsize;
+    v->desc  = (vring_desc_t *)mem;
+    v->avail = (vring_avail_t *)(mem + desc_bytes);
+    v->used  = (vring_used_t *)(mem + used_base);
+    v->last_used = 0;
+    v->vq_mem = mem;
+    v->vq_order = order;
 
-    /* legacy: 把 vring 起始页帧号写进去 (物理地址 >> 12) */
-    outl_(g_vio.io + VIO_QUEUE_PFN,
-          (uint32_t)((uint64_t)(uintptr_t)g_vq_mem >> 12));
-    if (inl_(g_vio.io + VIO_QUEUE_PFN) == 0) return -6;
+    outl_(v->io + VIO_QUEUE_PFN, (uint32_t)((uint64_t)(uintptr_t)mem >> 12));
+    if (inl_(v->io + VIO_QUEUE_PFN) == 0) return -6;
 
-    /* 容量: config 空间的 u64 扇区数 (IO 空间里按 4 字节读两次) */
-    uint32_t lo = inl_(g_vio.io + VIO_CONFIG);
-    uint32_t hi = inl_(g_vio.io + VIO_CONFIG + 4);
-    g_vio.capacity = ((uint64_t)hi << 32) | lo;
+    uint32_t lo = inl_(v->io + VIO_CONFIG);
+    uint32_t hi = inl_(v->io + VIO_CONFIG + 4);
+    v->capacity = ((uint64_t)hi << 32) | lo;
+    if (v->capacity == 0) return -7;
 
-    outb_(g_vio.io + VIO_STATUS,
+    outb_(v->io + VIO_STATUS,
           VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK);
-
-    g_vio.present = 1;
+    v->present = 1;
     return 0;
 }
 
-uint64_t WJZKernel_blk_io_errors(void) { return g_vio.io_errors; }
+struct vio_scan_ctx { int added; };
+
+static int vio_scan_cb(WJZKernel_pci_dev_t *d, void *ctx) {
+    struct vio_scan_ctx *sc = (struct vio_scan_ctx *)ctx;
+    if (d->vendor != 0x1AF4) return 0;
+    if (d->device != 0x1001 && d->device != 0x1042) return 0;
+    if (g_vio_count >= VIO_MAX_DEVS) return 0;
+
+    int idx = g_vio_count;
+    if (vio_init_one(d, idx) == 0) {
+        g_vio_count++;
+        sc->added++;
+    }
+    return 0;
+}
+
+/* 看一块盘是不是 ext2 (超级块魔数在 1024+56) */
+static int vio_is_ext2(int dev) {
+    uint8_t sb[512];
+    if (WJZKernel_blk_read_dev(dev, 2, sb, 1) != 0) return 0;
+    return sb[56] == 0x53 && sb[57] == 0xEF;
+}
+
+/* ISO9660 主卷描述符在 2048*16 字节, 即 512 字节扇区 64; 偏移 1 处 "CD001" */
+static int vio_is_iso(int dev) {
+    uint8_t pvd[512];
+    if (WJZKernel_blk_read_dev(dev, 64, pvd, 1) != 0) return 0;
+    return memcmp(pvd + 1, "CD001", 5) == 0;
+}
+
+int WJZKernel_virtio_blk_init(void) {
+    if (g_vio_count > 0) return 0;
+
+    struct vio_scan_ctx sc = { 0 };
+    WJZKernel_pci_scan(vio_scan_cb, &sc);
+    if (g_vio_count == 0) return -1;
+
+    g_data = g_boot = -1;
+    for (int i = 0; i < g_vio_count; i++) {
+        if (g_data < 0 && vio_is_ext2(i)) g_data = i;
+        if (g_boot < 0 && vio_is_iso(i)) g_boot = i;
+    }
+
+    /* 默认盘: 有 ext2 就用数据盘; 否则第一块 (老的单 ISO 启动场景) */
+    g_cur = (g_data >= 0) ? g_data : 0;
+    return 0;
+}
+
+uint64_t WJZKernel_blk_io_errors(void) {
+    uint64_t n = 0;
+    for (int i = 0; i < g_vio_count; i++) n += g_vio[i].io_errors;
+    return n;
+}

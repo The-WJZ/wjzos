@@ -1,0 +1,40 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="下载 WJZOS 0.1.16 ISO，查看 SHA256 校验值与 QEMU、UTM 启动步骤。">
+  <title>下载 WJZOS 0.1.16</title><link rel="stylesheet" href="style.css"><script src="main.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="site-header"><div class="container nav-wrap"><a class="brand" href="index.html"><span class="brand-mark">W</span><span>WJZOS</span><span class="version-tag">0.1.16</span></a><nav class="main-nav" aria-label="主导航"><a href="index.html#about">项目</a><a href="index.html#features">能力</a><a href="index.html#run">运行</a><a href="docs.html">文档</a><a href="download.html" aria-current="page">下载</a></nav><button class="theme-toggle" type="button" data-theme-toggle aria-label="切换浅色或深色主题">◐ <span class="theme-label">切换主题</span></button></div></header>
+  <main id="main" class="container page-main">
+    <div class="page-intro"><p class="eyebrow">DOWNLOAD / RELEASE</p><h1>下载 WJZOS</h1><p>当前稳定发布版本。下载后建议先校验 SHA256，再启动虚拟机。</p></div>
+    <section class="download-card">
+      <div class="download-card-head"><div><span class="eyebrow">LATEST RELEASE</span><h2>WJZOS <span class="accent">0.1.16</span></h2><p>发布日期：2026-12-19</p></div><span class="file-type">ISO IMAGE</span></div>
+      <div class="spec-grid"><div><span>文件名</span><strong class="mono">wjzos-0.1.16.iso</strong></div><div><span>文件大小</span><strong>46,510,080 字节 / 约 44.4 MB</strong></div><div><span>启动方式</span><strong>BIOS + UEFI，光盘或 U 盘均可</strong></div><div><span>许可证</span><strong>MIT</strong></div></div>
+      <div class="hash-area"><div><span class="field-label">SHA256</span><code id="sha256">83C6284C96ADC15A3A62EA9B98520DA9A870A3CD9475D00BC319FE15341CA434</code></div><button class="button button-secondary copy-button" type="button" data-copy="83C6284C96ADC15A3A62EA9B98520DA9A870A3CD9475D00BC319FE15341CA434">复制 SHA256</button></div>
+      <a class="button button-primary download-button" href="/download/wjzos-0.1.16.iso" download>下载 WJZOS 0.1.16 <span>44.4 MB ↓</span></a>
+      <p class="latest-url">固定最新地址：<a href="/wjzos.iso"><code>/wjzos.iso</code></a> 永远指向最新版本。可将此地址加入书签。</p>
+    </section>
+
+    <section class="content-section"><div class="section-heading"><div><p class="eyebrow">01 / VERIFY</p><h2>校验文件完整性</h2></div></div><p class="section-lead">下载完成后，计算本地文件的 SHA256，并与上方值逐字符比较。</p>
+      <div class="verify-grid">
+        <article class="verify-card"><h3>Windows</h3><p>在命令提示符或 PowerShell 中运行：</p><div class="code-block"><code>certutil -hashfile wjzos-0.1.16.iso SHA256</code><button class="copy-button" type="button" data-copy="certutil -hashfile wjzos-0.1.16.iso SHA256">复制</button></div></article>
+        <article class="verify-card"><h3>Linux</h3><p>在终端中运行：</p><div class="code-block"><code>sha256sum wjzos-0.1.16.iso</code><button class="copy-button" type="button" data-copy="sha256sum wjzos-0.1.16.iso">复制</button></div></article>
+      </div>
+    </section>
+
+    <section class="content-section"><div class="section-heading"><div><p class="eyebrow">02 / BOOT</p><h2>启动步骤</h2></div></div>
+      <details class="instruction" open><summary>QEMU（命令行）</summary><ol class="steps"><li><span>准备镜像</span><p>将 ISO 下载到当前工作目录。</p></li><li><span>确认 QEMU</span><p>确保已安装并可运行 qemu-system-x86_64。</p></li><li><span>启动虚拟机</span><p>执行以下命令：</p><div class="code-block"><code>qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256</code><button class="copy-button" type="button" data-copy="qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256">复制</button></div></li><li><span>进入系统</span><p>启动后进入内核终端，使用键盘和绝对定位指针操作。</p></li></ol></details>
+      <details class="instruction"><summary>UTM（iPad / x86_64 半虚拟化）</summary><ol class="steps"><li><span>下载 ISO</span><p>将 wjzos-0.1.16.iso 保存到 iPad 文件中。</p></li><li><span>创建虚拟机</span><p>在 UTM 中新建 x86_64 虚拟机，选择半虚拟化配置。</p></li><li><span>配置资源</span><p>把 ISO 添加为 VirtIO 接口的 Disk（可写，不要用 CD），A/B 自更新需要写槽；再添加一块 64MB 的 wjzos-data.ext2 作为 /mnt，配置和下载才能持久化。</p></li><li><span>启动系统</span><p>启动后进终端，联网运行 update -i 可把新内核写入另一槽，reboot 后由 GRUB 启动；也可以在「设置 → 账户 → 检查更新」里点「安装」，效果一样。要回滚在 GRUB 菜单手选 A。</p></li></ol></details>
+    </section>
+
+    <section class="content-section"><div class="section-heading"><div><p class="eyebrow">03 / KNOWN LIMITATIONS</p><h2>下载前请知悉</h2></div></div>
+      <div class="warning-list"><p><strong>虚拟机为主：</strong>当前主要面向 QEMU 与 UTM 虚拟机环境。</p><p><strong>暂无 GUI 桌面：</strong>启动后进入的是内核终端，不是图形桌面环境。</p><p><strong>暂无 ARM 版本：</strong>当前目标架构为 x86_64。</p><p><strong>裸机验证有限：</strong>尚未在真实裸机上进行长期验证。</p></div>
+    </section>
+    <p class="back-link"><a href="index.html">← 返回首页</a></p>
+  </main>
+  <footer class="site-footer"><div class="container footer-inner"><a class="brand" href="index.html"><span class="brand-mark">W</span><span>WJZOS</span></a><p>Independent x86_64 microkernel project.</p><div class="footer-links"><a href="docs.html">文档</a><a href="index.html">首页</a><a href="#">联系邮箱 <!-- TODO: 联系邮箱 --></a></div><span class="license">MIT License · © 2026 WJZOS</span></div></footer>
+</body>
+</html>

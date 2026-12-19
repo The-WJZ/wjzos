@@ -1,0 +1,22 @@
+cargo-features = ["panic-immediate-abort"]
+
+[package]
+name = "wjzstore"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "wjzstore"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+# 这个 crate 用独立工具链编（-Z build-std，目标 x86_64-unknown-none），
+# 不参与仓库根的 workspace，否则会被主 workspace 的 profile 覆盖。
+[workspace]
+
+[profile.release]
+opt-level = 2
+lto = false
+panic = "immediate-abort"
+overflow-checks = false
+debug = false

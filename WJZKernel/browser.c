@@ -20,6 +20,7 @@
 #include "html.h"
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 
 /* ── 配色 ───────────────────────────────────────────────────── */
 
@@ -64,7 +65,7 @@
 #define BLOCK_GAP   10
 
 #define SAVE_MAX (1024 * 4 * 768)
-static uint8_t g_screen_save[SAVE_MAX];
+static uint8_t *g_screen_save;          /* 进浏览器时 malloc, 退出时 free */
 static uint32_t g_save_bytes = 0;
 
 static char     g_url[256];
@@ -430,20 +431,18 @@ static void redraw(void) {
 /* ── 整屏备份 / 恢复 ─────────────────────────────────────────── */
 
 static void screen_save(void) {
-    WJZKernel_FB *fb = WJZKernel_fb_get();
-    if (!fb) return;
-    uint64_t need = (uint64_t)fb->pitch * fb->height;
-    if (need > SAVE_MAX) need = SAVE_MAX;
-    g_save_bytes = (uint32_t)need;
-    const uint8_t *src = (const uint8_t *)(uintptr_t)fb->addr;
-    for (uint32_t i = 0; i < g_save_bytes; i++) g_screen_save[i] = src[i];
+    if (!g_screen_save) g_screen_save = (uint8_t *)malloc(WJZKernel_snap_cap());
+    if (!g_screen_save) { g_save_bytes = 0; return; }
+    int n = WJZKernel_snap_encode(g_screen_save, WJZKernel_snap_cap(), 0);
+    g_save_bytes = (n > 0) ? (uint32_t)n : 0;
 }
 
 static void screen_restore(void) {
-    WJZKernel_FB *fb = WJZKernel_fb_get();
-    if (!fb || !g_save_bytes) return;
-    uint8_t *dst = (uint8_t *)(uintptr_t)fb->addr;
-    for (uint32_t i = 0; i < g_save_bytes; i++) dst[i] = g_screen_save[i];
+    if (g_screen_save && g_save_bytes)
+        WJZKernel_snap_decode(g_screen_save, g_save_bytes, 0);
+    if (g_screen_save) free(g_screen_save);
+    g_screen_save = NULL;
+    g_save_bytes = 0;
 }
 
 static int in_terminal_button(int mx, int my) {
@@ -715,6 +714,7 @@ void WJZKernel_browser_run(const char *url) {
 
     set_start_page();
 
+    WJZKernel_console_caret(0);      /* 整屏归浏览器, 终端光标先收起来 */
     WJZKernel_cursor_hide();
     screen_save();
     redraw();
@@ -831,6 +831,13 @@ void WJZKernel_browser_run(const char *url) {
 
 done:
     WJZKernel_cursor_hide();
+    int restored = (g_save_bytes != 0);
     screen_restore();
+    if (!restored) {
+        WJZKernel_console_clear();
+        WJZKernel_console_puts("  浏览器已关闭 (未能还原之前的画面)\n\n");
+        WJZKernel_shell_prompt();
+    }
     WJZKernel_cursor_show();
+    WJZKernel_console_caret(1);
 }

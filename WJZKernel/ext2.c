@@ -352,7 +352,7 @@ int WJZKernel_ext2_listdir(const char *path, int index,
             uint8_t  nlen = *(uint8_t  *)(g_blk + off + 6);
             if (rec < 8) break;
 
-            if (ino != 0 && nlen > 0 && nlen < 256) {
+            if (ino != 0 && nlen > 0 && off + 8u + nlen <= bs) {
                 const char *nm = (const char *)(g_blk + off + 8);
                 if (!(nlen == 1 && nm[0] == '.') &&
                     !(nlen == 2 && nm[0] == '.' && nm[1] == '.')) {
@@ -439,11 +439,38 @@ int WJZKernel_ext2_probe(void) {
 #define EXT2_S_IFREG 0x8000
 
 static uint8_t g_blk2[EXT2_MAX_BLOCK_SIZE];
+/* 间接块表用独立缓冲: e2_alloc_block() 自己会用 g_blk2 当位图缓存 */
+static uint8_t g_blk3[EXT2_MAX_BLOCK_SIZE];
+/* unlink 时二级间接的第二层表: 位图占 g_blk2、目录块占 g_blk, 不能再借 */
+static uint8_t g_blk4[EXT2_MAX_BLOCK_SIZE];
+
+/* 下载写盘用的元数据缓存。
+ * 每分配一个块都去读/写 sb + 块组 + 位图 (6 次 I/O), 6MB 就是几万次,
+ * 在 QEMU 里慢到没法用; 这里全部缓存在内存, 一次下载只落盘一次。 */
+static struct {
+    int          on;
+    uint32_t     cursor;
+    ext2_super_t sb;
+    ext2_gd_t    gd;
+    uint8_t      bm[EXT2_MAX_BLOCK_SIZE];
+
+    uint32_t sgl_blk; int sgl_dirty; uint8_t sgl[EXT2_MAX_BLOCK_SIZE];
+    uint32_t l1_blk;  int l1_dirty;  uint8_t l1[EXT2_MAX_BLOCK_SIZE];
+    uint32_t l2_blk;  int l2_dirty;  uint8_t l2[EXT2_MAX_BLOCK_SIZE];
+} g_al;
 
 static int e2_write_block(uint32_t blk, const void *buf) {
     uint32_t bs = g_e2.block_size;
     if (!g_e2.ready || !bs || bs > EXT2_MAX_BLOCK_SIZE) return -1;
     return WJZKernel_blk_write((uint64_t)blk * (bs / 512), buf, bs / 512);
+}
+
+/* 连着写 nblk 个块 (要求物理连续), 让 4KB 的下载块只发一次磁盘请求 */
+static int e2_write_blocks(uint32_t blk, const void *buf, uint32_t nblk) {
+    uint32_t bs = g_e2.block_size;
+    if (!g_e2.ready || !bs || bs > EXT2_MAX_BLOCK_SIZE || nblk == 0) return -1;
+    return WJZKernel_blk_write((uint64_t)blk * (bs / 512), buf,
+                               nblk * (bs / 512));
 }
 
 /* 任意偏移写: 不对齐块边界时先读整块再改 */
@@ -518,6 +545,16 @@ static int e2_bitmap_free(uint32_t bm_blk, uint32_t bit) {
     if (e2_read_block(bm_blk, g_blk2) != 0) return -1;
     g_blk2[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
     return e2_write_block(bm_blk, g_blk2);
+}
+
+/* 在已缓存的块位图里清一位; 返回真的清掉了几个 (没清返回 0) */
+static uint32_t e2_bm_clr(uint8_t *bm, uint32_t blk) {
+    if (blk < g_e2.first_data_block) return 0;
+    uint32_t bit = blk - g_e2.first_data_block;
+    if (bit >= g_e2.blocks_per_group) return 0;
+    if (!(bm[bit >> 3] & (uint8_t)(1u << (bit & 7)))) return 0;
+    bm[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
+    return 1;
 }
 
 static int e2_alloc_inode(uint32_t *ino_out) {
@@ -732,6 +769,282 @@ int WJZKernel_ext2_create(const char *path, const void *data, uint32_t size,
     return (int)ino;
 }
 
+/* ── 增量写文件 (下载 ISO 用) ──────────────────────────────────
+ * 整文件 create 要求数据全在内存里, 21MB 的镜像塞不进内核堆;
+ * 这里先按目标大小建 inode, 再按块边下边写, 缺的块和间接表当场分配。
+ * 只支持到二级间接: 1KB 块约 64MB, 4KB 块约 256MB, 够放 ISO。 */
+
+static int e2_al_load(void) {
+    if (g_al.on) return 0;
+    if (e2_read_gd(0, &g_al.gd) != 0 || e2_sb_get(&g_al.sb) != 0) return -1;
+    if (e2_read_block(g_al.gd.bg_block_bitmap, g_al.bm) != 0) return -1;
+    g_al.cursor = 0;
+    g_al.sgl_blk = g_al.l1_blk = g_al.l2_blk = 0;
+    g_al.sgl_dirty = g_al.l1_dirty = g_al.l2_dirty = 0;
+    g_al.on = 1;
+    return 0;
+}
+
+/* 从缓存的位图里拿一个空块, 不碰磁盘 */
+static int e2_al_alloc(uint32_t *out) {
+    if (!g_al.on) return -1;
+    uint32_t per = g_e2.blocks_per_group;
+    while (g_al.cursor < per) {
+        uint32_t bit = g_al.cursor++;
+        /* 最后一组可能不满: 超了 s_blocks_count 的位不能发出去 */
+        if (g_e2.first_data_block + bit >= g_al.sb.s_blocks_count) break;
+        if (!(g_al.bm[bit >> 3] & (uint8_t)(1u << (bit & 7)))) {
+            g_al.bm[bit >> 3] |= (uint8_t)(1u << (bit & 7));
+            if (g_al.gd.bg_free_blocks_count) g_al.gd.bg_free_blocks_count--;
+            if (g_al.sb.s_free_blocks_count) g_al.sb.s_free_blocks_count--;
+            *out = g_e2.first_data_block + bit;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int e2_al_flush_tbl(uint32_t blk, int *dirty, const uint8_t *buf) {
+    if (*dirty && blk) {
+        if (e2_write_block(blk, buf) != 0) return -1;
+        *dirty = 0;
+    }
+    return 0;
+}
+
+static int e2_al_flush(void) {
+    if (!g_al.on) return 0;
+    int rc = 0;
+    if (e2_al_flush_tbl(g_al.l2_blk, &g_al.l2_dirty, g_al.l2) != 0) rc = -1;
+    if (e2_al_flush_tbl(g_al.l1_blk, &g_al.l1_dirty, g_al.l1) != 0) rc = -1;
+    if (e2_al_flush_tbl(g_al.sgl_blk, &g_al.sgl_dirty, g_al.sgl) != 0) rc = -1;
+    if (e2_write_block(g_al.gd.bg_block_bitmap, g_al.bm) != 0) rc = -1;
+    if (e2_gd_put(0, &g_al.gd) != 0 || e2_sb_put(&g_al.sb) != 0) rc = -1;
+    g_al.on = 0;
+    return rc;
+}
+
+static struct {
+    int          used;
+    uint32_t     ino;
+    ext2_inode_t inode;
+    uint32_t     size;
+    uint32_t     nblocks;       /* 已分配块数 (含间接块) */
+} g_wr;
+
+/* 逻辑块 → 物理块, 没有就分配。返回 0 成功。
+ * 间接表也缓存: 顺序写时同一张表要连着用 256 次 (1KB 块), 每次读一遍太亏。 */
+static int e2_wr_map(uint32_t lblk, uint32_t *out) {
+    uint32_t bs = g_e2.block_size;
+    uint32_t per = bs / 4;
+    uint32_t blk;
+
+    if (e2_al_load() != 0) return -1;
+
+    if (lblk < 12) {
+        if (!g_wr.inode.i_block[lblk]) {
+            if (e2_al_alloc(&blk) != 0) return -1;
+            g_wr.inode.i_block[lblk] = blk;
+            g_wr.nblocks++;
+        }
+        *out = g_wr.inode.i_block[lblk];
+        return 0;
+    }
+    lblk -= 12;
+
+    if (lblk < per) {
+        if (!g_wr.inode.i_block[12]) {
+            if (e2_al_alloc(&blk) != 0) return -1;
+            g_wr.inode.i_block[12] = blk;
+            g_wr.nblocks++;
+            if (e2_al_flush_tbl(g_al.sgl_blk, &g_al.sgl_dirty, g_al.sgl) != 0) return -1;
+            /* 新表块里是上一任主人的数据, 必须清零再当表用 */
+            memset(g_al.sgl, 0, bs);
+            g_al.sgl_blk = blk;
+            g_al.sgl_dirty = 1;
+        } else if (g_al.sgl_blk != g_wr.inode.i_block[12]) {
+            if (e2_al_flush_tbl(g_al.sgl_blk, &g_al.sgl_dirty, g_al.sgl) != 0) return -1;
+            if (e2_read_block(g_wr.inode.i_block[12], g_al.sgl) != 0) return -1;
+            g_al.sgl_blk = g_wr.inode.i_block[12];
+            g_al.sgl_dirty = 0;
+        }
+        uint32_t *t = (uint32_t *)g_al.sgl;
+        if (!t[lblk]) {
+            if (e2_al_alloc(&blk) != 0) return -1;
+            t[lblk] = blk;
+            g_al.sgl_dirty = 1;
+            g_wr.nblocks++;
+        }
+        *out = t[lblk];
+        return 0;
+    }
+    lblk -= per;
+
+    if (lblk >= per * per) return -2;        /* 三级间接: 不做 */
+
+    if (!g_wr.inode.i_block[13]) {
+        if (e2_al_alloc(&blk) != 0) return -1;
+        g_wr.inode.i_block[13] = blk;
+        g_wr.nblocks++;
+        if (e2_al_flush_tbl(g_al.l1_blk, &g_al.l1_dirty, g_al.l1) != 0) return -1;
+        memset(g_al.l1, 0, bs);          /* 同上: 不能信旧块内容 */
+        g_al.l1_blk = blk;
+        g_al.l1_dirty = 1;
+    } else if (g_al.l1_blk != g_wr.inode.i_block[13]) {
+        if (e2_al_flush_tbl(g_al.l1_blk, &g_al.l1_dirty, g_al.l1) != 0) return -1;
+        if (e2_read_block(g_wr.inode.i_block[13], g_al.l1) != 0) return -1;
+        g_al.l1_blk = g_wr.inode.i_block[13];
+        g_al.l1_dirty = 0;
+    }
+    uint32_t *l1 = (uint32_t *)g_al.l1;
+    uint32_t i1 = lblk / per, i2 = lblk % per;
+    int fresh_l2 = 0;
+    if (!l1[i1]) {
+        if (e2_al_alloc(&blk) != 0) return -1;
+        l1[i1] = blk;
+        g_al.l1_dirty = 1;
+        g_wr.nblocks++;
+        fresh_l2 = 1;
+    }
+    uint32_t l2blk = l1[i1];
+
+    if (fresh_l2 || g_al.l2_blk != l2blk) {
+        if (e2_al_flush_tbl(g_al.l2_blk, &g_al.l2_dirty, g_al.l2) != 0) return -1;
+        if (fresh_l2) {
+            memset(g_al.l2, 0, bs);      /* 新表: 清零, 不能读旧块 */
+            g_al.l2_dirty = 1;
+        } else {
+            if (e2_read_block(l2blk, g_al.l2) != 0) return -1;
+            g_al.l2_dirty = 0;
+        }
+        g_al.l2_blk = l2blk;
+    }
+    uint32_t *l2 = (uint32_t *)g_al.l2;
+    if (!l2[i2]) {
+        if (e2_al_alloc(&blk) != 0) return -1;
+        l2[i2] = blk;
+        g_al.l2_dirty = 1;
+        g_wr.nblocks++;
+    }
+    *out = l2[i2];
+    return 0;
+}
+
+/* 建一个 size 字节的空文件, 之后用 write_chunk 从 0 顺序填 */
+int WJZKernel_ext2_write_begin(const char *path, uint32_t size, uint16_t mode) {
+    if (g_wr.used) return -2;
+    if (!g_e2.ready || !path || size == 0) return -1;
+    if (g_e2.group_count != 1) return -1;
+
+    char parent[256], name[128];
+    if (e2_split(path, parent, sizeof(parent), name, sizeof(name)) != 0) return -1;
+
+    ext2_inode_t dir;
+    uint32_t dir_ino = e2_resolve(parent, &dir);
+    if (dir_ino == 0) return -2;
+    if ((dir.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return -2;
+    if (e2_dir_lookup(&dir, name) != 0) return -3;      /* 已经有了 */
+
+    uint32_t ino;
+    if (e2_alloc_inode(&ino) != 0) return -5;
+
+    if (mode == 0) mode = 0x81A4;
+    if (e2_dir_add(dir_ino, &dir, name, ino, 1) != 0) return -6;
+
+    ext2_inode_t inode;
+    memset(&inode, 0, sizeof(inode));
+    inode.i_mode        = mode;
+    inode.i_links_count = 1;
+    inode.i_size        = size;
+    if (e2_write_inode(ino, &inode) != 0) return -8;
+
+    g_wr.used = 1;
+    g_wr.ino = ino;
+    g_wr.inode = inode;
+    g_wr.size = size;
+    g_wr.nblocks = 0;
+    return 0;
+}
+
+int WJZKernel_ext2_write_chunk(uint32_t off, const void *data, uint32_t len) {
+    if (!g_wr.used) return -1;
+    if (off >= g_wr.size) return -1;
+    if (off + len > g_wr.size) len = g_wr.size - off;
+
+    uint32_t bs = g_e2.block_size;
+    const uint8_t *p = (const uint8_t *)data;
+
+    while (len > 0) {
+        uint32_t lblk = off / bs;
+        uint32_t in   = off % bs;
+
+        /* 整块对齐: 尽量凑连续的几块一次写掉 (下载块 4KB = 4 个 1KB 块) */
+        if (in == 0 && len >= bs) {
+            uint32_t maxb = len / bs;
+            if (maxb > 16) maxb = 16;
+            uint32_t p0;
+            if (e2_wr_map(lblk, &p0) != 0) return -1;
+
+            uint32_t k = 1;
+            while (k < maxb) {
+                uint32_t pk;
+                if (e2_wr_map(lblk + k, &pk) != 0) return -1;
+                if (pk != p0 + k) break;        /* 不连续就各自写 */
+                k++;
+            }
+            if (k == 1) {
+                if (e2_write_block(p0, p) != 0) return -1;
+            } else if (e2_write_blocks(p0, p, k) != 0) {
+                return -1;
+            }
+            p += k * bs;
+            off += k * bs;
+            len -= k * bs;
+            continue;
+        }
+
+        uint32_t n = bs - in;
+        if (n > len) n = len;
+
+        uint32_t phys;
+        if (e2_wr_map(lblk, &phys) != 0) return -1;
+
+        if (in == 0 && n == bs) {
+            memcpy(g_blk, p, bs);
+        } else {
+            if (e2_read_block(phys, g_blk) != 0) return -1;
+            memcpy(g_blk + in, p, n);
+        }
+        if (e2_write_block(phys, g_blk) != 0) return -1;
+
+        p += n;
+        off += n;
+        len -= n;
+    }
+    return 0;
+}
+
+int WJZKernel_ext2_write_end(void) {
+    if (!g_wr.used) return -1;
+    int rc = e2_al_flush();
+    g_wr.inode.i_blocks = g_wr.nblocks * (g_e2.block_size / 512);
+    if (e2_write_inode(g_wr.ino, &g_wr.inode) != 0) rc = -1;
+    g_wr.used = 0;
+    return rc == 0 ? 0 : -1;
+}
+
+/* 失败时把半截文件删掉, 别在 /mnt 里留个读不完的空壳。
+ * 先把已分配的块指针回写 inode, 否则 unlink 看到的是空 inode, 空间全漏。 */
+void WJZKernel_ext2_write_abort(const char *path) {
+    if (g_wr.used) {
+        e2_al_flush();                  /* 位图先落盘, unlink 才能按它回收 */
+        g_wr.inode.i_blocks = g_wr.nblocks * (g_e2.block_size / 512);
+        e2_write_inode(g_wr.ino, &g_wr.inode);
+        g_wr.used = 0;
+    }
+    if (path && path[0]) WJZKernel_ext2_unlink(path);
+}
+
 /* 建目录 (含 "." 和 "..") */
 int WJZKernel_ext2_mkdir(const char *path) {
     if (!g_e2.ready || !path) return -1;
@@ -819,33 +1132,50 @@ int WJZKernel_ext2_unlink(const char *path) {
                 if (e2_read_inode(ino, &inode) != 0) return -1;
                 if ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) return -3;
 
-                /* 释放直接块 / 一级间接块 */
+                /* 释放直接块 / 一级·二级间接块。
+                 * 位图整块缓存进 g_blk2 只写一次; 间接表走 g_blk3 / g_blk4,
+                 * 千万别借 g_blk2 —— 它现在是位图, 用一次就把表冲了。 */
                 uint32_t freed = 0;
-                for (int i = 0; i < 12; i++) {
-                    if (inode.i_block[i]) {
-                        e2_bitmap_free(gd.bg_block_bitmap, inode.i_block[i] - g_e2.first_data_block);
-                        freed++;
-                    }
-                }
+                if (e2_read_block(gd.bg_block_bitmap, g_blk2) != 0) return -1;
+                for (int i = 0; i < 12; i++)
+                    freed += e2_bm_clr(g_blk2, inode.i_block[i]);
+
                 if (inode.i_block[12]) {
-                    if (e2_read_block(inode.i_block[12], g_blk2) == 0) {
+                    if (e2_read_block(inode.i_block[12], g_blk3) == 0) {
                         uint32_t per = bs / 4;
-                        for (uint32_t k = 0; k < per; k++) {
-                            uint32_t cb = *(uint32_t *)(g_blk2 + k * 4);
-                            if (cb) {
-                                e2_bitmap_free(gd.bg_block_bitmap, cb - g_e2.first_data_block);
-                                freed++;
-                            }
+                        for (uint32_t k = 0; k < per; k++)
+                            freed += e2_bm_clr(g_blk2, *(uint32_t *)(g_blk3 + k * 4));
+                    }
+                    freed += e2_bm_clr(g_blk2, inode.i_block[12]);
+                }
+
+                if (inode.i_block[13]) {
+                    if (e2_read_block(inode.i_block[13], g_blk3) == 0) {
+                        uint32_t per = bs / 4;
+                        for (uint32_t i1 = 0; i1 < per; i1++) {
+                            uint32_t l2 = *(uint32_t *)(g_blk3 + i1 * 4);
+                            if (!l2) continue;
+                            if (e2_read_block(l2, g_blk4) == 0)
+                                for (uint32_t k = 0; k < per; k++)
+                                    freed += e2_bm_clr(g_blk2, *(uint32_t *)(g_blk4 + k * 4));
+                            freed += e2_bm_clr(g_blk2, l2);
                         }
                     }
-                    e2_bitmap_free(gd.bg_block_bitmap, inode.i_block[12] - g_e2.first_data_block);
-                    freed++;
+                    freed += e2_bm_clr(g_blk2, inode.i_block[13]);
+                }
+
+                if (e2_write_block(gd.bg_block_bitmap, g_blk2) != 0) return -1;
+
+                if (freed) {
+                    uint32_t nb = (uint32_t)gd.bg_free_blocks_count + freed;
+                    if (nb > g_e2.blocks_per_group) nb = g_e2.blocks_per_group;
+                    gd.bg_free_blocks_count = (uint16_t)nb;
+                    uint32_t sf = sb.s_free_blocks_count + freed;
+                    if (sf > sb.s_blocks_count) sf = sb.s_blocks_count;
+                    sb.s_free_blocks_count = sf;
                 }
 
                 e2_bitmap_free(gd.bg_inode_bitmap, ino - 1);
-
-                if (freed <= gd.bg_free_blocks_count) gd.bg_free_blocks_count -= (uint16_t)freed;
-                if (freed <= sb.s_free_blocks_count) sb.s_free_blocks_count -= freed;
                 sb.s_free_inodes_count++;
                 gd.bg_free_inodes_count++;
                 e2_gd_put(0, &gd);

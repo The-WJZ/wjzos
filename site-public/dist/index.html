@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0B0E14">
+  <meta name="description" content="WJZOS 0.1.16：x86_64 自研微内核操作系统。从引导到 Shell 全部自研。44.4 MB ISO，在 QEMU 或 UTM 中运行。">
+  <title>WJZOS — 一个 20 MB 的自研操作系统</title>
+  <style>
+/* WJZOS — minimal kernel-project design system */
+:root {
+  color-scheme: dark;
+  --bg: #0B0E14;
+  --panel: #12161F;
+  --panel-raised: #171D28;
+  --border: #1F2633;
+  --text: #E6E9EF;
+  --muted: #A1AABD;
+  --accent: #35D0A5;
+  --accent-ink: #06251D;
+  --warning: #F0B429;
+  --grid: rgba(138, 147, 166, .055);
+  --header: rgba(11, 14, 20, .96);
+  --radius: 10px;
+  --container: 1120px;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #F5F7FA;
+  --panel: #FFFFFF;
+  --panel-raised: #EEF2F6;
+  --border: #D6DDE7;
+  --text: #17202D;
+  --muted: #536176;
+  --accent: #087B60;
+  --accent-ink: #FFFFFF;
+  --warning: #805600;
+  --grid: rgba(35, 51, 73, .055);
+  --header: rgba(245, 247, 250, .96);
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]):not([data-theme="light"]) { color-scheme: light; }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 90px; }
+body {
+  margin: 0;
+  color: var(--text);
+  background-color: var(--bg);
+  background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+  background-size: 32px 32px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC", sans-serif;
+  font-size: 15px;
+  line-height: 1.75;
+}
+a { color: var(--accent); text-underline-offset: 4px; }
+a:hover { text-decoration-thickness: 2px; }
+button { font: inherit; }
+button, a { -webkit-tap-highlight-color: transparent; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+code, .mono, .release-version, .version-tag { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+code { overflow-wrap: anywhere; }
+.container { width: min(var(--container), calc(100% - 48px)); margin-inline: auto; }
+.skip-link { position: absolute; top: -60px; left: 16px; z-index: 100; padding: 8px 14px; color: var(--accent-ink); background: var(--accent); border-radius: 6px; }
+.skip-link:focus { top: 12px; }
+.site-header { position: sticky; top: 0; z-index: 20; background: var(--header); border-bottom: 1px solid var(--border); backdrop-filter: blur(8px); }
+.nav-wrap { min-height: 68px; display: flex; align-items: center; gap: 32px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--text); text-decoration: none; font-weight: 750; letter-spacing: .04em; white-space: nowrap; }
+.brand-mark { display: grid; place-items: center; width: 29px; height: 29px; border: 1px solid var(--accent); color: var(--accent); border-radius: 6px; font-family: ui-monospace, monospace; }
+.version-tag { color: var(--muted); font-size: 11px; font-weight: 500; border: 1px solid var(--border); padding: 1px 6px; border-radius: 4px; }
+.main-nav { display: flex; align-items: center; gap: 28px; margin-left: auto; }
+.main-nav a, .footer-links a { color: var(--muted); text-decoration: none; font-size: 13px; }
+.main-nav a:hover, .main-nav a[aria-current="page"], .footer-links a:hover { color: var(--accent); }
+.theme-toggle { border: 1px solid var(--border); color: var(--muted); background: var(--panel); border-radius: 7px; padding: 7px 10px; cursor: pointer; font-size: 12px; white-space: nowrap; }
+.theme-toggle:hover { color: var(--text); border-color: var(--muted); }
+.section { padding-block: 76px; }
+.hero { min-height: 590px; display: grid; grid-template-columns: 1.05fr .95fr; align-items: center; column-gap: 56px; row-gap: 28px; padding-top: 84px; }
+.eyebrow { margin: 0 0 14px; color: var(--accent); font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; letter-spacing: .13em; }
+.status-dot { display: inline-block; width: 7px; height: 7px; margin-right: 8px; border-radius: 50%; background: var(--accent); vertical-align: 1px; }
+h1, h2, h3, p { margin-top: 0; }
+h1 { margin-bottom: 18px; font-size: clamp(38px, 5vw, 58px); line-height: 1.17; letter-spacing: -.045em; }
+h2 { margin-bottom: 0; font-size: 30px; line-height: 1.3; letter-spacing: -.025em; }
+h3 { margin-bottom: 8px; font-size: 17px; line-height: 1.4; }
+.accent { color: var(--accent); }
+.hero-subtitle { color: var(--text); font-size: 16px; font-weight: 600; }
+.hero-description { max-width: 540px; margin-bottom: 26px; color: var(--muted); }
+.hero-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 10px 17px; border: 1px solid transparent; border-radius: 7px; text-decoration: none; font-size: 14px; font-weight: 700; cursor: pointer; }
+.button-primary { color: var(--accent-ink); background: var(--accent); }
+.button-primary:hover { filter: brightness(1.12); }
+.button-primary .btn-sub { opacity: .8; font-size: 12px; }
+.button-secondary { color: var(--text); border-color: var(--border); background: var(--panel); }
+.button-secondary:hover { border-color: var(--muted); }
+.hero-meta { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 24px; color: var(--muted); font: 11px ui-monospace, monospace; }
+.hero-meta span::before { content: "— "; color: var(--accent); }
+.terminal-card { overflow: hidden; border: 1px solid #303949; border-radius: var(--radius); background: #0D1119; color: #D7DEE9; }
+.terminal-top { height: 42px; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; border-bottom: 1px solid #252D3A; color: #8592A6; font: 10px ui-monospace, monospace; letter-spacing: .06em; }
+.terminal-lights { display: flex; gap: 5px; }
+.terminal-lights i { width: 7px; height: 7px; display: block; border-radius: 50%; background: #526073; }
+.terminal-lights i:first-child { background: #D66C63; }.terminal-lights i:nth-child(2) { background: #D5A84D; }.terminal-lights i:nth-child(3) { background: #35A987; }
+.terminal-live, .terminal-green { color: #53D9AE; }
+.terminal-body { min-height: 270px; padding: 22px 20px; font: 12px/2.05 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.terminal-body p { margin: 0; }
+.terminal-muted, .terminal-note { color: #8490A2; }
+.terminal-prompt { margin-top: 14px !important; color: #F0F3F8; }
+.cursor { color: #53D9AE; }
+.terminal-note { margin-top: 20px !important; font: 10px/1.5 sans-serif; }
+.command-strip { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
+.command-strip > div { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.command-label, .field-label { color: var(--accent); font: 10px ui-monospace, monospace; letter-spacing: .1em; white-space: nowrap; }
+.command-strip code { color: var(--muted); font-size: 11px; }
+.copy-button { flex: 0 0 auto; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; color: var(--muted); background: var(--panel-raised); cursor: pointer; font-size: 11px; }
+.copy-button:hover { color: var(--text); border-color: var(--muted); }
+.copy-button.copied { color: var(--accent); border-color: var(--accent); }
+.copy-icon { margin-right: 5px; }
+.section-heading { display: flex; align-items: end; justify-content: space-between; gap: 24px; margin-bottom: 28px; }
+.section-heading > p { max-width: 430px; margin: 0 0 3px; color: var(--muted); font-size: 13px; }
+.card-grid { display: grid; gap: 14px; }.card-grid.three { grid-template-columns: repeat(3, 1fr); }
+.info-card, .capability, .verify-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
+.info-card { position: relative; min-height: 225px; padding: 24px; }
+.card-index { position: absolute; top: 20px; right: 20px; color: var(--muted); font: 11px ui-monospace, monospace; }
+.line-icon { display: grid; place-items: center; width: 38px; height: 38px; margin-bottom: 24px; border: 1px solid var(--border); border-radius: 8px; color: var(--accent); font: 18px ui-monospace, monospace; }
+.info-card p, .capability p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.8; }
+.capability-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.capability { display: flex; gap: 15px; min-height: 130px; padding: 20px; }
+.cap-icon { flex: 0 0 34px; color: var(--accent); font: 24px ui-monospace, monospace; }
+.engineering-note { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 14px; padding: 14px 18px; border-left: 2px solid var(--accent); background: var(--panel); color: var(--muted); font-size: 12px; }
+.engineering-note strong { color: var(--text); }
+.run-panel { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
+.tabs { display: flex; gap: 0; border-bottom: 1px solid var(--border); }
+.tab-button { min-width: 140px; padding: 16px 22px; border: 0; border-bottom: 2px solid transparent; color: var(--muted); background: transparent; text-align: left; cursor: pointer; font-weight: 700; }
+.tab-button span { display: block; color: var(--muted); font-size: 11px; font-weight: 400; }
+.tab-button.is-active { border-bottom-color: var(--accent); color: var(--accent); background: var(--panel-raised); }
+.tab-panel { padding: 28px; }.tab-panel[hidden] { display: none; }
+.step-heading { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
+.step-heading h3 { margin-bottom: 2px; }.step-heading p { margin: 0; color: var(--muted); font-size: 12px; }
+.step-number { color: var(--accent); font: 22px ui-monospace, monospace; }
+.steps { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px 28px; margin: 0; padding: 0; list-style: none; counter-reset: step; }
+.steps li { position: relative; padding-left: 30px; counter-increment: step; }
+.steps li::before { content: counter(step, decimal-leading-zero); position: absolute; left: 0; top: 0; color: var(--accent); font: 11px ui-monospace, monospace; }
+.steps li > span { display: block; margin-bottom: 3px; font-weight: 700; font-size: 13px; }
+.steps li p { margin: 0; color: var(--muted); font-size: 12px; }
+.code-block { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); }
+.code-block code { color: var(--text); font-size: 11px; }
+.notice { margin-top: 18px; padding: 12px 15px; border-left: 2px solid var(--warning); background: var(--panel-raised); color: var(--muted); font-size: 12px; }
+.notice strong { color: var(--warning); }
+.timeline { border-top: 1px solid var(--border); }
+.release { display: grid; grid-template-columns: 130px 1fr 130px; gap: 20px; align-items: center; padding: 21px 4px; border-bottom: 1px solid var(--border); }
+.release-version { color: var(--text); font-size: 16px; font-weight: 700; }
+.current-label { display: inline-block; margin-left: 6px; padding: 2px 5px; border: 1px solid var(--accent); border-radius: 3px; color: var(--accent); font: 9px ui-monospace, monospace; vertical-align: 2px; }
+.release-body h3 { margin: 0 0 3px; font-size: 14px; }.release-body p, .release-date, .release time { margin: 0; color: var(--muted); font-size: 12px; }
+.release time, .release-date { text-align: right; }
+.text-link { font-size: 13px; text-decoration: none; }
+.download-cta { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-bottom: 72px; padding: 30px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
+.download-cta h2 { margin-bottom: 7px; }.download-cta p:last-child { margin: 0; color: var(--muted); font-size: 12px; }
+.site-footer { border-top: 1px solid var(--border); background: var(--panel); }
+.footer-inner { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 16px 28px; padding-block: 26px; }
+.footer-inner > p { margin: 0; color: var(--muted); font: 11px ui-monospace, monospace; }
+.footer-links { display: flex; gap: 18px; }.license { grid-column: 1 / -1; color: var(--muted); font-size: 10px; }
+.page-main { padding-top: 66px; padding-bottom: 80px; }
+.page-intro { max-width: 680px; margin-bottom: 38px; }.page-intro h1 { margin-bottom: 12px; font-size: clamp(38px, 5vw, 48px); }.page-intro > p:last-child { color: var(--muted); }
+.download-card { padding: 28px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
+.download-card-head { display: flex; justify-content: space-between; gap: 20px; align-items: start; padding-bottom: 22px; border-bottom: 1px solid var(--border); }
+.download-card-head h2 { margin-bottom: 4px; }.download-card-head p { margin: 0; color: var(--muted); font-size: 12px; }
+.file-type { padding: 5px 8px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font: 10px ui-monospace, monospace; }
+.spec-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; padding-block: 22px; }
+.spec-grid div { display: grid; gap: 4px; }.spec-grid span { color: var(--muted); font-size: 11px; }.spec-grid strong { font-size: 13px; font-weight: 600; }
+.hash-area { display: flex; align-items: end; justify-content: space-between; gap: 18px; padding: 16px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); }
+.hash-area > div { min-width: 0; display: grid; gap: 7px; }.hash-area code { color: var(--text); font-size: 11px; overflow-wrap: anywhere; }
+.download-button { width: 100%; margin-top: 18px; min-height: 50px; font-size: 15px; }
+.latest-url { margin: 14px 0 0; color: var(--muted); font-size: 12px; }
+.content-section { margin-top: 58px; }.section-lead { color: var(--muted); font-size: 13px; }
+.verify-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }.verify-card { padding: 20px; }.verify-card p { margin: 0; color: var(--muted); font-size: 12px; }
+.instruction { margin-bottom: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
+.instruction summary { padding: 17px 20px; cursor: pointer; font-weight: 700; }.instruction[open] summary { border-bottom: 1px solid var(--border); color: var(--accent); }
+.instruction .steps { padding: 22px; }
+.warning-list { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }.warning-list p { margin: 0; padding: 16px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--muted); font-size: 12px; }.warning-list strong { color: var(--warning); }
+.back-link { margin-top: 36px; font-size: 13px; }
+.docs-list { border-top: 1px solid var(--border); }.doc-item { display: grid; grid-template-columns: 48px 1fr auto; align-items: center; gap: 18px; padding: 23px 4px; border-bottom: 1px solid var(--border); }
+.doc-number { color: var(--accent); font: 13px ui-monospace, monospace; }.doc-item h2 { margin: 0 0 4px; font-size: 17px; }.doc-item p { margin: 0; color: var(--muted); font-size: 12px; }.doc-item > a { font-size: 12px; white-space: nowrap; }.docs-notice p { margin: 4px 0 0; }
+@media (max-width: 900px) {
+  .nav-wrap { gap: 18px; }.main-nav { gap: 16px; }
+  .hero { column-gap: 28px; }.hero h1 { font-size: 44px; }
+  .capability-grid { grid-template-columns: repeat(2, 1fr); }
+}
+@media (max-width: 767px) {
+  html { scroll-padding-top: 72px; }
+  .container { width: min(100% - 32px, var(--container)); }
+  .nav-wrap { min-height: 60px; flex-wrap: wrap; gap: 10px; padding-block: 10px; }
+  .brand { margin-right: auto; }.main-nav { order: 3; width: 100%; justify-content: space-between; gap: 10px; overflow-x: auto; padding: 5px 0 1px; }
+  .main-nav a { font-size: 12px; white-space: nowrap; }.theme-toggle { padding: 6px 8px; }
+  .theme-label { display: none; }
+  .section { padding-block: 54px; }
+  .hero { min-height: auto; grid-template-columns: 1fr; padding-top: 56px; gap: 28px; }
+  h1 { font-size: clamp(36px, 10vw, 48px); }.hero-subtitle { font-size: 14px; }
+  .terminal-body { min-height: 240px; padding: 18px 14px; font-size: 10px; }
+  .command-strip { align-items: start; }.command-strip > div { display: block; }.command-label { display: block; margin-bottom: 7px; }.command-strip code { display: block; line-height: 1.7; }
+  .section-heading { display: block; }.section-heading > p { margin-top: 12px; }
+  .card-grid.three, .capability-grid, .verify-grid, .warning-list { grid-template-columns: 1fr; }
+  .info-card { min-height: 0; }.capability { min-height: 0; }
+  .tab-button { flex: 1; min-width: 0; padding: 13px 16px; }
+  .tab-panel { padding: 20px 16px; }.steps { grid-template-columns: 1fr; gap: 16px; }
+  .code-block { align-items: start; }.code-block code { line-height: 1.7; }
+  .release { grid-template-columns: 82px 1fr; gap: 10px; }.release time, .release-date { grid-column: 2; text-align: left; }
+  .download-cta { display: block; margin-bottom: 48px; padding: 22px; }.download-cta .button { margin-top: 20px; }
+  .footer-inner { grid-template-columns: 1fr auto; }.footer-inner > p { grid-column: 1 / -1; grid-row: 2; }.footer-links { grid-column: 1 / -1; grid-row: 3; flex-wrap: wrap; }.license { grid-row: 4; }
+  .page-main { padding-top: 44px; }.download-card { padding: 19px; }
+  .spec-grid { grid-template-columns: 1fr; gap: 14px; }.hash-area { display: block; }.hash-area .button { margin-top: 14px; }
+  .instruction .steps { padding: 18px 18px 22px; }
+  .doc-item { grid-template-columns: 32px 1fr; gap: 10px; }.doc-item > a { grid-column: 2; }
+  .download-button { position: fixed; left: 16px; right: 16px; bottom: 12px; z-index: 30; width: calc(100% - 32px); box-shadow: 0 0 0 5px var(--bg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+
+/* 单页视图路由（公网单文件版新增） */
+.view[hidden] { display: none; }
+
+/* 公网分片并行下载进度面板 */
+.dl-progress{position:fixed;right:16px;bottom:16px;z-index:9999;max-width:min(360px,calc(100vw - 32px));padding:14px 16px;border-radius:14px;background:rgba(17,24,39,.94);color:#e5e7eb;box-shadow:0 8px 24px rgba(0,0,0,.45);font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.dl-progress[hidden]{display:none}
+.dl-progress strong{display:block;font-size:14px;margin-bottom:4px;color:#fff}
+.dl-progress .dl-bar{height:8px;border-radius:999px;background:rgba(255,255,255,.16);overflow:hidden;margin:8px 0}
+.dl-progress .dl-bar i{display:block;height:100%;width:0;background:#60a5fa;transition:width .2s}
+.dl-progress button{margin-top:6px;background:none;border:1px solid rgba(255,255,255,.35);color:#e5e7eb;border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer}
+
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="#/home" aria-label="WJZOS 首页"><span class="brand-mark">W</span><span>WJZOS</span><span class="version-tag">0.1.16</span></a>
+      <nav class="main-nav" aria-label="主导航">
+        <a href="#about">项目</a><a href="#features">能力</a><a href="#run">运行</a><a href="#/docs" data-nav="docs">文档</a><a href="#/download" data-nav="download">下载</a>
+      </nav>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="切换浅色或深色主题"><span aria-hidden="true">◐</span><span class="theme-label">切换主题</span></button>
+    </div>
+  </header>
+  <main id="main">
+    <!-- ===== 视图：首页 ===== -->
+    <div class="view" data-view="home">
+<section class="hero section container">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="status-dot"></span> INDEPENDENT KERNEL PROJECT</p>
+        <h1>一个 <span class="accent">20 MB</span> 的<br>自研操作系统</h1>
+        <p class="hero-subtitle">WJZOS 0.1.16 · x86_64 微内核 · 从引导到 Shell 全部自己写</p>
+        <p class="hero-description">不是 Linux 发行版，也不依赖 Linux 内核。一个从引导、设备驱动到终端环境独立实现的操作系统实验项目。</p>
+        <div class="hero-actions">
+          <a class="button button-primary" href="#/download"><span class="btn-label">下载 0.1.16</span> <span class="btn-sub">· 44.4 MB</span></a>
+          <a class="button button-secondary" href="#" aria-label="源码仓库地址待补充"><span>查看源码</span><span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="hero-meta"><span>BIOS + UEFI</span><span>256 MB 可启动</span><span>MIT License</span></div>
+      </div>
+      <div class="terminal-card" aria-label="终端示意，非真实系统截图">
+        <div class="terminal-top"><span class="terminal-lights"><i></i><i></i><i></i></span><span>WJZOS / KERNEL CONSOLE</span><span class="terminal-live">● READY</span></div>
+        <div class="terminal-body">
+          <p class="terminal-muted">WJZOS kernel 0.1.16</p>
+          <p><span class="terminal-green">[ OK ]</span> Multiboot2 boot sequence</p>
+          <p><span class="terminal-green">[ OK ]</span> USB controller initialized</p>
+          <p><span class="terminal-green">[ OK ]</span> virtio block device</p>
+          <p><span class="terminal-green">[ OK ]</span> ext2 filesystem mounted</p>
+          <p><span class="terminal-green">[ OK ]</span> network stack initialized</p>
+          <p class="terminal-prompt">wjzos@kernel:~$ <span class="cursor">_</span></p>
+          <p class="terminal-note">界面为文字示意，并非实际运行截图。</p>
+        </div>
+      </div>
+      <div class="command-strip">
+        <div><span class="command-label">QUICK START</span><code>qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256</code></div>
+        <button class="copy-button" type="button" data-copy="qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256" aria-label="复制 QEMU 启动命令"><span class="copy-icon" aria-hidden="true">▢</span><span class="copy-label">复制</span></button>
+      </div>
+    </section>
+
+    <section class="section container" id="about">
+      <div class="section-heading"><div><p class="eyebrow">01 / OVERVIEW</p><h2>它是什么</h2></div><p>小体积，不代表套壳。关键路径由项目自身实现。</p></div>
+      <div class="card-grid three">
+        <article class="info-card"><span class="card-index">01</span><div class="line-icon" aria-hidden="true">⌘</div><h3>自研微内核</h3><p>x86_64 架构，内核约 20,000 行 C、57 个源文件。从引导到 Shell 均为自研实现。</p></article>
+        <article class="info-card"><span class="card-index">02</span><div class="line-icon" aria-hidden="true">▤</div><h3>内核内建界面</h3><p>启动后进入内核终端。设置页、账户页、浏览器与 MiniPy 都集成在系统环境中。</p></article>
+        <article class="info-card"><span class="card-index">03</span><div class="line-icon" aria-hidden="true">20</div><h3>20 MB 就能跑</h3><p>ISO 约 20.2 MB，BIOS 与 UEFI 双引导；光盘可直接启动，也可 dd 到 U 盘。BIOS 下 96 MB 内存实测可启动。</p></article>
+      </div>
+    </section>
+
+    <section class="section container" id="features">
+      <div class="section-heading"><div><p class="eyebrow">02 / CAPABILITIES</p><h2>能做什么</h2></div><p>当前版本 0.1.16 已具备的能力。</p></div>
+      <div class="capability-grid">
+        <article class="capability"><span class="cap-icon">⌨</span><div><h3>USB 输入</h3><p>UHCI / EHCI 双 USB 控制器，支持键盘与绝对定位指针输入。</p></div></article>
+        <article class="capability"><span class="cap-icon">▦</span><div><h3>ext2 落盘</h3><p>virtio-blk 块设备驱动，支持 ext2 文件系统读写。</p></div></article>
+        <article class="capability"><span class="cap-icon">⌁</span><div><h3>网络</h3><p>virtio-net 网络设备，具备 DHCP 与 TCP 协议能力。</p></div></article>
+        <article class="capability"><span class="cap-icon">◎</span><div><h3>内置浏览器</h3><p>内核环境内置浏览器，支持 HTML / CSS 子集。</p></div></article>
+        <article class="capability"><span class="cap-icon">⚙</span><div><h3>设置页</h3><p>提供内建设置页与账户页，可在系统终端环境中访问。</p></div></article>
+        <article class="capability"><span class="cap-icon">λ</span><div><h3>MiniPy</h3><p>内置 MiniPy 解释器，并提供 30+ 条 Shell 命令。</p></div></article>
+      </div>
+      <div class="engineering-note"><strong>其他内建组件</strong><span>注册上报与更新清单查询。注册仅用于统计与更新提示，不提供账号登录。</span></div>
+    </section>
+
+    <section class="section container" id="run">
+      <div class="section-heading"><div><p class="eyebrow">03 / GET STARTED</p><h2>跑起来</h2></div><p>建议先在虚拟机中启动体验。</p></div>
+      <div class="run-panel">
+        <div class="tabs" role="tablist" aria-label="选择运行方式">
+          <button class="tab-button is-active" type="button" role="tab" id="tab-qemu" aria-selected="true" aria-controls="panel-qemu" data-tab="qemu">QEMU <span>命令行</span></button>
+          <button class="tab-button" type="button" role="tab" id="tab-utm" aria-selected="false" aria-controls="panel-utm" data-tab="utm" tabindex="-1">UTM <span>iPad</span></button>
+        </div>
+        <section class="tab-panel" id="panel-qemu" role="tabpanel" aria-labelledby="tab-qemu" data-panel="qemu">
+          <div class="step-heading"><span class="step-number">01</span><div><h3>使用 QEMU 启动</h3><p>需要支持 x86_64 的 QEMU 环境。</p></div></div>
+          <ol class="steps">
+            <li><span>下载</span><p>获取 <a href="#/download">wjzos-0.1.16.iso</a>，放到工作目录。</p></li>
+            <li><span>安装</span><p>确认系统已安装 QEMU，并可调用 <code>qemu-system-x86_64</code>。</p></li>
+            <li><span>启动</span><p>执行下面的命令，分配 256 MB 内存。</p></li>
+            <li><span>操作</span><p>启动后进入内核终端，使用键盘与指针进行交互。</p></li>
+          </ol>
+          <div class="code-block"><code>qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256</code><button class="copy-button" type="button" data-copy="qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256"><span class="copy-label">复制命令</span></button></div>
+        </section>
+        <section class="tab-panel" id="panel-utm" role="tabpanel" aria-labelledby="tab-utm" data-panel="utm" hidden>
+          <div class="step-heading"><span class="step-number">02</span><div><h3>使用 UTM（iPad）启动</h3><p>选择 x86_64 半虚拟化环境。</p></div></div>
+          <ol class="steps">
+            <li><span>下载</span><p>在 iPad 上下载 <a href="#/download">WJZOS 0.1.16 ISO</a>。</p></li>
+            <li><span>新建虚拟机</span><p>在 UTM 中创建 x86_64 虚拟机，使用半虚拟化配置。</p></li>
+            <li><span>挂载镜像</span><p>将 wjzos-0.1.16.iso 作为启动介质，分配至少 256 MB 内存。</p></li>
+            <li><span>启动</span><p>启动虚拟机。系统进入内核终端后即可开始操作。</p></li>
+          </ol>
+          <p class="notice">不同 UTM 版本的菜单名称可能不同；这里描述的是配置步骤，不代表所有设备均已验证。</p>
+        </section>
+      </div>
+    </section>
+
+    <section class="section container" id="versions">
+      <div class="section-heading"><div><p class="eyebrow">04 / RELEASES</p><h2>版本记录</h2></div><a class="text-link" href="#/download">获取当前版本 ↗</a></div>
+      <div class="timeline">
+        <article class="release current"><div class="release-version">0.1.16 <span class="current-label">CURRENT</span></div><div class="release-body"><h3>Rust 桌面 · macOS 风格</h3><p>桌面从 C 版重写为 Rust 无堆实现，改为类 macOS 风格：毛玻璃菜单栏与 Dock、下拉菜单、关于本机与快捷键窗口；桌面可悬停放大图标并直接打开应用商店、设置和终端。</p></div><time datetime="2026-12-19">2026-12-19</time></article>
+        <article class="release"><div class="release-version">0.1.15</div><div class="release-body"><h3>离线也能装应用</h3><p>商店取不到清单、也连不上更新服务器时，安装会退回镜像自带的 /pkg 包，断网状态下照样装得上；安装完成的弹窗写明装到哪。从桌面/商店退回终端会补一行提示符，不再只剩一个光标。</p></div><time datetime="2026-12-15">2026-12-15</time></article>
+        <article class="release"><div class="release-version">0.1.14</div><div class="release-body"><h3>时区与内存盘安装</h3><p>设置里新增「时区」（默认 UTC+8），date 按 RTC 的 UTC 加偏移换算成本地时间，不再差 8 小时。没有 ext2 数据盘时 pkg 会装到内存盘 /tmp/apps，并明确提示重启会丢；pkg run 前先提醒安装。</p></div><time datetime="2026-12-14">2026-12-14</time></article>
+        <article class="release"><div class="release-version">0.1.13</div><div class="release-body"><h3>鼠标方向与商店重绘</h3><p>真实鼠标的上下方向修正：PS/2 的 dy 是向上为正，界面层原来当成向下加，结果鼠标往上推指针往下走。商店列表也改成状态变化才重绘，触摸滚动和点击不再整页闪；按住不放不会再连点触发多次安装。</p></div><time datetime="2026-12-14">2026-12-14</time></article>
+        <article class="release"><div class="release-version">0.1.12</div><div class="release-body"><h3>触控与显示修复</h3><p>触控上下方向修正：UTM 的 usb-tablet 上报的 Y 自下而上，现在默认翻转（设置里可关）。桌面改成局部重绘，手指碰屏幕不再整屏闪一下；全屏界面期间屏蔽后台日志，启动日志不会糊在桌面上。</p></div><time datetime="2026-12-14">2026-12-14</time></article>
+        <article class="release"><div class="release-version">0.1.11</div><div class="release-body"><h3>图形桌面</h3><p>开机直接进桌面：壁纸、应用商店 / 设置 / 终端三个图标、底部信息栏。点图标起应用，点「终端」回命令行；终端里敲 desktop 随时再回来。</p></div><time datetime="2026-12-14">2026-12-14</time></article>
+        <article class="release"><div class="release-version">0.1.10</div><div class="release-body"><h3>图形化的应用商店</h3><p>终端里输入 store 直接进图形商店：清单从服务器拉，点「安装」就把包写进 /mnt/apps 并逐字节校验，已装的应用在页面上直接「运行」。</p></div><time datetime="2026-12-14">2026-12-14</time></article>
+        <article class="release"><div class="release-version">0.1.9</div><div class="release-body"><h3>设置页直接安装更新</h3><p>「检查更新」查到新版本后可直接装进另一个 A/B 槽，不再依赖 /mnt；只读光盘启动时给出改虚拟机配置的提示。</p></div><time datetime="2026-12-13">2026-12-13</time></article>
+        <article class="release"><div class="release-version">0.1.8</div><div class="release-body"><h3>A/B 自更新与界面修补</h3><p>双槽自更新、闪烁光标、弹窗遮罩。</p></div><span class="release-date">历史版本</span></article>
+        <article class="release"><div class="release-version">0.1.7</div><div class="release-body"><h3>稳定性修复</h3><p>修复 6 个缺陷。</p></div><span class="release-date">历史版本</span></article>
+        <article class="release"><div class="release-version">0.1.6</div><div class="release-body"><h3>触控与输入</h3><p>触控与输入相关改进。</p></div><span class="release-date">历史版本</span></article>
+        <article class="release"><div class="release-version">0.1.5</div><div class="release-body"><h3>USB HID 初版</h3><p>加入 USB HID 初版支持。</p></div><span class="release-date">历史版本</span></article>
+      </div>
+    </section>
+
+    <section class="download-cta container">
+      <div><p class="eyebrow">READY TO BOOT?</p><h2>拿到 ISO，启动看看。</h2><p>46,510,080 字节 · BIOS + UEFI（光盘 / U 盘）· SHA256 可校验</p></div>
+      <a class="button button-primary" href="#/download"><span class="btn-label">前往下载</span> <span class="btn-sub">→</span></a>
+    </section>
+    </div>
+
+    <!-- ===== 视图：文档 ===== -->
+    <div class="view" data-view="docs" hidden>
+      <div class="container page-main">
+<div class="page-intro"><p class="eyebrow">DOCUMENTATION</p><h1>项目文档</h1><p>关于 WJZOS 的设计、使用与实现说明。文档链接待项目仓库确定后补齐。</p></div>
+    <div class="docs-list">
+      <article class="doc-item"><span class="doc-number">01</span><div><h2>README</h2><p>项目概览、构建环境、启动方式与当前版本说明。</p></div><a href="#" aria-label="README 链接待补充">链接待补充 ↗</a></article>
+      <article class="doc-item"><span class="doc-number">02</span><div><h2>内核指南</h2><p>微内核结构、引导流程、设备驱动与子系统说明。</p></div><a href="#" aria-label="内核指南链接待补充">链接待补充 ↗</a></article>
+      <article class="doc-item"><span class="doc-number">03</span><div><h2>设置说明</h2><p>内建设置页、账户页与终端交互说明。</p></div><a href="#" aria-label="设置说明链接待补充">链接待补充 ↗</a></article>
+      <article class="doc-item"><span class="doc-number">04</span><div><h2>审计报告</h2><p>已知限制、测试范围与工程审查记录。</p></div><a href="#" aria-label="审计报告链接待补充">链接待补充 ↗</a></article>
+    </div>
+    <div class="notice docs-notice"><strong>文档状态</strong><p>当前页面为文档目录。请将各项 <code>href="#"</code> 替换为实际文档地址；未提供的仓库与文档地址不会被虚构。</p></div>
+    <p class="back-link"><a href="#/home">← 返回首页</a></p>
+      </div>
+    </div>
+
+    <!-- ===== 视图：下载 ===== -->
+    <div class="view" data-view="download" hidden>
+      <div class="container page-main">
+<div class="page-intro"><p class="eyebrow">DOWNLOAD / RELEASE</p><h1>下载 WJZOS</h1><p>当前稳定发布版本。下载后建议先校验 SHA256，再启动虚拟机。</p></div>
+    <section class="download-card">
+      <div class="download-card-head"><div><span class="eyebrow">LATEST RELEASE</span><h2>WJZOS <span class="accent">0.1.16</span></h2><p>发布日期：2026-12-19</p></div><span class="file-type">ISO IMAGE</span></div>
+      <div class="spec-grid"><div><span>文件名</span><strong class="mono">wjzos-0.1.16.iso</strong></div><div><span>文件大小</span><strong>46,510,080 字节 / 约 44.4 MB</strong></div><div><span>启动方式</span><strong>BIOS + UEFI，光盘或 U 盘均可</strong></div><div><span>许可证</span><strong>MIT</strong></div></div>
+      <div class="hash-area"><div><span class="field-label">SHA256</span><code id="sha256">83C6284C96ADC15A3A62EA9B98520DA9A870A3CD9475D00BC319FE15341CA434</code></div><button class="button button-secondary copy-button" type="button" data-copy="83C6284C96ADC15A3A62EA9B98520DA9A870A3CD9475D00BC319FE15341CA434"><span class="copy-label">复制 SHA256</span></button></div>
+      <a class="button button-primary download-button" href="./wjzos.iso" download="wjzos-0.1.16.iso"><span class="btn-label">下载 WJZOS 0.1.16</span> <span class="btn-sub">44.4 MB ↓</span></a>
+      <p class="latest-url">固定最新地址：<a href="./wjzos.iso" download="wjzos-0.1.16.iso"><code>wjzos.iso</code></a> 永远指向最新版本。可将此地址加入书签。</p>
+    </section>
+
+    <section class="content-section"><div class="section-heading"><div><p class="eyebrow">01 / VERIFY</p><h2>校验文件完整性</h2></div></div><p class="section-lead">下载完成后，计算本地文件的 SHA256，并与上方值逐字符比较。</p>
+      <div class="verify-grid">
+        <article class="verify-card"><h3>Windows</h3><p>在命令提示符或 PowerShell 中运行：</p><div class="code-block"><code>certutil -hashfile wjzos-0.1.16.iso SHA256</code><button class="copy-button" type="button" data-copy="certutil -hashfile wjzos-0.1.16.iso SHA256"><span class="copy-label">复制</span></button></div></article>
+        <article class="verify-card"><h3>Linux</h3><p>在终端中运行：</p><div class="code-block"><code>sha256sum wjzos-0.1.16.iso</code><button class="copy-button" type="button" data-copy="sha256sum wjzos-0.1.16.iso"><span class="copy-label">复制</span></button></div></article>
+      </div>
+    </section>
+
+    <section class="content-section"><div class="section-heading"><div><p class="eyebrow">02 / BOOT</p><h2>启动步骤</h2></div></div>
+      <details class="instruction" open><summary>QEMU（命令行）</summary><ol class="steps"><li><span>准备镜像</span><p>将 ISO 下载到当前工作目录。</p></li><li><span>确认 QEMU</span><p>确保已安装并可运行 qemu-system-x86_64。</p></li><li><span>启动虚拟机</span><p>执行以下命令：</p><div class="code-block"><code>qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256</code><button class="copy-button" type="button" data-copy="qemu-system-x86_64 -M q35,usb=on -device usb-kbd -device usb-tablet -cdrom wjzos-0.1.16.iso -m 256"><span class="copy-label">复制</span></button></div></li><li><span>进入系统</span><p>启动后进入内核终端，使用键盘和绝对定位指针操作。</p></li></ol></details>
+      <details class="instruction"><summary>UTM（iPad / x86_64 半虚拟化）</summary><ol class="steps"><li><span>下载 ISO</span><p>将 wjzos-0.1.16.iso 保存到 iPad 文件中。</p></li><li><span>创建虚拟机</span><p>在 UTM 中新建 x86_64 虚拟机，选择半虚拟化配置。</p></li><li><span>配置资源</span><p>把 ISO 添加为 VirtIO 接口的 Disk（可写，不要用 CD），A/B 自更新需要写槽；再添加一块 64MB 的 wjzos-data.ext2 作为 /mnt，配置和下载才能持久化。</p></li><li><span>启动系统</span><p>启动后进终端，联网运行 update -i 可把新内核写入另一槽，reboot 后由 GRUB 启动；也可以在「设置 → 账户 → 检查更新」里点「安装」，效果一样。要回滚在 GRUB 菜单手选 A。</p></li></ol></details>
+    </section>
+
+    <section class="content-section"><div class="section-heading"><div><p class="eyebrow">03 / KNOWN LIMITATIONS</p><h2>下载前请知悉</h2></div></div>
+      <div class="warning-list"><p><strong>虚拟机为主：</strong>当前主要面向 QEMU 与 UTM 虚拟机环境。</p><p><strong>图形界面较新：</strong>已带图形桌面、应用商店与设置页，但仍在快速迭代，部分功能尚未稳定。</p><p><strong>暂无 ARM 版本：</strong>当前目标架构为 x86_64。</p><p><strong>裸机验证有限：</strong>尚未在真实裸机上进行长期验证。</p></div>
+    </section>
+    <p class="back-link"><a href="#/home">← 返回首页</a></p>
+      </div>
+    </div>
+  </main>
+  <footer class="site-footer"><div class="container footer-inner"><a class="brand" href="#/home"><span class="brand-mark">W</span><span>WJZOS</span></a><p>Independent x86_64 microkernel project.</p><div class="footer-links"><a href="#/docs">文档</a><a href="#/download">下载</a><a href="#/home">首页</a><a href="#" aria-label="联系邮箱待补充">联系邮箱</a></div><span class="license">MIT License · © 2026 WJZOS</span></div></footer>
+  <script>
+(() => {
+  "use strict";
+
+  // Theme: explicit saved choice wins; otherwise follow the operating system.
+  const themeButton = document.querySelector("[data-theme-toggle]");
+  const storageKey = "wjzos-theme";
+
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    if (themeButton) {
+      const label = theme === "light" ? "切换深色主题" : "切换浅色主题";
+      themeButton.setAttribute("aria-label", label);
+      const text = themeButton.querySelector(".theme-label");
+      if (text) text.textContent = theme === "light" ? "浅色模式" : "深色模式";
+    }
+  }
+
+  let savedTheme = null;
+  try { savedTheme = localStorage.getItem(storageKey); } catch (_) {}
+  const initialTheme = savedTheme === "light" || savedTheme === "dark"
+    ? savedTheme
+    : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  applyTheme(initialTheme);
+
+  if (themeButton) {
+    themeButton.addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+      applyTheme(next);
+      try { localStorage.setItem(storageKey, next); } catch (_) {}
+    });
+  }
+
+  // Clipboard with a fallback for browsers without Clipboard API / secure context.
+  async function copyText(value) {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(value);
+      return;
+    }
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    if (!ok) throw new Error("Copy failed");
+  }
+
+  document.querySelectorAll("[data-copy]").forEach((button) => {
+    const label = button.querySelector(".copy-label") || button;
+    const idle = label.textContent;
+    const icon = button.querySelector(".copy-icon");
+    button.addEventListener("click", async () => {
+      try {
+        await copyText(button.dataset.copy);
+        button.classList.add("copied");
+        if (icon) icon.textContent = "✓";
+        label.textContent = "已复制";
+        window.setTimeout(() => {
+          button.classList.remove("copied");
+          if (icon) icon.textContent = "▢";
+          label.textContent = idle;
+        }, 1400);
+      } catch (_) {
+        label.textContent = "复制失败";
+        window.setTimeout(() => { label.textContent = idle; }, 1400);
+      }
+    });
+  });
+
+  // Tabs: QEMU / UTM. Native buttons retain keyboard accessibility.
+  const tabButtons = [...document.querySelectorAll("[data-tab]")];
+  const tabPanels = [...document.querySelectorAll("[data-panel]")];
+
+  function activateTab(name, moveFocus) {
+    tabButtons.forEach((tab) => {
+      const active = tab.dataset.tab === name;
+      tab.classList.toggle("is-active", active);
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      if (active && moveFocus) tab.focus();
+    });
+    tabPanels.forEach((panel) => {
+      panel.hidden = panel.dataset.panel !== name;
+    });
+  }
+
+  tabButtons.forEach((tab, index) => {
+    tab.addEventListener("click", () => activateTab(tab.dataset.tab, false));
+    tab.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
+      event.preventDefault();
+      let next = index;
+      if (event.key === "ArrowRight") next = (index + 1) % tabButtons.length;
+      if (event.key === "ArrowLeft") next = (index - 1 + tabButtons.length) % tabButtons.length;
+      if (event.key === "Home") next = 0;
+      if (event.key === "End") next = tabButtons.length - 1;
+      activateTab(tabButtons[next].dataset.tab, true);
+    });
+  });
+
+  // 单页 hash 路由：#/home（默认）、#/docs、#/download；#about 等锚点留在首页内
+  const views = [...document.querySelectorAll("[data-view]")];
+  const pageLinks = [...document.querySelectorAll("[data-nav]")];
+
+  function routeFromHash() {
+    const hash = window.location.hash || "";
+    if (hash.indexOf("#/docs") === 0) return "docs";
+    if (hash.indexOf("#/download") === 0) return "download";
+    return "home";
+  }
+
+  function renderRoute() {
+    const route = routeFromHash();
+    views.forEach((view) => { view.hidden = view.dataset.view !== route; });
+    pageLinks.forEach((link) => {
+      if (link.dataset.nav === route) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
+    const hash = window.location.hash || "";
+    if (route === "home" && hash.length > 1 && hash.indexOf("#/") !== 0) {
+      const target = document.getElementById(hash.slice(1));
+      if (target) {
+        window.requestAnimationFrame(() => target.scrollIntoView());
+        return;
+      }
+    }
+    if (route !== "home" || hash.indexOf("#/home") === 0) window.scrollTo(0, 0);
+  }
+
+  window.addEventListener("hashchange", renderRoute);
+  renderRoute();
+
+  // 公网 ISO 下载：浏览器单连接跨海速度慢，改为 8 路 Range 分片并发 + 重试，完成后打包成 Blob 触发保存
+  (function initParallelDownload() {
+    const links = document.querySelectorAll('a.download-button, .latest-url a');
+    if (!links.length) return;
+    if (!(window.fetch && window.AbortController && window.Blob && window.URL && URL.createObjectURL)) return;
+
+    let active = null;
+    const panel = document.createElement("div");
+    panel.className = "dl-progress";
+    panel.hidden = true;
+    panel.innerHTML = '<strong>WJZOS ISO 下载</strong><div class="dl-status">准备中…</div><div class="dl-bar"><i></i></div><button type="button" class="dl-cancel">取消下载</button>';
+    document.body.appendChild(panel);
+    const statusEl = panel.querySelector(".dl-status");
+    const barEl = panel.querySelector(".dl-bar i");
+    const cancelBtn = panel.querySelector(".dl-cancel");
+    let current = null;
+
+    function setStatus(text) { statusEl.textContent = text; }
+    function displayDone(bytes, total) {
+      const pct = total ? Math.min(100, Math.round(bytes * 100 / total)) : 0;
+      barEl.style.width = pct + "%";
+      setStatus("已下载 " + (bytes / 1048576).toFixed(1) + " / " + (total / 1048576).toFixed(1) + " MB (" + pct + "%)，请保持页面打开");
+    }
+    cancelBtn.addEventListener("click", () => {
+      if (current) current.controller.abort();
+    });
+
+    async function startParallel(href) {
+      if (current) return;
+      const controller = new AbortController();
+      const my = { controller, panel };
+      current = my;
+      panel.hidden = false;
+      barEl.style.width = "0%";
+      setStatus("正在连接下载服务器…");
+      let objectUrl = null;
+      try {
+        const head = await fetch(href, { headers: { Range: "bytes=0-0" }, cache: "no-store", signal: controller.signal });
+        const contentRange = head.headers.get("Content-Range") || "";
+        const m = contentRange.match(/\/(\d+)$/);
+        const total = m ? parseInt(m[1], 10) : parseInt(head.headers.get("Content-Length") || "0", 10);
+        if (head.status !== 206 || !total) throw new Error("server does not support range: " + head.status);
+        const CHUNK = 1024 * 1024;
+        const CONCURRENCY = 8;
+        const count = Math.ceil(total / CHUNK);
+        const chunks = new Array(count);
+        let next = 0, doneBytes = 0, failed = false;
+        async function worker() {
+          while (!failed) {
+            const idx = next++;
+            if (idx >= count) return;
+            const start = idx * CHUNK;
+            const end = Math.min(total - 1, start + CHUNK - 1);
+            let ok = false;
+            for (let attempt = 0; attempt < 4 && !failed; attempt++) {
+              try {
+                const res = await fetch(href, { headers: { Range: "bytes=" + start + "-" + end }, cache: "no-store", signal: controller.signal });
+                if (res.status !== 206) throw new Error("HTTP " + res.status);
+                const buf = await res.arrayBuffer();
+                if (buf.byteLength !== end - start + 1) throw new Error("short chunk");
+                chunks[idx] = buf;
+                doneBytes += buf.byteLength;
+                displayDone(doneBytes, total);
+                ok = true;
+                break;
+              } catch (err) {
+                if (controller.signal.aborted) return;
+                await new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
+              }
+            }
+            if (!ok) { failed = true; throw new Error("chunk download failed"); }
+          }
+        }
+        displayDone(0, total);
+        await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+        if (controller.signal.aborted) return;
+        setStatus("下载完成，正在生成 ISO 文件…");
+        barEl.style.width = "100%";
+        const blob = new Blob(chunks, { type: "application/octet-stream" });
+        objectUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = objectUrl;
+        a.download = "wjzos-0.1.16.iso";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setStatus("已生成 wjzos-0.1.16.iso，保存窗口应已弹出。");
+        window.setTimeout(() => { if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; } }, 120000);
+        window.setTimeout(() => { if (!current) panel.hidden = true; }, 6000);
+        if (current === my) current = null;
+      } catch (err) {
+        if (current !== my) return;
+        if (controller.signal.aborted) {
+          setStatus("已取消下载");
+          window.setTimeout(() => { if (!current) panel.hidden = true; }, 1200);
+          current = null;
+          return;
+        }
+        console.warn("parallel download fallback:", err);
+        panel.hidden = true;
+        current = null;
+        window.location.href = href;
+      }
+    }
+
+    links.forEach((link) => {
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        if (current) {
+          const old = current;
+          current = null;
+          old.controller.abort();
+        }
+        startParallel(link.getAttribute("href") || "./wjzos.iso");
+      });
+    });
+  })();
+})();
+
+  </script>
+</body>
+</html>

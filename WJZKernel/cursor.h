@@ -22,6 +22,10 @@ void WJZKernel_cursor_set(int32_t cx, int32_t cy);
 void WJZKernel_cursor_hide(void);
 void WJZKernel_cursor_show(void);
 
+/* 不动位置, 重新取一次底下的像素再画 —— 界面整块重绘过之后用它。
+ * show 会先把旧快照贴回去, 底图变了就会留下一个方块; refresh 不会。 */
+void WJZKernel_cursor_refresh(void);
+
 /* 当前指针位置 (左上角像素坐标), 没有指针时返回 0 */
 int WJZKernel_cursor_position(int32_t *x, int32_t *y);
 

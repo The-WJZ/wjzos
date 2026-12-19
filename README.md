@@ -1,10 +1,10 @@
 # WJZOS
 
-**自研手机操作系统** — 从 Init 到 Shell 全栈自研，面向多种硬件的完整 Linux 移动系统。
+**自研手机操作系统** — 从引导到 Shell 全栈自研：自研微内核 `WJZKernel` + 自研合成器 + 自研 Shell，不依赖 Linux 内核。
 
 ```
   ╔═══════════════════════════════════╗
-  ║         WJZOS v0.1.3              ║
+  ║         WJZOS v0.1.7              ║
   ║      Mobile Operating System      ║
   ╚═══════════════════════════════════╝
 ```
@@ -13,14 +13,21 @@
 
 **重大更新（2026-08-25）**：WJZOS 已切换到自研微内核 `WJZKernel`，移除 Linux 内核依赖。通过 `linux-compat` 兼容层运行 Linux ELF 二进制。内核启动内存占用目标 < 128MB。
 
+**当前状态（2026-11-30，v0.1.7）**：内核已能在 QEMU q35 与 UTM（iPad）里独立跑到终端，具备 USB 键盘/绝对指针（UHCI + EHCI）、ext2 读写、DHCP/TCP、内置浏览器（HTML/CSS 子集）、内核内建设置页与账户页、注册与更新清单服务器。v0.1.7 是一次全量代码审计后的修订版，修复 6 个缺陷，明细见 [docs/BUG-REPORT.md](docs/BUG-REPORT.md)。
+
 ---
 
 ## ✨ 特性
 
 - **自研微内核** — WJZKernel: 进程管理、内存管理、VFS、IPC、设备驱动全部自主实现，启动内存 < 128MB
 - **Linux 兼容** — linux-compat: ELF 加载器 + syscall 翻译层，让 Linux 二进制直接运行
+- **内核内建界面** — 终端、设置页、账户页、浏览器全部跑在内核里，不依赖用户态 GUI
+- **USB HID** — UHCI + EHCI 双控制器，键盘与绝对定位指针（usb-tablet）都能用
+- **存储可写** — virtio-blk 块设备 + ext2 读写，设置、包、用户文件真正落盘
+- **注册与更新清单** — 内核直接发 HTTP 上报设备、拉取最新版本
+- **内置 MiniPy** — 内核里的 Python 子集解释器，能跑 initrd 里的脚本
 - **全栈自研** — Init 系统、Wayland 合成器、桌面 Shell、包管理器全部自主实现
-- **纯 C 开发** — 约 17,000 行 C 代码，无脚本层，极致性能
+- **纯 C 开发** — 内核约 20,000 行 C（57 个文件），无脚本层，极致性能
 - **双合成器** — 基于 wlroots 的合成器 + 完全自研的 Native Compositor（直接操作 DRM/GBM/EGL）
 - **Dynamic Island 胶囊** — 灵感来自灵动岛，支持音乐、通知、充电、来电、AI 进度等 10+ 种状态
 - **60fps 粒子启动动画** — 每应用独立主题色，散射/螺旋/波浪三种粒子样式
@@ -29,12 +36,12 @@
 - **自研 WPK 包格式** — 支持压缩、加密、签名，4 种包类型，APK 直转 WPK
 - **25 种语言运行时** — 内置 Python/Node/Go/Rust/Java/Lua/PHP/Ruby 等 25 种运行时，自动检测、自动安装、自动生成启动器
 - **多平台构建** — Linux / Windows (WSL/Docker/Native) ISO 构建，多架构交叉编译
-- **23 个内置应用** — 涵盖通信、多媒体、系统工具、安全、网络等全部核心功能
+- **内置应用** — 通信、多媒体、网络、系统、工具五类，涵盖全部核心功能
 - **系统服务层** — 统一管理蓝牙/Wi-Fi/蜂窝/电话/短信/相机/电源/权限/VPN/防火墙
 
 ---
 
-## 📱 系统应用总览 (23 个)
+## 📱 系统应用总览
 
 | 类别 | 应用 | 说明 |
 |------|------|------|
@@ -97,6 +104,10 @@
 │               WJZKernel 微内核 (替代 Linux)                  │
 │   进程管理 · 内存管理 · VFS · IPC · 设备驱动                │
 │   ┌────────────────────────────────────────────────────┐   │
+│   │ 内核内建界面 (不依赖用户态 GUI)                      │   │
+│   │ 终端 shell · 设置页 · 账户页 · 浏览器 · MiniPy      │   │
+│   └────────────────────────────────────────────────────┘   │
+│   ┌────────────────────────────────────────────────────┐   │
 │   │ linux-compat: ELF 加载器 + syscall 翻译层           │   │
 │   │ 让 Linux ELF 二进制直接在 WJZKernel 上运行          │   │
 │   └────────────────────────────────────────────────────┘   │
@@ -112,21 +123,50 @@
 wjzos/
 ├── WJZKernel/               # 自研微内核 (替代 Linux)
 │   ├── boot.S               #   启动汇编 (Multiboot2, GDT, IDT, 页表)
-│   ├── main.c               #   内核入口 (串口调试, VFS, 设备驱动)
-│   ├── mm.c                 #   内存管理 (Buddy System 页分配器)
-│   ├── sched.c              #   多级反馈队列调度器
-│   ├── task.c               #   进程管理 (ELF 加载, fork/exec/wait)
-│   ├── vfs.c                #   虚拟文件系统 (ramfs/procfs/devfs)
+│   ├── main.c               #   内核入口 (串口调试, VFS, 设备初始化)
+│   ├── mm.c / heap.c        #   内存管理 (Buddy System 页分配器 + 内核堆)
+│   ├── sched.c / task.c     #   调度器 + 进程管理 (ELF 加载, fork/exec/wait)
+│   ├── usermode.c           #   环 3 切换 (syscall 门, 用户栈)
+│   ├── vfs.c / initrd.c     #   虚拟文件系统 (ramfs/procfs/devfs) + cpio newc 解包
 │   ├── ipc.c                #   IPC (消息队列/共享内存/管道)
+│   ├── console.c / term.c   #   终端渲染 (字体, 滚动回看, ANSI 处理)
+│   ├── shell.c              #   内置 shell (30+ 命令: ptr/settings/account/pkg/browser…)
+│   ├── fb.c / font.c / cursor.c  # 帧缓冲, 点阵字体, 软件光标
+│   ├── settings.c           #   内建设置页 (/etc/settings.conf 读写)
+│   ├── account.c            #   账户页 (设备 ID, 注册上报, 更新清单)
+│   ├── browser.c / http.c / html.c / tls.c  # 内置浏览器 (HTTP + HTML/CSS 子集)
+│   ├── net.c / dhcp.c       #   ARP/IPv4/ICMP/UDP/TCP + DHCP 客户端
+│   ├── virtio_blk.c / ext2.c #  virtio-blk 读写 + ext2 文件系统
+│   ├── py.c                 #   MiniPy 解释器 (内核内脚本)
+│   ├── ime.c / chewing_port.c # 输入法 (拼音/注音)
+│   ├── cpu.c / pci.c / idt.c / timer.c / device.c / klib.c
 │   ├── drivers/             #   设备驱动
-│   │   ├── display.c        #     显示驱动 (DRM/VGA)
-│   │   ├── input.c          #     输入驱动 (PS/2/触摸/USB HID)
-│   │   └── storage.c        #     存储驱动 (eMMC/SD + ext2)
+│   │   ├── display.c        #     显示 (帧缓冲/GOP)
+│   │   ├── input.c          #     输入 (PS/2, USB HID 键盘, USB 绝对/相对指针)
+│   │   ├── usb.c            #     UHCI + EHCI 主机控制器, 枚举与传输
+│   │   ├── storage.c        #     SDHCI (eMMC/SD) 寄存器级探测
+│   │   ├── net.c            #     网卡 (virtio-net / Marvell)
+│   │   ├── marvell.c / marvell_net.c
+│   │   └── i2c.c            #     I2C 触摸
+│   ├── chewing/             #   第三方注音输入法引擎 (未审计)
 │   ├── WJZKernel.h          #   内核头文件 (全部接口定义)
 │   ├── linker.ld            #   链接脚本
-│   ├── Makefile             #   构建脚本
+│   ├── Makefile             #   对象编译规则 (由 build-test/kernel.sh 驱动)
 │   ├── build-initrd.sh      #   initrd 构建脚本
 │   └── MEMORY_BUDGET.md     #   内存预算文档
+│
+├── build-test/              # 内核实机构建与测试 (Windows + MSYS2)
+│   ├── kernel.sh            #   全量重编内核 (clang → x86_64-unknown-elf, zig lld 链接)
+│   ├── mkinitrd.sh          #   编用户程序 + 打未压缩 cpio initrd
+│   ├── mkiso.sh             #   以 wjzos-new.iso 为模板换内核/initrd/grub.cfg
+│   ├── reg_server.py        #   注册与更新清单服务器 (8080, /api/latest, /wjzos.iso)
+│   └── boottest.py 等        #   QEMU 冒烟测试与 QMP 注入脚本
+│
+├── docs/                    # 文档
+│   ├── KERNEL-GUIDE.md      #   内核使用与排障
+│   ├── SETTINGS.md          #   设置页说明
+│   ├── BUG-REPORT.md        #   0.1.7 代码审计报告
+│   └── LANGUAGE-RUNTIMES.md #   多语言运行时
 │
 ├── linux-compat/            # Linux ABI 兼容层
 │   ├── linux_compat.h       #   公共接口
@@ -188,7 +228,7 @@ wjzos/
 │   ├── tray.c/.h            #   系统托盘
 │   └── system-services.c/.h #   系统服务核心层 (蓝牙/Wi-Fi/电话/短信/相机/电源/权限)
 │
-├── apps/                    # 内置应用 (23 个)
+├── apps/                    # 内置应用
 │   ├── terminal/            #   终端模拟器 (VTE)
 │   ├── settings/            #   系统设置
 │   ├── files/               #   文件管理器
@@ -219,6 +259,9 @@ wjzos/
 │   ├── power/               #   电源与电池管理
 │   ├── permissions/         #   应用权限管理
 │   └── input-method/        #   触屏键盘与输入法
+│
+├── desktop/                 # 桌面端程序 (Rust)
+│   └── crates/wjz-settings/ #   ClassIsland 风格设置界面 (Iced)
 │
 ├── wpk/                     # WPK 包管理器 CLI
 │   └── main.c               #   wpk install/remove/list/info/verify
@@ -282,20 +325,26 @@ wjzos/
 
 ### 使用 WJZKernel 微内核
 
+实际构建走 `build-test/` 里的脚本（Windows + MSYS2，clang 交叉编到 `x86_64-unknown-elf`，用 zig 自带的 lld 链接）：
+
 ```bash
-# 构建内核
-cd WJZKernel
-make
+# 全量重编内核（产物 WJZKernel/WJZKernel.elf）
+bash build-test/kernel.sh
 
-# 构建 initrd
-./build-initrd.sh
+# 打 initrd（未压缩 cpio newc；顺带编 hello/badptr/sysinfo/vm 和 etc/settings.conf）
+bash build-test/mkinitrd.sh
 
-# QEMU 启动
-make run
+# 拿 wjzos-new.iso 当模板，换内核 + initrd + grub.cfg 出可启动 ISO
+bash build-test/mkiso.sh          # → build-test/wjzos-initrd.iso
 
-# 构建可启动 ISO
-make iso
+# 本机跑（q35 必须带 usb=on，否则没有 USB 总线）
+qemu-system-x86_64 -M q35,usb=on \
+  -device usb-kbd -device usb-tablet \
+  -cdrom build-test/wjzos-initrd.iso -m 256 -serial stdio
 ```
+
+命令行里可用的检查项：`version`、`info`、`mem`、`lspci`、`blk`、`mount`、`net`、`ptr`、
+`settings`、`account`、`register`、`update`、`pkg`、`browser`、`python`、`run`。
 
 ### 使用传统 Linux 内核
 
@@ -795,14 +844,21 @@ exec = "main.py"
 | 组件 | 文件 | 功能 |
 |------|------|------|
 | 启动 | `boot.S` | Multiboot2, GDT, IDT, 4 级页表, 长模式 |
-| 内存 | `mm.c` | Buddy System 页分配器, 虚拟内存管理 |
+| 内存 | `mm.c` / `heap.c` | Buddy System 页分配器, 内核堆 |
 | 调度 | `sched.c` | 32 级优先队列, 时间片轮转, 抢占式 |
-| 进程 | `task.c` | ELF 加载, fork/exec/wait/kill/signal |
-| VFS | `vfs.c` | ramfs/procfs/devfs/sysfs, open/read/write |
+| 进程 | `task.c` / `usermode.c` | ELF 加载, fork/exec/wait/kill/signal, 环 3 切换 |
+| VFS | `vfs.c` / `initrd.c` | ramfs/procfs/devfs, cpio newc 解包 |
 | IPC | `ipc.c` | 消息队列, 共享内存, 管道 |
-| 显示 | `drivers/display.c` | DRM/VGA, 帧缓冲, 双缓冲翻转 |
-| 输入 | `drivers/input.c` | PS/2 键盘, I2C 触摸, USB HID |
-| 存储 | `drivers/storage.c` | SDHCI eMMC/SD, ext2 文件系统 |
+| 显示 | `drivers/display.c` / `fb.c` / `cursor.c` | 帧缓冲, 双缓冲翻转, 软件光标 |
+| 输入 | `drivers/input.c` | PS/2 键盘, USB HID 键盘, USB 绝对/相对指针 |
+| USB | `drivers/usb.c` | UHCI + EHCI 主机控制器, 端口枚举, 控制/中断/批量传输 |
+| 存储 | `virtio_blk.c` / `ext2.c` / `drivers/storage.c` | virtio-blk 读写, ext2 目录/文件读写, SDHCI(eMMC/SD) 寄存器级探测 |
+| 网络 | `net.c` / `dhcp.c` / `drivers/net.c` | virtio-net / Marvell 网卡, ARP/IPv4/ICMP/UDP/TCP, DHCP 客户端 |
+| 应用层 | `browser.c` / `http.c` / `html.c` / `tls.c` | 内置浏览器, HTTP 客户端, HTML/CSS 子集排版 |
+| 设置 | `settings.c` | 内核内建设置页, `/etc/settings.conf` 读写 |
+| 账户 | `account.c` | 设备 ID, 注册上报, 更新清单查询 |
+| 终端 | `console.c` / `term.c` / `shell.c` | 终端渲染, 滚动回看, 30+ 内置命令 |
+| 脚本 | `py.c` | MiniPy 解释器 |
 
 ### Linux 兼容层
 
@@ -833,7 +889,7 @@ exec = "main.py"
 - [x] MPRIS 媒体控制
 - [x] 充电监控
 - [x] 搜索覆盖
-- [x] 23 个内置应用
+- [x] 内置应用（终端/设置/文件/浏览器/商店/编辑器等）
 - [x] 多架构交叉编译 (aarch64, x86_64)
 - [x] ISO 构建（Linux/Windows）
 - [x] **SHM buffer 完整生命周期**（pool resize, format negotiation, 13 种格式）— `protocols/wl-shm.c`
@@ -849,6 +905,13 @@ exec = "main.py"
 - [x] **libinput → Wayland 事件桥接**（键盘/指针/触摸全事件链）— `input.c`
 - [x] **窗口管理器**（surface 命中测试, toplevel 焦点管理, 激活状态切换）— `wm.c`
 - [x] **EGL/GLES2 合成渲染器**（着色器编译, 纹理管理, 正交投影, SHM 纹理上传）— `renderer.c`
+- [x] **内核 USB HID**（UHCI + EHCI，q35 下 8086:293a，键盘 + usb-tablet 绝对坐标）— `drivers/usb.c`、`drivers/input.c`
+- [x] **内核 ext2 读写 + virtio-blk 写入**（设置与包真正落盘，重启保留）— `ext2.c`、`virtio_blk.c`
+- [x] **内核内建浏览器**（HTTP/1.1、分块解码、HTML/CSS 子集、中文排版）— `browser.c`、`http.c`、`html.c`
+- [x] **内核内建设置页 / 账户页**（关于、显示、外观、输入、账户；改完立即生效并落盘）— `settings.c`、`account.c`
+- [x] **注册与更新清单**（设备 ID 上报、`/api/latest` 版本查询、固定下载地址 `/wjzos.iso`）— `account.c`、`build-test/reg_server.py`
+- [x] **指针对齐**（触控/鼠标上下方向修正，`ptr x|y|abs` 运行时翻转）— `drivers/input.c`、`shell.c`
+- [x] **v0.1.7 全量代码审计**（42 个 .c 告警扫描 + 关键路径通读，修 6 处缺陷）— [docs/BUG-REPORT.md](docs/BUG-REPORT.md)
 
 ### 进行中 🔧
 
@@ -890,7 +953,8 @@ exec = "main.py"
 | 内核 | **WJZKernel** (自研微内核，替代 Linux) |
 | 兼容层 | **linux-compat** (ELF 加载 + syscall 翻译) |
 | GUI | GTK4 + libadwaita + VTE 3.91 |
-| 构建 | Meson + Ninja / Makefile (内核) |
+| 构建 | Meson + Ninja（用户态） / `build-test/*.sh` + clang `x86_64-unknown-elf` + zig lld（内核） |
+| 运行 | QEMU q35（本地测试） / UTM（iPad，aarch64 宿主跑 x86_64 半虚拟化） |
 | 合成器 | wlroots 0.18 / 自研 DRM/GBM/EGL |
 | 输入 | libinput + xkbcommon |
 | 音频 | PipeWire + WirePlumber |
@@ -906,6 +970,47 @@ exec = "main.py"
 ---
 
 ## 🔄 更新日志
+
+### 2026-11-30 — v0.1.7 内核代码审计
+
+对 `WJZKernel/` 全部自有源码（57 个 .c，约 20,157 行，不含 `chewing/`）做了一次全量审计：`-Wall -Wextra` 逐文件编译扫描 42 个编译单元，再通读 USB/EHCI、输入、ext2、VFS、net/http、settings、cursor 等关键路径，并做了无边界 `strcpy/sprintf`、`sizeof` 误用、`for(...<=...)`、无超时循环、有符号/无符号混比等定向排查。完整方法与未修项见 [docs/BUG-REPORT.md](docs/BUG-REPORT.md)。
+
+#### 🔴 严重（功能静默失效）
+
+| 修复 | 文件 | 描述 |
+|------|------|------|
+| 设置项被丢弃 | `settings.c` | `N_ITEMS` 定义为 17，而 `g_items[]` 实际 19 条，循环把最后两项 `register` / `update` 跳过 —— 设置→账户页因此少了「注册账号」「检查更新」两个执行按钮。改为 19 |
+| 鼠标上下反向 | `drivers/input.c` | USB 相对鼠标的 `dy` 与内核内部约定（向上为正）符号相反，`usb_mouse_report` 与 `usb_abs_report` 的 `touch_abs=0` 分支都直接透传 HID 的“向下为正”。两处改为 `-dy` |
+
+#### 🟠 中（越界 / 数据损坏）
+
+| 修复 | 文件 | 描述 |
+|------|------|------|
+| HTTP 分块解码越界 | `http.c` | `chunked_decode` 中 `size = len - in` 在 `in > len` 时为 -1，转 `size_t` 后 `memmove` 长度变成 `SIZE_MAX`。改为先判越界再夹紧 |
+| ext2 目录项越界读 | `ext2.c` | `nlen < 256` 对 `uint8_t` 恒真，等于没校验。改为 `off + 8u + nlen <= bs` |
+| TCP 静默丢包 | `net.c` | 接收缓冲满时仍按整段推进 `rcv_nxt` 并回 ACK，等于替对端确认了被丢弃的数据（`TCP_RBUF` 256KB < `RAW_MAX` 512KB，大页面会截断）。改为只推进实际收下的长度 |
+
+#### 🟡 轻（编译/可维护性）
+
+| 修复 | 文件 | 描述 |
+|------|------|------|
+| 隐式声明 | `pci.c` | 用了 `memset` 未 include `string.h` |
+| 硬编码下标 | `settings.c` | 主题“立即生效”写成 `if (i == 8)`，改为按 key 比较 |
+
+#### 遗留待修（已记录）
+
+- `vfs.c` ramfs 单文件 16MB 上限（`order < 12`），超限写入会越界
+- `push_event` 与中断上下文存在竞争
+- 设置页 `SAVE_MAX` 只覆盖 1024×768，1280×720 下底部残留
+- EHCI `len = maxp - remain` 未校验 `remain <= maxp`，疑与偶发卡住相关
+- UTF-8 四字节字符退格处理不完整
+- `py.c` / `tls.c`（证书校验策略）/ `chewing` 未深审
+
+### 2026-11-25 — v0.1.6 触控与输入
+
+- EHCI 键盘与 usb-tablet 绝对指针在 q35 / UTM 下可用，输入不再卡死
+- 触控上下方向修正：默认不翻转，`ptr y` / `ptr x` 可运行时切换并落盘
+- 设置页新增 `settings_live()`（改完立即生效）与 `settings_set()`，`settings_boot` 退役
 
 ### 2026-06-15 — 合并修复
 
@@ -955,7 +1060,9 @@ cargo build -p wjz-settings --release
 ```
 
 - 取值写在 `%APPDATA%\WJZOS\settings.json`，改一项落盘一次，重启读回。
-- **内核目前还不读这个文件**：开关 / 下拉 / 滑块只是把值存下来，界面里已经没有"点了没反应"的按钮。
+- **这是桌面端的独立设置程序，不驱动内核**。内核自己的设置页是终端里敲 `settings`（见 [docs/SETTINGS.md](docs/SETTINGS.md)），
+  读写 `/etc/settings.conf`，挂上 ext2 后会镜像到 `/mnt/settings.conf` 并在下次启动优先读取；
+  两边的键名保持一致，值是选项序号。
 - 字体：正文 `WJZ UI`（Noto Sans SC 子集，OFL-1.1），图标 FluentSystemIcons（MIT），
   都用 `include_bytes!` 编进 exe，运行时不读 `assets/` 目录、也不再依赖系统里装了什么字体。
   第三方许可见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。

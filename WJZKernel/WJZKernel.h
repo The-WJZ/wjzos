@@ -10,11 +10,14 @@
 
 #ifndef WJZKERNEL_H
 #define WJZKERNEL_H
-
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <time.h>
+
+/* 版本号只在这里写一次: 注册上报、更新清单、设置页、开机画面全用它。
+ * 换版本时改这里 + build-test/version.txt (服务端清单也读那个文件)。 */
+#define WJZ_VERSION "0.1.16"
 
 /* ═══════════════════════════════════════════════════════════════
  *  klib — 内核自带的 freestanding libc 子集 (klib.c)
@@ -24,6 +27,9 @@
 
 int snprintf(char *buf, size_t size, const char *fmt, ...);
 int atoi(const char *s);
+
+/* 点分版本号比较 (klib.c): a<b 负数, 相等 0, a>b 正数 */
+int WJZKernel_version_cmp(const char *a, const char *b);
 
 /* x86 port I/O (inline asm) -- shared by all kernel drivers so each
  * driver does not re-declare its own outb/inb (this used to cause
@@ -659,6 +665,13 @@ void WJZKernel_console_init(void);
 void WJZKernel_console_clear(void);
 void WJZKernel_console_set_color(int fg, int bg);
 
+/* 文本光标 (图形模式下自己画的插入符, 等待输入时闪烁):
+ * 图形程序 (浏览器/设置页/开机动画) 进来时关掉, 退出时打开。 */
+void WJZKernel_console_caret(int on);
+int  WJZKernel_console_caret_is_on(void);
+/* 1 = 屏幕静音 (全屏图形程序占屏时用), 0 = 正常输出 */
+void WJZKernel_console_screen_mute(int on);
+
 /* 把"攒着还没画"的输出立刻刷到屏幕上。
  * 图形模式下长输出是攒够一批再滚屏的 (逐行滚要整屏搬一遍, 太贵),
  * 所以需要立刻看到内容时 (比如要等人敲键盘) 主动调一下。 */
@@ -682,6 +695,10 @@ char WJZKernel_console_getchar(void);
 
 void WJZKernel_shell_banner(void);
 void WJZKernel_shell(void);            /* 不返回 (poweroff/reboot 除外) */
+/* 全屏界面退出、控制台重新出声时补一行提示符。
+ * shell 不在等输入 (正跑命令) 时什么也不做。 */
+void WJZKernel_shell_repaint(void);
+
 void WJZKernel_shell_prompt(void);
 
 /* cwd 存取 (标签栏按标签保存/恢复工作目录) */
@@ -713,6 +730,53 @@ const char *WJZKernel_account_name(void);
 void        WJZKernel_account_request(int what);
 int         WJZKernel_account_take_after(void);
 void        WJZKernel_account_set_endpoint(const char *url);
+
+/* 只查不打印: 0 = 拿到版本号, -1 = 网络不通, -2 = 清单里没有 version。
+ * ver/dl/sha 由调用方给缓冲; err 可为 NULL。 */
+int         WJZKernel_account_check_update(char *ver, int vcap,
+                                           char *dl, int dcap,
+                                           char *sha, int scap,
+                                           char *err, int ecap);
+
+/* 把更新下载到 /mnt/wjzos-<ver>.iso 并校验 SHA256。
+ * prog 可为 NULL; saved 返回落盘路径。0 = 成功且校验通过,
+ * -1 = 下载/写盘失败, -2 = SHA256 不一致 (文件已删)。 */
+int         WJZKernel_account_download_update(const char *ver, const char *url,
+                                              const char *expect_sha,
+                                              char *saved, int scap,
+                                              char *err, int ecap,
+                                              void (*prog)(uint32_t got, uint32_t total));
+
+/* 命令行 `update -d`: 查 + 下 + 校验, 进度打在控制台 */
+void        WJZKernel_account_update_download(void);
+
+/* ═══════════════════════════════════════════════════════════════
+ *  系统弹窗 / 开机动画 (dialog.c, bootanim.c)
+ * ═══════════════════════════════════════════════════════════════ */
+
+#define WJZ_DLG_CLOSED     0   /* Esc / 右上角 */
+#define WJZ_DLG_PRIMARY    1   /* 第一个按钮 ("好的") */
+#define WJZ_DLG_SECONDARY  2   /* 第二个按钮 ("确定") */
+#define WJZ_DLG_HOT        3   /* 正文热词被点了 3 下 (彩蛋) */
+
+/* 模态弹窗: hotword 为正文里可点击的热词, 点满 3 次返回 WJZ_DLG_HOT;
+ * hot_clicks 可为 NULL。没有帧缓冲时退回控制台打印并直接返回 1。 */
+int  WJZKernel_dialog(const char *title, const char *body,
+                      const char *btn1, const char *btn2,
+                      const char *hotword, int dark, int *hot_clicks);
+
+/* 无按钮的等待框, 画完立即返回 (不阻塞) */
+void WJZKernel_dialog_busy(const char *title, const char *body, int dark);
+
+/* 带进度条的等待框, percent 0–100, 每次重画整个面板 */
+void WJZKernel_dialog_progress(const char *title, const char *body,
+                               int percent, int dark);
+
+/* 底部短提示, 停留 hold_ms 后返回; 调用方随后自己重画页面 */
+void WJZKernel_toast(const char *text, int hold_ms, int dark);
+
+/* 开机动画: 大字 WJZOS + 进度条, 约 1.2 秒; 无帧缓冲时直接返回 */
+void WJZKernel_boot_animation(void);
 
 /* 当前标签的行编辑缓冲区与长度 */
 char *WJZKernel_term_line(void);
@@ -773,9 +837,16 @@ int WJZKernel_initrd_load(uint64_t base, uint64_t size);
  *  都是内存里的 (ramfs/tmpfs/procfs/devfs), 重启等于全部丢失。
  * ═══════════════════════════════════════════════════════════════ */
 
-/* 初始化 virtio-blk; 0=成功, <0=没有这个设备/初始化失败 */
+/* 初始化所有 virtio-blk; 0=至少有一块, <0=一块都没有 */
 int      WJZKernel_virtio_blk_init(void);
 int      WJZKernel_blk_present(void);
+
+/* 盘数与按盘操作 (多盘: ISO 启动盘 + ext2 数据盘) */
+int      WJZKernel_blk_count(void);
+int      WJZKernel_blk_data_dev(void);     /* ext2 数据盘, -1 表示没有 */
+int      WJZKernel_blk_boot_dev(void);     /* ISO9660 启动盘, -1 表示没有 */
+int      WJZKernel_blk_select(int dev);    /* 切换默认盘 */
+uint64_t WJZKernel_blk_dev_capacity(int dev);
 
 /* 容量, 单位 512 字节扇区 */
 uint64_t WJZKernel_blk_capacity(void);
@@ -786,7 +857,35 @@ int      WJZKernel_blk_read(uint64_t lba, void *buf, uint32_t count);
 /* 写扇区; 0=成功 */
 int      WJZKernel_blk_write(uint64_t lba, const void *buf, uint32_t count);
 
+int      WJZKernel_blk_read_dev(int dev, uint64_t lba, void *buf, uint32_t count);
+int      WJZKernel_blk_write_dev(int dev, uint64_t lba, const void *buf, uint32_t count);
+
 uint64_t WJZKernel_blk_io_errors(void);
+
+/* ISO9660 只读路径查找 (iso9660.c): 返回 extent 的 2048 字节扇区号与文件大小 */
+int      WJZKernel_iso_find(const char *path, uint32_t *out_lba, uint32_t *out_size);
+int      WJZKernel_iso_read(uint32_t lba, uint32_t size, uint32_t off, void *buf, uint32_t len);
+
+/* A/B 内核槽 (bootslot.c): ISO 当可写启动盘时, 原地写非当前槽 */
+int      WJZKernel_bootslot_init(void);
+int      WJZKernel_bootslot_ready(void);
+char     WJZKernel_bootslot_running(void);
+char     WJZKernel_bootslot_next(void);
+void     WJZKernel_bootslot_set_running(char letter);
+int      WJZKernel_bootslot_begin(char letter, int kind);   /* 0=内核 1=initrd */
+int      WJZKernel_bootslot_write(const void *data, uint32_t len);
+int      WJZKernel_bootslot_end(void);
+void     WJZKernel_bootslot_abort(void);
+int      WJZKernel_bootslot_commit(char letter);
+
+/* 把服务器上的内核/initrd 写进非当前 A/B 槽 (account.c) */
+int      WJZKernel_account_install_update(char *err, int ecap,
+                                          void (*prog)(uint32_t, uint32_t));
+/* 装更新时临时静默控制台回显, 免得画到 UI 上 */
+void     WJZKernel_account_quiet(int on);
+
+/* 当前上报地址 (完整 http://...), 商店用它拼自己的清单地址 */
+const char *WJZKernel_account_endpoint(void);
 
 /* 探测 ext2 超级块; 0=是 ext2 且参数已就绪 */
 int      WJZKernel_ext2_probe(void);
@@ -804,6 +903,25 @@ int      WJZKernel_ext2_create(const char *path, const void *data,
                                uint32_t size, uint16_t mode);
 int      WJZKernel_ext2_mkdir(const char *path);
 int      WJZKernel_ext2_unlink(const char *path);
+
+/* 增量写: begin 先按总大小建空 inode, 之后从 0 顺序 write_chunk,
+ * end 回写 i_blocks; abort 删掉半成品。 */
+int      WJZKernel_ext2_write_begin(const char *path, uint32_t size, uint16_t mode);
+int      WJZKernel_ext2_write_chunk(uint32_t off, const void *data, uint32_t len);
+int      WJZKernel_ext2_write_end(void);
+void     WJZKernel_ext2_write_abort(const char *path);
+
+/* ── SHA-256 (sha256.c): 下载完校验镜像用 ─────────────────────── */
+typedef struct {
+    uint32_t h[8];
+    uint64_t total;              /* 已喂入字节数 */
+    uint8_t  buf[64];
+    uint32_t n;
+} WJZKernel_sha256_ctx;
+
+void WJZKernel_sha256_init(WJZKernel_sha256_ctx *c);
+void WJZKernel_sha256_update(WJZKernel_sha256_ctx *c, const void *data, uint32_t len);
+void WJZKernel_sha256_final(WJZKernel_sha256_ctx *c, uint8_t out[32]);
 
 
 int WJZKernel_task_count(void);
@@ -863,11 +981,25 @@ void WJZKernel_browser_run(const char *url);   /* url = NULL 时打开起始页 
 
 /* 进入设置界面; 退出后恢复原画面。键名与桌面端 wjz-settings 一致 */
 void WJZKernel_settings_run(void);
+/* 图形桌面：壁纸 + 图标（应用商店 / 设置 / 终端），点「终端」或按 Esc 回命令行 */
+void WJZKernel_desktop(void);
 
 /* 开机用: 读一次 /etc/settings.conf (/mnt 优先) 缓存起来;
  * 之后 WJZKernel_settings_boot(key, def) 取某个键的序号值。 */
 int  WJZKernel_settings_preload(void);
 int  WJZKernel_settings_boot(const char *key, int def);
+/* 实时值: 设置页改完立即生效的项 (触控方向等) 用这个 */
+int  WJZKernel_settings_live(const char *key, int def);
+/* 改一项并立即落盘; val=-1 表示开关翻转 */
+int  WJZKernel_settings_set(const char *key, int val);
+
+/* ═══════════════════════════════════════════════════════════════
+ *  屏幕快照 (snap.c) — 行程压缩, 一块缓冲几十 KB 而不是 3MB
+ * ═══════════════════════════════════════════════════════════════ */
+
+uint32_t WJZKernel_snap_cap(void);
+int WJZKernel_snap_encode(uint8_t *out, uint32_t cap, int y0);
+int WJZKernel_snap_decode(const uint8_t *in, uint32_t len, int y0);
 
 /* ═══════════════════════════════════════════════════════════════
  *  内核入口

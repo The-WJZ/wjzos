@@ -85,9 +85,9 @@ static void set_str(char *dst, int cap, const char *src) {
 
 static int atoi_simple(const char *s);
 
-static void load_file(const char *path) {
+static int load_file(const char *path) {
     char buf[512];
-    if (read_all(path, buf, (int)sizeof(buf)) <= 0) return;
+    if (read_all(path, buf, (int)sizeof(buf)) <= 0) return 0;
 
     char *line = buf;
     while (*line) {
@@ -113,6 +113,7 @@ static void load_file(const char *path) {
         line = had ? eol + 1 : eol;
         while (*line == '\n' || *line == '\r') line++;
     }
+    return 1;
 }
 
 static int atoi_simple(const char *s) {
@@ -152,12 +153,12 @@ static void save_all(void) {
 void WJZKernel_account_boot(void) {
     if (s_loaded) return;
 
-    set_str(s_endpoint, URL_MAX, "http://192.168.1.221:8080");
+    /* 站点/更新服务现在跑在 80 端口 (site/serve.cmd -> reg_server.py 80) */
+    set_str(s_endpoint, URL_MAX, "http://192.168.1.221");
     s_boots = 0;
 
-    /* /mnt 优先, /etc 兜底 */
-    load_file(ACC_MNT);
-    load_file(ACC_ETC);
+    /* /mnt 优先, /etc 兜底: /mnt 有配置就不再读 initrd 里的旧值 */
+    if (!load_file(ACC_MNT)) load_file(ACC_ETC);
 
     if (!s_device[0]) make_device_id();
     s_boots++;
@@ -245,7 +246,7 @@ void WJZKernel_account_register(void) {
 
     WJZKernel_console_puts("\n  注册账号 (只用来统计使用量和推送系统更新)\n");
     WJZKernel_console_printf("  设备 ID: %s   已开机 %d 次\n\n", s_device, s_boots);
-    WJZKernel_console_puts("  会发送: 设备 ID、用户名、邮箱、系统版本 (0.1.3)、开机次数。\n");
+    WJZKernel_console_puts("  会发送: 设备 ID、用户名、邮箱、系统版本 (" WJZ_VERSION ")、开机次数。\n");
     WJZKernel_console_puts("  Ctrl-C 可以取消。\n\n");
 
     char name[NAME_MAX], email[MAIL_MAX], ok[8];
@@ -271,7 +272,7 @@ void WJZKernel_account_register(void) {
     url_escape(s_name, en, (int)sizeof(en));
     url_escape(s_email, ee, (int)sizeof(ee));
     snprintf(url, sizeof(url),
-             "%s/api/register?device=%s&name=%s&email=%s&ver=0.1.3&boots=%d",
+             "%s/api/register?device=%s&name=%s&email=%s&ver=" WJZ_VERSION "&boots=%d",
              s_endpoint, s_device, en, ee, s_boots);
 
     WJZKernel_console_puts("\n  正在上报...\n");
@@ -301,6 +302,25 @@ void WJZKernel_account_register(void) {
 
 /* ── 检查更新 ─────────────────────────────────────────────────── */
 
+/* 从清单 JSON 里取一个字符串字段: "key": "value"。
+ * 只认字符串, 够用就行 —— 清单是我们自己发的, 不做通用 JSON 解析。 */
+static int json_field(const char *js, const char *key, char *out, int cap) {
+    char pat[40];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(js, pat);
+    if (!p) return 0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return 0;
+    p++;
+    int n = 0;
+    while (*p && *p != '"' && n < cap - 1) out[n++] = *p++;
+    out[n] = 0;
+    return n > 0;
+}
+
 void WJZKernel_account_update(void) {
     int light = WJZKernel_term_theme_is_light();
     WJZKernel_console_set_color(light ? 0 : 7, light ? 15 : 0);
@@ -308,7 +328,7 @@ void WJZKernel_account_update(void) {
     WJZKernel_account_boot();
 
     char url[URL_MAX + 160];
-    snprintf(url, sizeof(url), "%s/api/latest?ver=0.1.3&device=%s",
+    snprintf(url, sizeof(url), "%s/api/latest?ver=" WJZ_VERSION "&device=%s",
              s_endpoint, s_device);
 
     WJZKernel_console_printf("\n  检查更新: %s\n", url);
@@ -329,13 +349,407 @@ void WJZKernel_account_update(void) {
         WJZKernel_console_set_color(light ? 0 : 7, light ? 15 : 0);
         puts_cap(resp, 900);
         WJZKernel_console_puts("\n");
-        WJZKernel_console_puts("  当前版本 0.1.3 —— 清单里有更高版本就说明该更新了。\n");
+
+        /* 自己比对版本号: 只把清单原样贴出来等于让人肉眼看 JSON */
+        char srv[32] = "";
+        char dl[192] = "";
+        if (json_field(resp, "version", srv, (int)sizeof(srv))) {
+            if (WJZKernel_version_cmp(srv, WJZ_VERSION) <= 0) {
+                WJZKernel_console_puts("  已是最新版本 (" WJZ_VERSION ")。\n");
+            } else {
+                WJZKernel_console_set_color(light ? 4 : 14, light ? 15 : 0);
+                WJZKernel_console_printf("  有新版本 %s (当前 " WJZ_VERSION ")。\n", srv);
+                WJZKernel_console_set_color(light ? 0 : 7, light ? 15 : 0);
+                if (json_field(resp, "url", dl, (int)sizeof(dl))) {
+                    WJZKernel_console_printf("  完整镜像: %s\n", dl);
+                    WJZKernel_console_puts("  当前系统跑在只读光盘上, 换内核请下载后换盘/换 U 盘启动。\n");
+                }
+            }
+        } else {
+            WJZKernel_console_puts("  清单里没有 version 字段, 无法判断。\n");
+        }
     }
     WJZKernel_console_set_color(light ? 0 : 7, light ? 15 : 0);
 }
 
-/* ── 概况 ─────────────────────────────────────────────────────── */
+/* 设置页「检查更新」用: 只查不打印, 结果交给弹窗。
+ * 返回 0 = 拿到版本号; -1 = 网络不通; -2 = 清单里没有 version 字段。 */
+int WJZKernel_account_check_update(char *ver, int vcap,
+                                   char *dl, int dcap,
+                                   char *sha, int scap,
+                                   char *err, int ecap) {
+    WJZKernel_account_boot();
 
+    char url[URL_MAX + 160];
+    snprintf(url, sizeof(url), "%s/api/latest?ver=" WJZ_VERSION "&device=%s",
+             s_endpoint, s_device);
+
+    static char resp[2048];
+    int rlen = 0;
+    char e_local[96];
+    if (!err || ecap <= 0) { err = e_local; ecap = (int)sizeof(e_local); }
+    err[0] = 0;
+
+    int rc = WJZKernel_http_get(url, resp, (int)sizeof(resp), &rlen, err, ecap);
+    if (rc != 0) return -1;
+
+    if (!json_field(resp, "version", ver, vcap)) return -2;
+    if (dl && dcap > 0) {
+        dl[0] = 0;
+        json_field(resp, "url", dl, dcap);
+    }
+    if (sha && scap > 0) {
+        sha[0] = 0;
+        json_field(resp, "sha256", sha, scap);
+    }
+    return 0;
+}
+
+/* ── 下载更新到 /mnt 并校验 ───────────────────────────────────── */
+
+static struct {
+    char path[128];
+    uint32_t total, off;
+    int began;                  /* write_begin 成功过; 失败时只清自己建的文件 */
+    WJZKernel_sha256_ctx sha;
+    void (*prog)(uint32_t, uint32_t);
+} g_dl;
+
+static int dl_on_start(int total, void *ud) {
+    (void)ud;
+    if (total <= 0) return -1;
+    g_dl.total = (uint32_t)total;
+    g_dl.off = 0;
+    g_dl.began = 0;
+    WJZKernel_sha256_init(&g_dl.sha);
+
+    /* 旧文件 (上次下的同版本) 先删掉, create 不允许重名 */
+    WJZKernel_ext2_unlink(g_dl.path);
+    if (WJZKernel_ext2_write_begin(g_dl.path, (uint32_t)total, 0x81A4) != 0) {
+        g_dl.total = 0;
+        return -1;
+    }
+    g_dl.began = 1;
+    if (g_dl.prog) g_dl.prog(0, g_dl.total);
+    return 0;
+}
+
+static int dl_on_data(const void *data, int len, void *ud) {
+    (void)ud;
+    if (len <= 0) return 0;
+    if (WJZKernel_ext2_write_chunk(g_dl.off, data, (uint32_t)len) != 0) return -1;
+    WJZKernel_sha256_update(&g_dl.sha, data, (uint32_t)len);
+    g_dl.off += (uint32_t)len;
+    if (g_dl.prog) g_dl.prog(g_dl.off, g_dl.total);
+    return 0;
+}
+
+static int hex_equal_ci(const char *a, const char *b) {
+    if (!a || !b || strlen(a) != strlen(b)) return 0;
+    for (; *a && *b; a++, b++) {
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'F') x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'F') y = (char)(y - 'A' + 'a');
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static void bytes_to_hex(const uint8_t *in, int n, char *out) {
+    static const char *H = "0123456789abcdef";
+    for (int i = 0; i < n; i++) {
+        out[i * 2]     = H[in[i] >> 4];
+        out[i * 2 + 1] = H[in[i] & 15];
+    }
+    out[n * 2] = 0;
+}
+
+int WJZKernel_account_download_update(const char *ver, const char *url,
+                                      const char *expect_sha,
+                                      char *saved, int scap,
+                                      char *err, int ecap,
+                                      void (*prog)(uint32_t got, uint32_t total)) {
+    if (err && ecap > 0) err[0] = 0;
+    if (saved && scap > 0) saved[0] = 0;
+
+    if (!WJZKernel_ext2_ready()) {
+        if (err) snprintf(err, (size_t)ecap, "磁盘没有挂载 ext2，无法保存到 /mnt");
+        return -1;
+    }
+    if (!ver || !ver[0] || !url || !url[0]) {
+        if (err) snprintf(err, (size_t)ecap, "版本号或下载地址为空");
+        return -1;
+    }
+
+    /* 版本号来自服务器清单, 只接受字母数字点横线, 防止拼出奇怪的路径 */
+    char safe[24];
+    int sn = 0;
+    for (const char *p = ver; *p && sn < (int)sizeof(safe) - 1; p++) {
+        char c = *p;
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z') || c == '.' || c == '-')
+            safe[sn++] = c;
+        else break;
+    }
+    safe[sn] = 0;
+    if (!safe[0]) {
+        if (err) snprintf(err, (size_t)ecap, "版本号格式不对");
+        return -1;
+    }
+
+    snprintf(g_dl.path, sizeof(g_dl.path), "/mnt/wjzos-%s.iso", safe);
+    g_dl.prog = prog;
+    g_dl.total = 0;
+    g_dl.off = 0;
+
+    WJZKernel_http_sink_t sink;
+    sink.on_start = dl_on_start;
+    sink.on_data  = dl_on_data;
+    sink.ud       = 0;
+
+    int got = 0;
+    int rc = WJZKernel_http_download(url, &sink, &got, err, ecap);
+    if (rc != 0) {
+        if (g_dl.began) {
+            WJZKernel_ext2_write_abort(g_dl.path);
+            g_dl.began = 0;
+        }
+        return -1;
+    }
+
+    if (WJZKernel_ext2_write_end() != 0) {
+        WJZKernel_ext2_write_abort(g_dl.path);
+        g_dl.began = 0;
+        if (err) snprintf(err, (size_t)ecap, "写回文件信息失败");
+        return -1;
+    }
+    g_dl.began = 0;
+
+    uint8_t digest[32];
+    char hex[65];
+    WJZKernel_sha256_final(&g_dl.sha, digest);
+    bytes_to_hex(digest, 32, hex);
+
+    /* 清单里没给哈希就只提示, 不拦下载 */
+    if (expect_sha && expect_sha[0] && !hex_equal_ci(hex, expect_sha)) {
+        WJZKernel_ext2_write_abort(g_dl.path);      /* 校验失败的文件不留 */
+        if (err) {
+            snprintf(err, (size_t)ecap,
+                     "SHA256 不一致：期望 %.12s…，实际 %.12s…",
+                     expect_sha, hex);
+        }
+        return -2;
+    }
+
+    if (saved && scap > 0) snprintf(saved, (size_t)scap, "%s", g_dl.path);
+    if (prog) prog((uint32_t)got, (uint32_t)got);
+    return 0;
+}
+
+/* ── 安装到 ISO 启动盘的 A/B 槽 ─────────────────────────────── */
+
+static struct {
+    int      kind;          /* 0=内核 1=initrd */
+    char     letter;
+    uint32_t total, off;
+    WJZKernel_sha256_ctx sha;
+    void (*prog)(uint32_t, uint32_t);
+} g_isl;
+
+static int isl_on_start(int total, void *ud) {
+    (void)ud;
+    if (total <= 0) return -1;
+    g_isl.total = (uint32_t)total;
+    g_isl.off = 0;
+    WJZKernel_sha256_init(&g_isl.sha);
+    if (WJZKernel_bootslot_begin(g_isl.letter, g_isl.kind) != 0) return -1;
+    if (g_isl.prog) g_isl.prog(0, g_isl.total);
+    return 0;
+}
+
+static int isl_on_data(const void *data, int len, void *ud) {
+    (void)ud;
+    if (len <= 0) return 0;
+    if (WJZKernel_bootslot_write(data, (uint32_t)len) != 0) return -1;
+    WJZKernel_sha256_update(&g_isl.sha, data, (uint32_t)len);
+    g_isl.off += (uint32_t)len;
+    if (g_isl.prog) g_isl.prog(g_isl.off, g_isl.total);
+    return 0;
+}
+
+/* 下载一个文件到槽, 返回 0; 失败 err 带原因 */
+static int isl_fetch(const char *url, char letter, int kind, const char *want_sha,
+                     char *err, int ecap) {
+    if (!url || !url[0]) {
+        if (err) snprintf(err, (size_t)ecap, "清单缺少%s地址", kind ? "initrd" : "内核");
+        return -1;
+    }
+    g_isl.letter = letter;
+    g_isl.kind = kind;
+
+    WJZKernel_http_sink_t sink;
+    sink.on_start = isl_on_start;
+    sink.on_data  = isl_on_data;
+    sink.ud       = 0;
+
+    int got = 0;
+    int rc = WJZKernel_http_download(url, &sink, &got, err, ecap);
+    if (rc != 0) {
+        WJZKernel_bootslot_abort();
+        return -1;
+    }
+    if (WJZKernel_bootslot_end() != 0) {
+        if (err) snprintf(err, (size_t)ecap, "写槽失败 (槽位不够大?)");
+        return -1;
+    }
+
+    uint8_t digest[32];
+    char hex[65];
+    WJZKernel_sha256_final(&g_isl.sha, digest);
+    bytes_to_hex(digest, 32, hex);
+    if (want_sha && want_sha[0] && !hex_equal_ci(hex, want_sha)) {
+        if (err) snprintf(err, (size_t)ecap,
+                          "%s SHA256 不一致 (期望 %.12s… 实际 %.12s…)",
+                          kind ? "initrd" : "内核", want_sha, hex);
+        return -2;                     /* 不切槽, 旧槽仍可启动 */
+    }
+    return 0;
+}
+
+/*
+ * 设置页里调用安装时, 控制台回显会把字画到 UI 上, 用它临时关掉。
+ */
+static int s_quiet_ui;
+void WJZKernel_account_quiet(int on) { s_quiet_ui = on ? 1 : 0; }
+
+/*
+ * `update -i`: 把服务器上的内核/initrd 写进非当前槽, 校验后切槽。
+ * 前提是"混合 ISO 作为可写 virtio 硬盘"启动; 光盘启动会明确报错。
+ */
+int WJZKernel_account_install_update(char *err, int ecap,
+                                     void (*prog)(uint32_t, uint32_t)) {
+    if (err && ecap > 0) err[0] = 0;
+    if (!WJZKernel_bootslot_ready()) {
+        if (err) snprintf(err, (size_t)ecap,
+                          "当前不是从可写 ISO 硬盘启动, 没有 A/B 槽");
+        return -1;
+    }
+
+    char url[URL_MAX + 96];
+    snprintf(url, sizeof(url), "%s/api/latest?ver=" WJZ_VERSION "&device=%s",
+             s_endpoint, s_device);
+    static char resp[2048];
+    int rlen = 0;
+    int rc = WJZKernel_http_get(url, resp, (int)sizeof(resp), &rlen, err, ecap);
+    if (rc != 0) return -1;
+
+    char ver[32] = "", ku[192] = "", ks[80] = "", iu[192] = "", is[80] = "";
+    if (!json_field(resp, "version", ver, (int)sizeof(ver))) {
+        if (err) snprintf(err, (size_t)ecap, "清单里没有 version");
+        return -2;
+    }
+    json_field(resp, "kernel_url", ku, (int)sizeof(ku));
+    json_field(resp, "kernel_sha256", ks, (int)sizeof(ks));
+    json_field(resp, "initrd_url", iu, (int)sizeof(iu));
+    json_field(resp, "initrd_sha256", is, (int)sizeof(is));
+    if (!ku[0] || !iu[0]) {
+        if (err) snprintf(err, (size_t)ecap, "服务器清单还是整 ISO 格式, 没有内核/initrd 地址");
+        return -2;
+    }
+
+    char letter = WJZKernel_bootslot_next();
+    if (!s_quiet_ui)
+        WJZKernel_console_printf("  目标槽: %c (当前 %c), 版本 %s\n",
+                                 letter, WJZKernel_bootslot_running(), ver);
+
+    g_isl.prog = prog;
+    rc = isl_fetch(ku, letter, 0, ks, err, ecap);
+    if (rc != 0) {
+        if (err) {
+            char tmp[96];
+            snprintf(tmp, sizeof(tmp), "内核: %s", err);
+            snprintf(err, (size_t)ecap, "%s", tmp);
+        }
+        return rc;
+    }
+    if (!s_quiet_ui) {
+        WJZKernel_console_puts("  内核写入完成, SHA256 ");
+        WJZKernel_console_puts(ks[0] ? "通过\n" : "未提供, 跳过\n");
+    }
+
+    rc = isl_fetch(iu, letter, 1, is, err, ecap);
+    if (rc != 0) {
+        if (err) {
+            char tmp[96];
+            snprintf(tmp, sizeof(tmp), "initrd: %s", err);
+            snprintf(err, (size_t)ecap, "%s", tmp);
+        }
+        return rc;
+    }
+    if (!s_quiet_ui) {
+        WJZKernel_console_puts("  initrd 写入完成, SHA256 ");
+        WJZKernel_console_puts(is[0] ? "通过\n" : "未提供, 跳过\n");
+    }
+
+    if (WJZKernel_bootslot_commit(letter) != 0) {
+        if (err) snprintf(err, (size_t)ecap, "切换启动槽失败");
+        return -3;
+    }
+    if (!s_quiet_ui)
+        WJZKernel_console_printf("  已切到槽 %c。运行 reboot 从新内核启动。\n", letter);
+    return 0;
+}
+
+/* 命令行 `update -d`: 查 + 下 + 校验, 进度打在控制台 */
+static int g_upd_last_pct;
+
+static void console_dl_prog(uint32_t got, uint32_t total) {
+    int pct = total ? (int)((uint64_t)got * 100 / total) : 0;
+    if (pct / 10 == g_upd_last_pct / 10 && pct != 100) return;
+    g_upd_last_pct = pct;
+    WJZKernel_console_printf("  %3d%%  %u / %u KB\n", pct,
+                             (unsigned)(got / 1024), (unsigned)(total / 1024));
+}
+
+void WJZKernel_account_update_download(void) {
+    char ver[32] = "", dl[192] = "", sha[80] = "", err[96] = "";
+
+    WJZKernel_console_puts("\n  检查更新...\n");
+    int rc = WJZKernel_account_check_update(ver, (int)sizeof(ver),
+                                            dl, (int)sizeof(dl),
+                                            sha, (int)sizeof(sha),
+                                            err, (int)sizeof(err));
+    if (rc != 0) {
+        WJZKernel_console_printf("  检查失败: %s\n", err[0] ? err : "网络不通");
+        return;
+    }
+    if (WJZKernel_version_cmp(ver, WJZ_VERSION) <= 0) {
+        WJZKernel_console_puts("  已是最新版本 (" WJZ_VERSION ")。\n");
+        return;
+    }
+
+    WJZKernel_console_printf("  有新版本 %s (当前 " WJZ_VERSION ")。\n", ver);
+    WJZKernel_console_printf("  下载: %s\n", dl);
+    if (!dl[0]) {
+        WJZKernel_console_puts("  清单里没有下载地址。\n");
+        return;
+    }
+
+    char path[128];
+    g_upd_last_pct = -1;
+    rc = WJZKernel_account_download_update(ver, dl, sha, path, (int)sizeof(path),
+                                           err, (int)sizeof(err), console_dl_prog);
+    if (rc == 0) {
+        WJZKernel_console_printf("  已保存: %s\n", path);
+        if (sha[0]) WJZKernel_console_puts("  SHA256 校验通过。\n");
+        else        WJZKernel_console_puts("  清单没给 SHA256, 未校验。\n");
+        WJZKernel_console_puts("  当前系统跑在只读光盘上，换内核请把这个 ISO 写到 U 盘/换盘启动。\n");
+    } else {
+        WJZKernel_console_printf("  下载失败: %s\n", err[0] ? err : "未知错误");
+    }
+}
+
+/* ── 概况 ─────────────────────────────────────────────────────── */
 void WJZKernel_account_info(void) {
     WJZKernel_account_boot();
     WJZKernel_console_printf("  设备 ID   : %s\n", s_device);
@@ -350,6 +764,9 @@ void WJZKernel_account_info(void) {
 void WJZKernel_account_request(int what) {
     s_after = what;
 }
+
+/* 商店等模块要拼自己的 URL, 只读地拿一下当前上报地址 */
+const char *WJZKernel_account_endpoint(void) { return s_endpoint; }
 
 /* 改上报地址。可以用完整 URL, 也可以只给 ip[:port], 自动补 http:// */
 void WJZKernel_account_set_endpoint(const char *url) {

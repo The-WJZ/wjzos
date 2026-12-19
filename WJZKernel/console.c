@@ -52,6 +52,50 @@ static uint32_t pal_of(int idx) {
 }
 
 /* ═══════════════════════════════════════════════════════════════
+ *  文本光标 (插入符)
+ *
+ *  图形模式下没有硬件光标, 自己在当前字符格底部画一条短横杠;
+ *  等键盘输入时每 500ms 闪一次。写字符前必须擦掉: 每个格子都要
+ *  整块重画 (blit 带背景), 留着会糊在字上。
+ *
+ *  VGA 文本模式不用管, 硬件光标 (0x3D4/0x3D5) 本来就会闪。
+ * ═══════════════════════════════════════════════════════════════ */
+
+#define CARET_H 2
+
+static int s_caret_on      = 1;   /* 允许显示 (图形程序可以临时关掉) */
+static int s_caret_painted = 0;   /* 现在真的画在屏幕上 */
+static int s_caret_phase   = 1;   /* 闪烁相位: 1 = 亮 */
+
+/* 全屏图形程序 (桌面 / 商店 / 设置) 占着屏幕时, 后台线程的 kprint
+ * 会直接盖到壁纸上, 用户看到的就是"桌面上一行行启动日志"。
+ * 静音只针对屏幕: 串口照常输出, 调试不受影响。 */
+static int s_screen_mute = 0;
+
+void WJZKernel_console_screen_mute(int on) { s_screen_mute = on ? 1 : 0; }
+
+static void caret_strip(uint32_t rgb) {
+    WJZKernel_fb_fill((uint32_t)(g_cx * CELL_W),
+                      (uint32_t)(g_y0 + g_cy * ROW_H + ROW_H - CARET_H),
+                      (uint32_t)CELL_W, CARET_H, rgb);
+}
+
+/* 擦掉当前画着的光标 (位置必须还没变) */
+static void caret_erase(void) {
+    if (!s_caret_painted) return;
+    s_caret_painted = 0;
+    caret_strip(pal_of(g_bg));
+}
+
+/* 在光标位置画出来; 还没在屏上 (攒在行缓冲里) 就不画 */
+static void caret_paint(void) {
+    if (!g_gfx || !s_caret_on || s_caret_painted) return;
+    if (g_cx < 0 || g_cx >= g_cols || g_cy < 0 || g_cy >= g_rows) return;
+    caret_strip(pal_of(g_fg));
+    s_caret_painted = 1;
+}
+
+/* ═══════════════════════════════════════════════════════════════
  *  VGA 文本模式后端
  * ═══════════════════════════════════════════════════════════════ */
 
@@ -359,6 +403,7 @@ void WJZKernel_console_init(void) {
 }
 
 void WJZKernel_console_clear(void) {
+    caret_erase();
     WJZKernel_cursor_hide();
 
     g_cx = 0;
@@ -379,11 +424,31 @@ void WJZKernel_console_clear(void) {
     }
 
     WJZKernel_cursor_show();
+    caret_paint();
 }
 
 void WJZKernel_console_set_color(int fg, int bg) {
+    caret_erase();
     g_fg = fg & 0x0F;
     g_bg = bg & 0x0F;
+    caret_paint();
+}
+
+/* 图形程序 (浏览器 / 设置页 / 开机动画) 会自己占满屏幕, 把控制台
+ * 光标关掉, 退出时再打开, 免得一条横杠浮在他们的界面上。 */
+void WJZKernel_console_caret(int on) {
+    if (on) {
+        s_caret_on = 1;
+        s_caret_phase = 1;
+        caret_paint();
+    } else {
+        caret_erase();
+        s_caret_on = 0;
+    }
+}
+
+int WJZKernel_console_caret_is_on(void) {
+    return s_caret_on;
 }
 
 static void console_putc_raw(char c) {
@@ -447,6 +512,14 @@ static void console_putc_raw(char c) {
 }
 
 void WJZKernel_console_putc(char c) {
+    /* 静音期: 只走串口, 不碰屏幕, 也不动 g_cx/g_cy —— 退出全屏程序时
+     * 屏幕是由快照还原的, 文本坐标必须和快照里那一屏保持一致。 */
+    if (s_screen_mute) {
+        if (c == '\n') serial_putc('\r');
+        serial_putc(c);
+        return;
+    }
+
     /* 指针是直接画在帧缓冲上的: 写字符前先把它下面的背景还原,
      * 写完再放回去, 否则文字会被指针盖住/指针会被文字擦花。
      *
@@ -455,7 +528,15 @@ void WJZKernel_console_putc(char c) {
      * 长输出 (python 一屏一屏地打) 时这是最贵的一笔开销。 */
     if (g_gfx) {
         int hid = 0;
-        /* 光标在屏幕之外 (那几行还攒在缓冲里) 时根本没有像素交互 */
+        /* 光标正好在这一格: 先擦掉, 像素才不会跟字模打架
+         * (攒在行缓冲里的那几行根本没画, 不用管) */
+        caret_erase();
+        /* 鼠标指针是直接画在帧缓冲上的: 写字符前先把它下面的背景还原,
+         * 写完再放回去, 否则文字会被指针盖住/指针会被文字擦花。
+         *
+         * 但只在"这一格真的会盖住指针"时才做 —— 指针基本停在屏幕中间,
+         * 文字从底部往上刷, 每字符都 hide+show 等于每个字符白画两遍圆,
+         * 长输出 (python 一屏一屏地打) 时这是最贵的一笔开销。 */
         if (g_cy < g_rows && WJZKernel_cursor_is_visible() &&
             WJZKernel_cursor_overlaps_rect(g_cx * CELL_W,
                                            g_y0 + g_cy * ROW_H,
@@ -465,6 +546,7 @@ void WJZKernel_console_putc(char c) {
         }
         console_putc_raw(c);
         if (hid) WJZKernel_cursor_show();
+        caret_paint();
     } else {
         console_putc_raw(c);
     }
@@ -598,6 +680,7 @@ void WJZKernel_console_get_cursor(int *x, int *y) {
 void WJZKernel_console_set_cursor(int x, int y) {
     /* 攒着没画的行先落屏, 否则光标坐标会和屏幕内容对不上 */
     flush_pending();
+    caret_erase();
 
     if (x < 0) x = 0;
     if (y < 0) y = 0;
@@ -606,6 +689,7 @@ void WJZKernel_console_set_cursor(int x, int y) {
     g_cx = x;
     g_cy = y;
     if (!g_gfx) move_cursor();
+    caret_paint();
 }
 
 /*
@@ -617,11 +701,13 @@ void WJZKernel_console_set_top_inset(int px) {
     if (px < 0) px = 0;
     if (!g_gfx) { g_y0 = 0; return; }
 
+    caret_erase();
     WJZKernel_FB *fb = WJZKernel_fb_get();
     int h = fb ? (int)fb->height : g_rows * ROW_H;
     g_y0 = px;
     g_rows = (h - g_y0) / ROW_H;
     if (g_rows < 1) { g_rows = 1; g_y0 = h - ROW_H; if (g_y0 < 0) g_y0 = 0; }
+    caret_paint();
 }
 
 int WJZKernel_console_top_inset(void) {
@@ -637,9 +723,30 @@ char WJZKernel_console_getchar(void) {
      * 命令的输出也是这样才被看见的 —— 攒行只影响"多快看到", 不影响顺序。 */
     flush_pending();
 
+    /* 轮到等人了, 光标亮起来; 等的时候每 500ms 闪一次。
+     * 这里不能用 input_read (那个是阻塞的, 光标会一直亮着不闪),
+     * 改成自己轮询: 没事件就 toggle 一下, 然后 sti; hlt 睡到下一个中断。 */
+    s_caret_phase = 1;
+    caret_paint();
+    uint64_t last_blink = WJZKernel_timer_monotonic_ns();
+
     for (;;) {
         WJZKernel_input_event_t ev;
-        if (WJZKernel_input_read(&ev) != 0) continue;
+        if (WJZKernel_input_poll(&ev, 1) == 0) {
+            uint64_t now = WJZKernel_timer_monotonic_ns();
+            if (now - last_blink >= 500000000ull) {
+                last_blink = now;
+                s_caret_phase = !s_caret_phase;
+                if (s_caret_phase) caret_paint();
+                else               caret_erase();
+            }
+            /* 顺便问一下 USB 键盘 (UTM/QEMU 把输入接在 USB 上) */
+            WJZKernel_input_usb_poll();
+            if (WJZKernel_input_poll(&ev, 1) == 0) {
+                __asm__ volatile("sti; hlt");   /* 键盘/鼠标/时钟中断会叫醒 */
+                continue;
+            }
+        }
         if (ev.type != WJZKERNEL_EVENT_KEY) {
             if (ev.type == WJZKERNEL_EVENT_MOUSE) {
                 if (ev.mouse.abs) WJZKernel_cursor_set(ev.mouse.abs_x, ev.mouse.abs_y);

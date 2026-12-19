@@ -10,7 +10,12 @@
 
 /* USB 输入调试输出: settings.conf 里 boot_log=0 时静音 */
 #define usb_logf(...) \
-    do { if (WJZKernel_settings_boot("boot_log", 1)) WJZKernel_console_printf(__VA_ARGS__); } while (0)
+    do { if (WJZKernel_settings_boot("boot_log", 0)) WJZKernel_console_printf(__VA_ARGS__); } while (0)
+
+/* 逐报告级别的抓包日志: 默认完全关闭 (settings.conf 里 usb_dbg=1 才开)。
+ * 每按一个键就往终端插一行, 会把命令行回显和 TUI 画面搅乱, 所以不给 boot_log 管。 */
+#define usb_dbgf(...) \
+    do { if (WJZKernel_settings_live("usb_dbg", 0)) WJZKernel_console_printf(__VA_ARGS__); } while (0)
 
 /* ═══════════════════════════════════════════════════════════════
  *  PS/2 键盘驱动
@@ -301,7 +306,9 @@ static char hid_char(uint8_t usage, int shift) {
         char c = (char)('a' + (usage - 0x04));
         return shift ? (char)(c - 32) : c;
     }
-    if (usage >= 0x1E && usage <= 0x26) {
+    /* HID usage 0x1E..0x27 = 数字 1..9 和 0。上界必须写到 0x27,
+     * 少写一个就会让 "0" 键落到 switch 的 default 被丢掉。 */
+    if (usage >= 0x1E && usage <= 0x27) {
         static const char num[] = "1234567890";
         static const char sym[] = ")!@#$%^&*(";
         int i = usage - 0x1E;
@@ -346,12 +353,9 @@ static int hid_in_prev(uint8_t usage) {
 static void usb_kbd_report(const uint8_t *r, int len) {
     if (len < 3) return;
 
-    static int dbg = 0;
-    if (dbg < 6) {
-        dbg++;
-        usb_logf("[usb] 键盘报告 %d 字节, 修饰=%x, 键=%x %x\n",
-                                 len, r[0], r[2], r[3]);
-    }
+    /* 这里原本每次开机打印前 6 条按键报告, 会把终端回显搅乱(打一半命令插一行日志)。
+     * 需要抓包时把下面两行取消注释即可。 */
+    /* if (r[2] || r[3]) usb_logf("[usb] 键盘报告 %d 字节, 修饰=%x, 键=%x %x\n", len, r[0], r[2], r[3]); */
 
     uint8_t mods = r[0];
     int shift = (mods & 0x22) != 0;      /* 左右 Shift */
@@ -386,14 +390,13 @@ static void usb_kbd_report(const uint8_t *r, int len) {
 static void usb_mouse_report(const uint8_t *r, int len) {
     if (len < 3) return;
 
-    static int dbg = 0;
-    if (dbg < 4) {
-        dbg++;
-        usb_logf("[usb] 鼠标报告 %d 字节, 键=%x, dx=%d dy=%d\n",
-                                 len, r[0], (int)(int8_t)r[1], (int)(int8_t)r[2]);
-    }
+    /* 同键盘: 逐报告日志会把终端弄乱, 默认关掉。 */
+    /* usb_logf("[usb] 鼠标报告 %d 字节, 键=%x, dx=%d dy=%d\n",
+                len, r[0], (int)(int8_t)r[1], (int)(int8_t)r[2]); */
 
-    push_mouse_event((int32_t)(int8_t)r[1], (int32_t)(int8_t)r[2],
+    /* HID 鼠标的 dy 是"向下为正", 内核内部统一用 PS/2 那套"向上为正",
+     * 不取反的话指针上下会反着走。 */
+    push_mouse_event((int32_t)(int8_t)r[1], -(int32_t)(int8_t)r[2],
                      (uint32_t)(r[0] & 0x07));
 }
 
@@ -428,6 +431,17 @@ static void usb_abs_report(int idx, const uint8_t *r, int len) {
     WJZKernel_hid_abs_t a;
     if (!WJZKernel_usb_hid_abs(idx, &a)) return;
 
+    static int said;
+    if (!said) {
+        said = 1;
+        usb_dbgf("[usb] 触控映射: 逻辑 %d..%d / %d..%d, 布局 %d/%d,%d/%d, 翻转 x=%d y=%d, 绝对=%d\n",
+                                 a.x_lmin, a.x_lmax, a.y_lmin, a.y_lmax,
+                                 a.x_off, a.x_size, a.y_off, a.y_size,
+                                 WJZKernel_settings_live("touch_flip_x", 0),
+                                 WJZKernel_settings_live("touch_flip_y", 1),
+                                 WJZKernel_settings_live("touch_abs", 1));
+    }
+
     uint32_t btn = hid_bits(r, len, a.btn_off, a.btn_n);
     int32_t  x   = (int32_t)hid_bits(r, len, a.x_off, a.x_size);
     int32_t  y   = (int32_t)hid_bits(r, len, a.y_off, a.y_size);
@@ -439,23 +453,31 @@ static void usb_abs_report(int idx, const uint8_t *r, int len) {
     int32_t ax = hid_map(x, a.x_lmin, a.x_lmax, w);
     int32_t ay = hid_map(y, a.y_lmin, a.y_lmax, h);
 
+    /* 方向修正: settings.conf 里 touch_flip_x / touch_flip_y。
+     * UTM (iPad) 的 usb-tablet 上报的 Y 是"从下往上"增大的, 直接映射
+     * 就是手指往下、指针往上, 所以 Y 默认翻一次; QEMU 的 usb-tablet
+     * 是标准的左上原点, 真觉得反了在设置里把"触控上下翻转"关掉即可。 */
+    int flip_y = WJZKernel_settings_live("touch_flip_y", 1);
+    if (WJZKernel_settings_live("touch_flip_x", 0)) ax = w - ax;
+    if (flip_y)                                     ay = h - ay;
+
     static int dbg = 0;
-    if (dbg < 4 && WJZKernel_settings_boot("boot_log", 1)) {
+    if (dbg < 8) {
         dbg++;
-        usb_logf("[usb] 绝对指针报告 %d 字节: 键=%x raw=(%d,%d) -> 屏幕 (%d,%d)\n",
+        usb_dbgf("[usb] 绝对指针报告 %d 字节: 键=%x raw=(%d,%d) -> 屏幕 (%d,%d)\n",
                                  len, (unsigned)btn, (int)x, (int)y, (int)ax, (int)ay);
     }
 
     /* settings.conf: touch_abs=0 时, 绝对坐标设备按普通鼠标解释 ——
      * 用两次报告的差值发相对事件, 指针就不会"跳"到手指按下的位置。 */
-    if (!WJZKernel_settings_boot("touch_abs", 1)) {
+    if (!WJZKernel_settings_live("touch_abs", 1)) {
         static int32_t s_lx = -1, s_ly = -1;
         static uint32_t s_lb = 0;
         int32_t dx = (s_lx < 0) ? 0 : ax - s_lx;
         int32_t dy = (s_ly < 0) ? 0 : ay - s_ly;
         int moved = (dx || dy || (btn & 0x07) != s_lb);
         s_lx = ax; s_ly = ay; s_lb = btn & 0x07;
-        if (moved) push_mouse_event(dx, dy, btn & 0x07);
+        if (moved) push_mouse_event(dx, -dy, btn & 0x07);   /* 见上: 换成"向上为正" */
         return;
     }
 

@@ -20,6 +20,7 @@
 #include "cursor.h"
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define BAR_H     36
 #define MAX_TABS  4
@@ -33,6 +34,10 @@
 
 /* 单个标签的画面缓存上限: 1024x768x32 的控制台区域不到 3MB */
 #define PER_TAB   (1024u * 4u * 768u)
+
+/* 内存策略: 画面快照改成用到才向堆要 (malloc), 不占 .bss。
+ * 启动时只有 1 个标签、没有快照, 内核的静态内存因此从 21MB 降到几 MB;
+ * 每多开一个标签才会多占一份 ~3MB 的堆块 (16MB 机器上只够开 1-2 个)。 */
 
 /* 标签栏配色: 深色是默认, 明亮主题由 WJZKernel_term_apply_theme(1) 换掉 */
 static uint32_t C_BAR       = 0x1E1E24u;
@@ -50,7 +55,9 @@ typedef struct {
     int      len;                   /* 未输完的命令长度 */
     char     line[TAB_LINE];
     char     cwd[128];
-    uint8_t  screen[PER_TAB];       /* 控制台区域像素快照 */
+    uint8_t *screen;                /* 控制台区域的压缩快照 (按需 malloc) */
+    uint32_t screen_cap;
+    uint32_t snap_len;              /* 快照压缩后的字节数, 0 = 没存成 */
 } term_tab_t;
 
 static term_tab_t g_tabs[MAX_TABS];
@@ -161,39 +168,37 @@ static void refresh_bar(void) {
 
 /* ── 画面保存 / 恢复 ─────────────────────────────────────────── */
 
-static uint32_t region_bytes(void) {
-    WJZKernel_FB *fb = WJZKernel_fb_get();
-    if (!fb || !fb->valid) return 0;
-    return (uint32_t)((uint64_t)fb->pitch * (fb->height - BAR_H));
-}
-
-static uint8_t *screen_base(void) {
-    WJZKernel_FB *fb = WJZKernel_fb_get();
-    if (!fb) return NULL;
-    return (uint8_t *)(uintptr_t)(fb->addr + (uint64_t)BAR_H * fb->pitch);
-}
-
 static void save_tab(int i) {
     term_tab_t *t = &g_tabs[i];
-    uint32_t n = region_bytes();
-    uint8_t *src = screen_base();
-    if (!t->used || !src) return;
+    if (!t->used || !WJZKernel_fb_get()) return;
 
-    if (n > PER_TAB) n = PER_TAB;
-    memcpy(t->screen, src, n);
+    if (!t->screen) {
+        t->screen = (uint8_t *)malloc(WJZKernel_snap_cap());
+        t->screen_cap = t->screen ? WJZKernel_snap_cap() : 0;
+    }
+    if (!t->screen) return;                  /* 堆不够: 这个标签先不存画面 */
+
+    int n = WJZKernel_snap_encode(t->screen, t->screen_cap, BAR_H);
+    t->snap_len = (n > 0) ? (uint32_t)n : 0;
     WJZKernel_console_get_cursor(&t->cx, &t->cy);
     WJZKernel_shell_cwd_get(t->cwd, (int)sizeof(t->cwd));
 }
 
 static void load_tab(int i) {
     term_tab_t *t = &g_tabs[i];
-    uint32_t n = region_bytes();
-    uint8_t *dst = screen_base();
-    if (!dst) return;
 
-    if (n > PER_TAB) n = PER_TAB;
-    memcpy(dst, t->screen, n);
-    WJZKernel_console_set_cursor(t->cx, t->cy);
+    if (!t->screen || !t->snap_len) {        /* 没存过: 清屏, 不要贴脏数据 */
+        WJZKernel_console_clear();
+        WJZKernel_console_set_cursor(0, 0);
+        WJZKernel_shell_set_cwd(t->cwd);
+        return;
+    }
+    if (WJZKernel_snap_decode(t->screen, t->snap_len, BAR_H) != 0) {
+        WJZKernel_console_clear();
+        WJZKernel_console_set_cursor(0, 0);
+    } else {
+        WJZKernel_console_set_cursor(t->cx, t->cy);
+    }
     WJZKernel_shell_set_cwd(t->cwd);
 }
 
@@ -221,6 +226,9 @@ static void create_tab(void) {
     t->cy = 0;
     t->len = 0;
     t->line[0] = '\0';
+    t->screen = NULL;
+    t->screen_cap = 0;
+    t->snap_len = 0;
     strcpy(t->cwd, "/");
 
     g_active = idx;
@@ -280,6 +288,9 @@ void WJZKernel_term_init(void) {
     t->cy = 0;
     t->len = 0;
     t->line[0] = '\0';
+    t->screen = NULL;
+    t->screen_cap = 0;
+    t->snap_len = 0;
     strcpy(t->cwd, "/");
 
     draw_bar();

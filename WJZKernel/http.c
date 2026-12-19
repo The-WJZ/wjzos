@@ -140,7 +140,8 @@ static int chunked_decode(char *body, int len) {
         while (in < len && body[in] != '\n') in++;
         in++;
         if (size == 0) break;
-        if (in + size > len) size = len - in;
+        if (in < 0 || in >= len) break;              /* 块头后面啥也没有 */
+        if (size > len - in) size = len - in;
         if (in != out) memmove(body + out, body + in, (size_t)size);
         out += size;
         in += size;
@@ -316,4 +317,183 @@ int WJZKernel_http_get(const char *url, char *out, int out_max, int *out_len,
         return -1;
     }
     return http_once(url, out, out_max, out_len, err, err_max);
+}
+
+/* ── 流式下载 ───────────────────────────────────────────────────
+ * 大文件不进 g_raw: 头部读进 4KB, 正文按 4KB 交给 sink 落盘。
+ * 只做 http:// + Content-Length, 够自家更新服务器用。 */
+
+int WJZKernel_http_download(const char *url, const WJZKernel_http_sink_t *sink,
+                            int *out_len, char *err, int err_max) {
+    if (out_len) *out_len = 0;
+    if (!sink || !sink->on_data) {
+        set_err(err, err_max, "下载接口没准备好");
+        return -1;
+    }
+    if (!WJZKernel_net_ready()) {
+        set_err(err, err_max, "网卡没有就绪");
+        return -1;
+    }
+
+    char host[128];
+    char path[512];
+    uint16_t port;
+    int use_tls = 0;
+    if (parse_url(url, host, sizeof(host), &port, path, sizeof(path), &use_tls) != 0) {
+        set_err(err, err_max, "网址格式不对");
+        return -1;
+    }
+    if (use_tls) {
+        set_err(err, err_max, "下载暂不支持 https");
+        return -1;
+    }
+
+    uint32_t ip;
+    if (WJZKernel_net_resolve(host, &ip, 4000) != 0) {
+        set_err(err, err_max, "域名解析失败");
+        return -1;
+    }
+    if (WJZKernel_net_tcp_connect(ip, port, 5000) != 0) {
+        set_err(err, err_max, "连接服务器失败");
+        return -1;
+    }
+
+    char req[768];
+    int rn = snprintf(req, sizeof(req),
+        "GET %s HTTP/1.0\r\n"
+        "Host: %s\r\n"
+        "User-Agent: WJZOS/0.1\r\n"
+        "Accept: application/octet-stream,*/*\r\n"
+        "Accept-Encoding: identity\r\n"
+        "Connection: close\r\n\r\n",
+        path, host);
+    if (rn <= 0 || rn >= (int)sizeof(req)) {
+        WJZKernel_net_tcp_close();
+        set_err(err, err_max, "请求太长");
+        return -1;
+    }
+    if (WJZKernel_net_tcp_send(req, rn, 5000) != 0) {
+        WJZKernel_net_tcp_close();
+        set_err(err, err_max, "发送请求失败");
+        return -1;
+    }
+
+    static char hdr[4096];
+    int hl = 0;
+    int idle = 0;
+    hdr[0] = 0;
+    for (;;) {
+        if (strstr(hdr, "\r\n\r\n")) break;
+        int space = (int)sizeof(hdr) - 1 - hl;
+        if (space <= 0) {
+            WJZKernel_net_tcp_close();
+            set_err(err, err_max, "响应头太长");
+            return -1;
+        }
+        int n = WJZKernel_net_tcp_recv(hdr + hl, space, 5000);
+        if (n > 0) {
+            hl += n;
+            hdr[hl] = 0;
+            idle = 0;
+            continue;
+        }
+        if (n == 0) {
+            idle += 5000;
+            if (idle >= 20000) {
+                WJZKernel_net_tcp_close();
+                set_err(err, err_max, "等响应头超时");
+                return -1;
+            }
+            continue;
+        }
+        WJZKernel_net_tcp_close();
+        set_err(err, err_max, "连接在响应头前断开");
+        return -1;
+    }
+
+    char *hdr_end = strstr(hdr, "\r\n\r\n");
+    int hlen = (int)(hdr_end - hdr) + 4;
+    int body_off = hlen;
+
+    int status = 0;
+    {
+        const char *sp = strchr(hdr, ' ');
+        if (sp) status = atoi(sp + 1);
+    }
+    g_last_status = status;
+    if (status != 200) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "服务器返回 HTTP %d", status);
+        WJZKernel_net_tcp_close();
+        set_err(err, err_max, msg);
+        return -1;
+    }
+    if (header_has(hdr, hlen, "Transfer-Encoding", "chunked")) {
+        WJZKernel_net_tcp_close();
+        set_err(err, err_max, "服务器用了 chunked, 下载暂不支持");
+        return -1;
+    }
+
+    int cl = header_value_int(hdr, hlen, "Content-Length");
+    if (cl <= 0) {
+        WJZKernel_net_tcp_close();
+        set_err(err, err_max, "服务器没给 Content-Length");
+        return -1;
+    }
+    if (cl > 512 * 1024 * 1024) {
+        WJZKernel_net_tcp_close();
+        set_err(err, err_max, "文件太大 (超过 512MB)");
+        return -1;
+    }
+
+    if (sink->on_start && sink->on_start(cl, sink->ud) != 0) {
+        WJZKernel_net_tcp_close();
+        set_err(err, err_max, "无法创建目标文件");
+        return -1;
+    }
+
+    int received = 0;
+    int left = hl - body_off;
+    if (left > 0) {
+        if (sink->on_data(hdr + body_off, left, sink->ud) != 0) {
+            WJZKernel_net_tcp_close();
+            set_err(err, err_max, "写入失败");
+            return -1;
+        }
+        received += left;
+    }
+
+    static char body[16384];
+    idle = 0;
+    while (received < cl) {
+        int want = cl - received;
+        if (want > (int)sizeof(body)) want = (int)sizeof(body);
+        int n = WJZKernel_net_tcp_recv(body, want, 5000);
+        if (n > 0) {
+            if (sink->on_data(body, n, sink->ud) != 0) {
+                WJZKernel_net_tcp_close();
+                set_err(err, err_max, "写入失败");
+                return -1;
+            }
+            received += n;
+            idle = 0;
+            continue;
+        }
+        if (n == 0) {
+            idle += 5000;
+            if (idle >= 30000) {
+                WJZKernel_net_tcp_close();
+                set_err(err, err_max, "下载超时");
+                return -1;
+            }
+            continue;
+        }
+        WJZKernel_net_tcp_close();
+        set_err(err, err_max, "连接中断, 文件不完整");
+        return -1;
+    }
+
+    WJZKernel_net_tcp_close();
+    if (out_len) *out_len = received;
+    return 0;
 }

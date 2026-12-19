@@ -7,6 +7,7 @@
 
 #include "WJZKernel.h"
 #include "pci.h"
+#include "string.h"     /* memset */
 
 #define PCI_CONFIG_ADDR 0xCF8
 #define PCI_CONFIG_DATA 0xCFC

@@ -249,6 +249,51 @@ void WJZKernel_fb_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     }
 }
 
+/* 把一块区域整体压暗 (num/den): 弹窗后面的页面用它, 不然白底弹窗
+ * 浮在同样亮的页面上, 分不出哪个是"当前能点的"。 */
+void WJZKernel_fb_dim(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                      uint32_t num, uint32_t den) {
+    WJZKernel_FB *fb = g_fb_ptr;
+
+    if (!fb || !fb->valid || den == 0) return;
+    if (x >= fb->width || y >= fb->height) return;
+    if (w > fb->width - x)  w = fb->width - x;
+    if (h > fb->height - y) h = fb->height - y;
+    if (w == 0 || h == 0) return;
+
+    for (uint32_t dy = 0; dy < h; dy++) {
+        volatile uint8_t *row = (volatile uint8_t *)(uintptr_t)fb->addr +
+                                (uint64_t)(y + dy) * fb->pitch;
+        for (uint32_t dx = 0; dx < w; dx++) {
+            uint32_t rgb;
+            if (fb->bpp == 32) {
+                volatile uint32_t *p = (volatile uint32_t *)(void *)row;
+                rgb = unpack_rgb(fb, p[x + dx]);
+            } else if (fb->bpp == 24) {
+                volatile uint8_t *p = row + (uint64_t)(x + dx) * 3;
+                uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                             ((uint32_t)p[2] << 16);
+                rgb = unpack_rgb(fb, v);
+            } else {
+                return;
+            }
+            uint32_t r = (((rgb >> 16) & 0xFF) * num) / den;
+            uint32_t g = (((rgb >> 8)  & 0xFF) * num) / den;
+            uint32_t b = (( rgb        & 0xFF) * num) / den;
+            uint32_t pixel = pack_rgb(fb, (r << 16) | (g << 8) | b);
+            if (fb->bpp == 32) {
+                volatile uint32_t *p = (volatile uint32_t *)(void *)row;
+                p[x + dx] = pixel;
+            } else {
+                volatile uint8_t *p = row + (uint64_t)(x + dx) * 3;
+                p[0] = (uint8_t)(pixel & 0xFF);
+                p[1] = (uint8_t)((pixel >> 8) & 0xFF);
+                p[2] = (uint8_t)((pixel >> 16) & 0xFF);
+            }
+        }
+    }
+}
+
 void WJZKernel_fb_blit_1bpp(uint32_t x, uint32_t y, const uint8_t *glyph,
                             uint32_t gw, uint32_t gh,
                             uint32_t fg, uint32_t bg) {
