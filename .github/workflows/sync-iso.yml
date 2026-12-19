@@ -1,0 +1,30 @@
+﻿name: Sync ISO to Pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download ISO release asset
+        run: |
+          set -euo pipefail
+          curl -sSL -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/octet-stream" -o wjzos.iso "https://api.github.com/repos/The-WJZ/wjzos/releases/assets/905923931"
+          ls -l wjzos.iso
+          echo "83c6284c96adc15a3a62ea9b98520da9a870a3cd9475d00bc319fe15341ca434  wjzos.iso" | sha256sum -c -
+      - name: Commit ISO
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add wjzos.iso
+          if ! git diff --cached --quiet; then
+            git commit -m "Add WJZOS 0.1.16 ISO for GitHub Pages"
+            git push
+          fi
