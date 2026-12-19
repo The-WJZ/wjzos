@@ -561,7 +561,8 @@ h3 { margin-bottom: 8px; font-size: 17px; line-height: 1.4; }
     async function startParallel(href) {
       if (current) return;
       const controller = new AbortController();
-      current = { controller, panel };
+      const my = { controller, panel };
+      current = my;
       panel.hidden = false;
       barEl.style.width = "0%";
       setStatus("正在连接下载服务器…");
@@ -618,12 +619,13 @@ h3 { margin-bottom: 8px; font-size: 17px; line-height: 1.4; }
         a.remove();
         setStatus("已生成 wjzos-0.1.16.iso，保存窗口应已弹出。");
         window.setTimeout(() => { if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; } }, 120000);
-        window.setTimeout(() => { panel.hidden = true; }, 6000);
-        current = null;
+        window.setTimeout(() => { if (!current) panel.hidden = true; }, 6000);
+        if (current === my) current = null;
       } catch (err) {
+        if (current !== my) return;
         if (controller.signal.aborted) {
           setStatus("已取消下载");
-          window.setTimeout(() => { panel.hidden = true; }, 1200);
+          window.setTimeout(() => { if (!current) panel.hidden = true; }, 1200);
           current = null;
           return;
         }
@@ -637,7 +639,11 @@ h3 { margin-bottom: 8px; font-size: 17px; line-height: 1.4; }
     links.forEach((link) => {
       link.addEventListener("click", (event) => {
         event.preventDefault();
-        if (current) current.controller.abort();
+        if (current) {
+          const old = current;
+          current = null;
+          old.controller.abort();
+        }
         startParallel(link.getAttribute("href") || "./wjzos.iso");
       });
     });
