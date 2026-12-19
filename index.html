@@ -217,14 +217,6 @@ h3 { margin-bottom: 8px; font-size: 17px; line-height: 1.4; }
 /* 单页视图路由（公网单文件版新增） */
 .view[hidden] { display: none; }
 
-/* 公网分片并行下载进度面板 */
-.dl-progress{position:fixed;right:16px;bottom:16px;z-index:9999;max-width:min(360px,calc(100vw - 32px));padding:14px 16px;border-radius:14px;background:rgba(17,24,39,.94);color:#e5e7eb;box-shadow:0 8px 24px rgba(0,0,0,.45);font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-.dl-progress[hidden]{display:none}
-.dl-progress strong{display:block;font-size:14px;margin-bottom:4px;color:#fff}
-.dl-progress .dl-bar{height:8px;border-radius:999px;background:rgba(255,255,255,.16);overflow:hidden;margin:8px 0}
-.dl-progress .dl-bar i{display:block;height:100%;width:0;background:#60a5fa;transition:width .2s}
-.dl-progress button{margin-top:6px;background:none;border:1px solid rgba(255,255,255,.35);color:#e5e7eb;border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer}
-
   </style>
 </head>
 <body>
@@ -530,124 +522,6 @@ h3 { margin-bottom: 8px; font-size: 17px; line-height: 1.4; }
 
   window.addEventListener("hashchange", renderRoute);
   renderRoute();
-
-  // 公网 ISO 下载：浏览器单连接跨海速度慢，改为 8 路 Range 分片并发 + 重试，完成后打包成 Blob 触发保存
-  (function initParallelDownload() {
-    const links = document.querySelectorAll('a.download-button, .latest-url a');
-    if (!links.length) return;
-    if (!(window.fetch && window.AbortController && window.Blob && window.URL && URL.createObjectURL)) return;
-
-    let active = null;
-    const panel = document.createElement("div");
-    panel.className = "dl-progress";
-    panel.hidden = true;
-    panel.innerHTML = '<strong>WJZOS ISO 下载</strong><div class="dl-status">准备中…</div><div class="dl-bar"><i></i></div><button type="button" class="dl-cancel">取消下载</button>';
-    document.body.appendChild(panel);
-    const statusEl = panel.querySelector(".dl-status");
-    const barEl = panel.querySelector(".dl-bar i");
-    const cancelBtn = panel.querySelector(".dl-cancel");
-    let current = null;
-
-    function setStatus(text) { statusEl.textContent = text; }
-    function displayDone(bytes, total) {
-      const pct = total ? Math.min(100, Math.round(bytes * 100 / total)) : 0;
-      barEl.style.width = pct + "%";
-      setStatus("已下载 " + (bytes / 1048576).toFixed(1) + " / " + (total / 1048576).toFixed(1) + " MB (" + pct + "%)，请保持页面打开");
-    }
-    cancelBtn.addEventListener("click", () => {
-      if (current) current.controller.abort();
-    });
-
-    async function startParallel(href) {
-      if (current) return;
-      const controller = new AbortController();
-      const my = { controller, panel };
-      current = my;
-      panel.hidden = false;
-      barEl.style.width = "0%";
-      setStatus("正在连接下载服务器…");
-      let objectUrl = null;
-      try {
-        const head = await fetch(href, { headers: { Range: "bytes=0-0" }, cache: "no-store", signal: controller.signal });
-        const contentRange = head.headers.get("Content-Range") || "";
-        const m = contentRange.match(/\/(\d+)$/);
-        const total = m ? parseInt(m[1], 10) : parseInt(head.headers.get("Content-Length") || "0", 10);
-        if (head.status !== 206 || !total) throw new Error("server does not support range: " + head.status);
-        const CHUNK = 1024 * 1024;
-        const CONCURRENCY = 8;
-        const count = Math.ceil(total / CHUNK);
-        const chunks = new Array(count);
-        let next = 0, doneBytes = 0, failed = false;
-        async function worker() {
-          while (!failed) {
-            const idx = next++;
-            if (idx >= count) return;
-            const start = idx * CHUNK;
-            const end = Math.min(total - 1, start + CHUNK - 1);
-            let ok = false;
-            for (let attempt = 0; attempt < 4 && !failed; attempt++) {
-              try {
-                const res = await fetch(href, { headers: { Range: "bytes=" + start + "-" + end }, cache: "no-store", signal: controller.signal });
-                if (res.status !== 206) throw new Error("HTTP " + res.status);
-                const buf = await res.arrayBuffer();
-                if (buf.byteLength !== end - start + 1) throw new Error("short chunk");
-                chunks[idx] = buf;
-                doneBytes += buf.byteLength;
-                displayDone(doneBytes, total);
-                ok = true;
-                break;
-              } catch (err) {
-                if (controller.signal.aborted) return;
-                await new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
-              }
-            }
-            if (!ok) { failed = true; throw new Error("chunk download failed"); }
-          }
-        }
-        displayDone(0, total);
-        await Promise.all(Array.from({ length: CONCURRENCY }, worker));
-        if (controller.signal.aborted) return;
-        setStatus("下载完成，正在生成 ISO 文件…");
-        barEl.style.width = "100%";
-        const blob = new Blob(chunks, { type: "application/octet-stream" });
-        objectUrl = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = objectUrl;
-        a.download = "wjzos-0.1.16.iso";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setStatus("已生成 wjzos-0.1.16.iso，保存窗口应已弹出。");
-        window.setTimeout(() => { if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; } }, 120000);
-        window.setTimeout(() => { if (!current) panel.hidden = true; }, 6000);
-        if (current === my) current = null;
-      } catch (err) {
-        if (current !== my) return;
-        if (controller.signal.aborted) {
-          setStatus("已取消下载");
-          window.setTimeout(() => { if (!current) panel.hidden = true; }, 1200);
-          current = null;
-          return;
-        }
-        console.warn("parallel download fallback:", err);
-        panel.hidden = true;
-        current = null;
-        window.location.href = href;
-      }
-    }
-
-    links.forEach((link) => {
-      link.addEventListener("click", (event) => {
-        event.preventDefault();
-        if (current) {
-          const old = current;
-          current = null;
-          old.controller.abort();
-        }
-        startParallel(link.getAttribute("href") || "./wjzos.iso");
-      });
-    });
-  })();
 })();
 
   </script>
