@@ -13,6 +13,12 @@
 """
 import http.server, socketserver, sys, os, json, datetime, urllib.parse, hashlib, threading, socket
 
+try:
+    import account_portal
+except Exception as _e:
+    account_portal = None
+    print("account_portal 加载失败:", _e, flush=True)
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 STORE = os.path.join(BASE, "reg-store.json")
 ACCESS_LOG = os.path.join(BASE, "reg-access.log")
@@ -173,7 +179,9 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store" if ctype.startswith("text/html") else "max-age=3600")
+        cache = "no-store" if (ctype.startswith("text/html") or ctype.startswith("application/json")
+                               or ctype.startswith("text/plain") or ctype.startswith("text/csv")) else "max-age=3600"
+        self.send_header("Cache-Control", cache)
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -250,6 +258,9 @@ class H(http.server.BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
         d = load()
         p = urllib.parse.unquote(u.path)
+
+        if account_portal and account_portal.handle_get(self, p, q):
+            return
 
         if p.startswith("/api/register"):
             dev = (q.get("device") or [""])[0] or "unknown"
@@ -345,7 +356,16 @@ class H(http.server.BaseHTTPRequestHandler):
 
         elif p in ("/", "/index.html", "/download.html", "/docs.html", "/style.css", "/main.js"):
             name = "index.html" if p == "/" else p.lstrip("/")
-            self._send_file(os.path.join(SITE, name))
+            fn = os.path.join(SITE, name)
+            if account_portal and name.endswith(".html"):
+                try:
+                    with open(fn, "r", encoding="utf-8") as f:
+                        html = account_portal.inject_local_nav(f.read())
+                    self._reply(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                except OSError:
+                    pass
+            self._send_file(fn)
 
         else:
             # site/ 下的其他静态资源
@@ -360,6 +380,10 @@ class H(http.server.BaseHTTPRequestHandler):
         access("POST %s from=%s" % (self.path[:200], self.client_address[0]))
         n = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(n) if n else b"{}"
+        u = urllib.parse.urlparse(self.path)
+        p = urllib.parse.unquote(u.path)
+        if account_portal and account_portal.handle_post(self, p, raw):
+            return
         try:
             body = json.loads(raw.decode() or "{}")
         except Exception:

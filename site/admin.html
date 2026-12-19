@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0B0E14">
+  <title>账号管理后台 — WJZOS</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="portal.css">
+  <script src="main.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="index.html" aria-label="WJZOS 首页"><span class="brand-mark">W</span><span>WJZOS</span><span class="version-tag">0.1.16</span></a>
+      <nav class="main-nav" aria-label="主导航">
+        <a href="index.html">官网</a>
+        <a href="register.html">注册帐号</a>
+        <a href="account.html">我的账号</a>
+        <a href="admin.html" aria-current="page">管理</a>
+      </nav>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="切换浅色或深色主题"><span aria-hidden="true">◐</span> <span class="theme-label">切换主题</span></button>
+    </div>
+  </header>
+
+  <main class="container portal-wrap">
+    <div class="portal-head">
+      <div>
+        <p class="eyebrow">ADMIN / LAN ONLY</p>
+        <h1>账号管理后台</h1>
+        <p>仅同一局域网可访问 · 管理账号资料、密码、状态、发信邮箱与临时邮箱拦截名单</p>
+      </div>
+      <div class="page-links"><span class="badge ok">仅局域网</span><a href="index.html">← 返回官网</a></div>
+    </div>
+
+    <div id="msg" class="msg" hidden></div>
+
+    <section id="login-view" class="portal-card" hidden>
+      <h2>管理员登录</h2>
+      <p class="lead">输入管理员密码后进入后台。初始密码见交付说明，登录后请尽快在「设置」里修改。</p>
+      <form id="admin-login-form" class="portal-form" autocomplete="off">
+        <div class="form-row">
+          <label for="admin-password">管理员密码</label>
+          <input class="input" id="admin-password" type="password" required autocomplete="current-password" placeholder="输入管理员密码">
+        </div>
+        <div class="portal-actions">
+          <button class="button button-primary" id="admin-login-btn" type="submit">登录后台</button>
+        </div>
+      </form>
+    </section>
+
+    <div id="admin-view" hidden>
+      <div class="admin-topbar">
+        <div><h1>WJZOS 账号管理</h1></div>
+        <div class="portal-actions">
+          <button class="button button-secondary" id="refresh-btn" type="button">刷新数据</button>
+          <button class="button button-secondary" id="admin-logout-btn" type="button">退出后台</button>
+        </div>
+      </div>
+
+      <div id="default-pw-warn" class="warn-bar" hidden>当前仍在使用初始管理员密码，请到「设置」标签页修改管理员密码。</div>
+
+      <div class="stat-grid">
+        <div class="stat-card"><span>账号总数</span><strong id="st-total">0</strong></div>
+        <div class="stat-card"><span>已验证邮箱</span><strong id="st-verified">0</strong></div>
+        <div class="stat-card"><span>已停用</span><strong id="st-disabled">0</strong></div>
+        <div class="stat-card"><span>今日注册</span><strong id="st-today">0</strong></div>
+      </div>
+
+      <div class="portal-tabs" role="tablist" aria-label="后台功能">
+        <button class="portal-tab is-active" type="button" data-atab="accounts" role="tab">账号管理</button>
+        <button class="portal-tab" type="button" data-atab="senders" role="tab">发信邮箱</button>
+        <button class="portal-tab" type="button" data-atab="outbox" role="tab">本地收件箱</button>
+        <button class="portal-tab" type="button" data-atab="blocklist" role="tab">临时邮箱拦截</button>
+        <button class="portal-tab" type="button" data-atab="audit" role="tab">操作日志</button>
+        <button class="portal-tab" type="button" data-atab="settings" role="tab">设置</button>
+      </div>
+
+      <!-- 账号管理 -->
+      <section class="admin-panel" data-apanel="accounts">
+        <p class="section-note">可以修改用户名和邮箱、重置密码、封禁 / 解封、切换邮箱验证状态、强制下线、注销账号，也可以直接新增账号或导出 CSV。密码只保存加盐哈希，后台不能查看原密码，只能重置。</p>
+        <div class="panel-toolbar">
+          <input class="input" id="acc-search" placeholder="搜索用户名或邮箱…" autocomplete="off">
+          <button class="button button-secondary" id="acc-search-btn" type="button">搜索</button>
+          <span class="spacer"></span>
+          <button class="button button-primary" id="acc-add-btn" type="button">新增账号</button>
+          <button class="button button-secondary" id="acc-export-btn" type="button">导出 CSV</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead><tr><th>用户名</th><th>邮箱</th><th>状态</th><th>邮箱验证</th><th>注册时间</th><th>最近登录</th><th>操作</th></tr></thead>
+            <tbody id="acc-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 发信邮箱 -->
+      <section class="admin-panel" id="senders-panel" data-apanel="senders" hidden>
+        <p class="section-note">未启用任何 SMTP 邮箱时，验证码由下面 3 个本地临时邮箱接收（写入「本地收件箱」，注册页也会显示测试验证码）。添加并启用真实 SMTP 邮箱后，系统会按今日发信量最少优先自动轮换真实发信，不再使用本地临时邮箱。</p>
+        <h3 class="section-sub">本地临时邮箱（内置 3 个）</h3>
+        <div class="table-wrap">
+          <table class="data compact">
+            <thead><tr><th>名称</th><th>发件邮箱</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="local-senders-tbody"></tbody>
+          </table>
+        </div>
+
+        <h3 class="section-sub">SMTP 发信邮箱（真实外发）</h3>
+        <div class="table-wrap">
+          <table class="data compact">
+            <thead><tr><th>名称</th><th>发件邮箱</th><th>SMTP 服务器</th><th>今日发信</th><th>状态 / 最近错误</th><th>操作</th></tr></thead>
+            <tbody id="smtp-senders-tbody"></tbody>
+          </table>
+        </div>
+
+        <section class="portal-card" style="margin-top:20px">
+          <h3 id="sender-form-title">添加 SMTP 发信邮箱</h3>
+          <p class="section-note">示例：QQ 邮箱 SMTP 主机 <code>smtp.qq.com</code>、端口 <code>465</code>、加密 <code>SSL</code>，用户名填完整邮箱地址，密码填邮箱设置里生成的「SMTP 授权码」（不是登录密码）。163 邮箱可用 <code>smtp.163.com</code> / <code>465</code> / <code>SSL</code>。</p>
+          <form id="sender-form" class="portal-form" autocomplete="off">
+            <input type="hidden" id="sender-edit-id" value="">
+            <div class="form-row two">
+              <div class="form-row"><label for="s-name">名称</label><input class="input" id="s-name" maxlength="40" placeholder="例如：QQ 临时邮箱 1"></div>
+              <div class="form-row"><label for="s-email">发件邮箱</label><input class="input" id="s-email" type="email" placeholder="name@qq.com"></div>
+            </div>
+            <div class="form-row two">
+              <div class="form-row"><label for="s-host">SMTP 主机</label><input class="input" id="s-host" placeholder="smtp.qq.com"></div>
+              <div class="form-row"><label for="s-port">端口</label><input class="input" id="s-port" type="number" min="1" max="65535" value="465"></div>
+            </div>
+            <div class="form-row two">
+              <div class="form-row"><label for="s-security">加密方式</label><select class="select" id="s-security"><option value="ssl">SSL</option><option value="starttls">STARTTLS</option><option value="none">无加密</option></select></div>
+              <div class="form-row"><label for="s-daily">每日发信上限</label><input class="input" id="s-daily" type="number" min="1" max="10000" value="100"></div>
+            </div>
+            <div class="form-row two">
+              <div class="form-row"><label for="s-username">SMTP 用户名</label><input class="input" id="s-username" placeholder="通常就是发件邮箱"></div>
+              <div class="form-row"><label for="s-password" id="s-password-label">SMTP 授权码 / 密码</label><input class="input" id="s-password" type="password" autocomplete="new-password" placeholder="邮箱 SMTP 授权码"></div>
+            </div>
+            <div class="portal-actions">
+              <button class="button button-primary" id="sender-save-btn" type="submit">添加发信邮箱</button>
+              <button class="button button-secondary" id="sender-cancel-btn" type="button" hidden>取消编辑</button>
+            </div>
+          </form>
+        </section>
+      </section>
+
+      <!-- 本地收件箱 -->
+      <section class="admin-panel" data-apanel="outbox" hidden>
+        <div class="panel-toolbar">
+          <p class="section-note" style="margin:0;flex:1 1 240px">本地临时邮箱模式下的验证码邮件会收在这里；已配置真实 SMTP 时这里记录发信记录（验证码不回显）。</p>
+          <button class="button button-secondary" id="outbox-refresh-btn" type="button">刷新收件箱</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead><tr><th>时间</th><th>收件邮箱</th><th>发件邮箱</th><th>验证码</th><th>方式</th><th>状态</th></tr></thead>
+            <tbody id="outbox-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 拦截名单 -->
+      <section class="admin-panel" data-apanel="blocklist" hidden>
+        <p class="section-note">注册时会校验邮箱域名。下面列出内置拦截的常见临时邮箱域名（含子域名）；你也可以追加自定义域名，保存后立即生效。</p>
+        <form id="block-form" class="panel-toolbar" autocomplete="off">
+          <input class="input" id="block-domain" placeholder="输入要拦截的域名，例如 temp-mail.xyz" maxlength="120">
+          <button class="button button-primary" type="submit">添加拦截域名</button>
+        </form>
+        <h3 class="section-sub">自定义拦截域名</h3>
+        <div id="custom-tags" class="tag-list"></div>
+        <details style="margin-top:16px">
+          <summary class="section-sub" style="cursor:pointer;margin:0">查看内置拦截域名（<span id="default-domain-count">0</span> 个）</summary>
+          <div id="default-tags" class="tag-list"></div>
+        </details>
+      </section>
+
+      <!-- 操作日志 -->
+      <section class="admin-panel" data-apanel="audit" hidden>
+        <div class="table-wrap">
+          <table class="data">
+            <thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>详情</th></tr></thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 设置 -->
+      <section class="admin-panel" data-apanel="settings" hidden>
+        <section class="portal-card">
+          <h2>修改管理员密码</h2>
+          <p class="lead">初始密码是公开的交付默认值，建议立即改成只有你知道的密码。修改后所有后台会话下线，需要用新密码重新登录。</p>
+          <form id="admin-pw-form" class="portal-form" autocomplete="off">
+            <div class="form-row"><label for="ap-old">原管理员密码</label><input class="input" id="ap-old" type="password" required autocomplete="current-password"></div>
+            <div class="form-row two">
+              <div class="form-row"><label for="ap-new">新管理员密码</label><input class="input" id="ap-new" type="password" required autocomplete="new-password" placeholder="至少 8 位，含字母和数字"></div>
+              <div class="form-row"><label for="ap-new2">确认新密码</label><input class="input" id="ap-new2" type="password" required autocomplete="new-password"></div>
+            </div>
+            <div class="portal-actions"><button class="button button-primary" id="ap-save-btn" type="submit">修改管理员密码</button></div>
+          </form>
+        </section>
+      </section>
+    </div>
+  </main>
+
+  <!-- 账号操作弹窗 -->
+  <div class="modal-backdrop" id="acc-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h2 id="modal-title">新增账号</h2>
+      <p class="lead" id="modal-lead"></p>
+      <div id="modal-msg" class="msg" hidden></div>
+      <form id="acc-modal-form" class="portal-form" autocomplete="off">
+        <input type="hidden" id="modal-account-id">
+        <div class="form-row" id="modal-username-row"><label for="modal-username">用户名</label><input class="input" id="modal-username" maxlength="20"></div>
+        <div class="form-row" id="modal-email-row"><label for="modal-email">邮箱</label><input class="input" id="modal-email" type="email" maxlength="254"></div>
+        <div class="form-row" id="modal-password-row"><label for="modal-password" id="modal-password-label">密码</label><input class="input" id="modal-password" type="password" autocomplete="new-password" placeholder="至少 8 位，含字母和数字"></div>
+        <p class="form-hint" id="modal-hint"></p>
+        <div class="portal-actions">
+          <button class="button button-primary" id="modal-save-btn" type="submit">保存</button>
+          <button class="button button-secondary" id="modal-cancel-btn" type="button">取消</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <footer class="portal-footer">WJZOS Account Admin · 仅局域网访问 · MIT License</footer>
+
+  <script>
+  (() => {
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const msg = $("msg"), loginView = $("login-view"), adminView = $("admin-view");
+    let overview = null;
+    let searchQuery = "";
+    let senderEditingId = "";
+    let modalMode = "add", modalAccountId = "";
+
+    const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    const fmtTime = (s) => (s ? String(s).replace("T", " ") : "—");
+
+    function showTop(text, kind) {
+      msg.hidden = !text;
+      msg.className = "msg" + (kind ? " " + kind : "");
+      msg.textContent = text || "";
+    }
+    function clearTop() { msg.hidden = true; msg.textContent = ""; }
+    function showModalMsg(text, kind) {
+      const m = $("modal-msg");
+      m.hidden = !text;
+      m.className = "msg" + (kind ? " " + kind : "");
+      m.textContent = text || "";
+    }
+
+    async function api(path, data) {
+      const res = await fetch(path, {
+        method: data !== undefined ? "POST" : "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: data !== undefined ? { "Content-Type": "application/json" } : {},
+        body: data !== undefined ? JSON.stringify(data) : undefined
+      });
+      let j = null;
+      try { j = await res.json(); } catch (_) {}
+      if (!res.ok || !j || !j.ok) {
+        const err = new Error((j && j.error) || ("请求失败（" + res.status + "）"));
+        err.status = res.status;
+        throw err;
+      }
+      return j;
+    }
+
+    function showLogin(text, kind) {
+      adminView.hidden = true;
+      loginView.hidden = false;
+      if (text) showTop(text, kind);
+    }
+    function showAdmin() {
+      loginView.hidden = true;
+      adminView.hidden = false;
+    }
+
+    async function loadOverview() {
+      try {
+        const res = await fetch("/api/admin/overview", { credentials: "same-origin", cache: "no-store" });
+        if (res.status === 401) { showLogin(); return; }
+        let j = null;
+        try { j = await res.json(); } catch (_) {}
+        if (!res.ok || !j || !j.ok) throw new Error((j && j.error) || "加载失败");
+        overview = j;
+        showAdmin();
+        renderAll();
+      } catch (e) {
+        showLogin(e.message || "加载失败", "err");
+      }
+    }
+
+    function renderAll() {
+      if (!overview) return;
+      $("default-pw-warn").hidden = !overview.admin_uses_default_password;
+      $("st-total").textContent = overview.stats.total;
+      $("st-verified").textContent = overview.stats.verified;
+      $("st-disabled").textContent = overview.stats.disabled;
+      $("st-today").textContent = overview.stats.today_registered;
+      renderAccounts();
+      renderSenders();
+      renderOutbox();
+      renderBlocklist();
+      renderAudit();
+    }
+
+    // ---------------- 账号管理 ----------------
+    function findAccount(id) { return (overview.accounts || []).find((a) => a.id === id); }
+    function renderAccounts() {
+      const q = searchQuery.trim().toLowerCase();
+      const list = (overview.accounts || []).filter((a) =>
+        !q || a.username.toLowerCase().includes(q) || a.email.toLowerCase().includes(q));
+      const tb = $("acc-tbody");
+      if (!list.length) {
+        tb.innerHTML = '<tr><td colspan="7" class="empty-row">' + (q ? "没有匹配的账号" : "还没有账号，点「新增账号」或让用户从注册页注册") + "</td></tr>";
+        return;
+      }
+      tb.innerHTML = list.map((a) => {
+        const active = a.status === "active";
+        return '<tr>' +
+          '<td><strong>' + esc(a.username) + '</strong></td>' +
+          '<td>' + esc(a.email) + '</td>' +
+          '<td><span class="badge ' + (active ? "ok" : "danger") + '">' + (active ? "正常" : "已停用") + '</span></td>' +
+          '<td><span class="badge ' + (a.verified ? "ok" : "warn") + '">' + (a.verified ? "已验证" : "未验证") + '</span></td>' +
+          '<td class="mono small">' + esc(fmtTime(a.created_at)) + '</td>' +
+          '<td class="mono small">' + esc(fmtTime(a.last_login)) + '</td>' +
+          '<td class="actions">' +
+            '<button class="mini-btn primary" data-aact="edit" data-id="' + esc(a.id) + '">编辑</button>' +
+            '<button class="mini-btn" data-aact="reset" data-id="' + esc(a.id) + '">重置密码</button>' +
+            '<button class="mini-btn" data-aact="toggle-status" data-id="' + esc(a.id) + '">' + (active ? "封禁" : "解封") + '</button>' +
+            '<button class="mini-btn" data-aact="toggle-verified" data-id="' + esc(a.id) + '">' + (a.verified ? "取消验证" : "标记已验证") + '</button>' +
+            '<button class="mini-btn" data-aact="revoke" data-id="' + esc(a.id) + '">强制下线</button>' +
+            '<button class="mini-btn danger" data-aact="delete" data-id="' + esc(a.id) + '">注销账号</button>' +
+          '</td></tr>';
+      }).join("");
+    }
+
+    $("acc-search-btn").addEventListener("click", () => { searchQuery = $("acc-search").value; renderAccounts(); });
+    $("acc-search").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); searchQuery = $("acc-search").value; renderAccounts(); } });
+    $("acc-add-btn").addEventListener("click", () => openAccountModal("add", null));
+    $("acc-export-btn").addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/admin/export", { credentials: "same-origin" });
+        if (!res.ok) throw new Error("导出失败（" + res.status + "）");
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url; a.download = "wjzos-accounts.csv";
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        showTop("已导出账号 CSV", "ok");
+      } catch (e) { showTop(e.message || "导出失败", "err"); }
+    });
+
+    $("acc-tbody").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-aact]");
+      if (!btn) return;
+      const act = btn.dataset.aact, id = btn.dataset.id;
+      const a = findAccount(id);
+      if (!a) return;
+      try {
+        if (act === "edit") { openAccountModal("edit", a); return; }
+        if (act === "reset") { openAccountModal("reset", a); return; }
+        if (act === "toggle-status") {
+          const next = a.status === "active" ? "disabled" : "active";
+          if (next === "disabled" && !confirm("确定封禁账号 " + a.username + "？该账号会被强制下线。")) return;
+          await api("/api/admin/account", { action: "set_status", id, status: next });
+          showTop(next === "disabled" ? "已封禁 " + a.username : "已解封 " + a.username, "ok");
+        } else if (act === "toggle-verified") {
+          await api("/api/admin/account", { action: "set_verified", id, verified: !a.verified });
+          showTop("已更新邮箱验证状态", "ok");
+        } else if (act === "revoke") {
+          if (!confirm("确定强制下线 " + a.username + " 的所有登录会话？")) return;
+          await api("/api/admin/account", { action: "revoke_sessions", id });
+          showTop("已强制下线 " + a.username, "ok");
+        } else if (act === "delete") {
+          if (!confirm("确定注销账号 " + a.username + "（" + a.email + "）？此操作不可恢复。")) return;
+          await api("/api/admin/account", { action: "delete", id });
+          showTop("已注销账号 " + a.username, "ok");
+        }
+        await loadOverview();
+      } catch (err) { showTop(err.message || "操作失败", "err"); }
+    });
+
+    function openAccountModal(mode, acct) {
+      modalMode = mode; modalAccountId = acct ? acct.id : "";
+      showModalMsg("");
+      $("modal-account-id").value = modalAccountId;
+      $("modal-password").value = "";
+      $("modal-username").value = acct ? acct.username : "";
+      $("modal-email").value = acct ? acct.email : "";
+      const showUser = mode !== "reset", showEmail = mode !== "reset", showPw = mode !== "edit";
+      $("modal-username-row").hidden = !showUser;
+      $("modal-email-row").hidden = !showEmail;
+      $("modal-password-row").hidden = !showPw;
+      if (mode === "add") {
+        $("modal-title").textContent = "新增账号";
+        $("modal-lead").textContent = "直接创建一个已验证账号，无需邮箱验证码。";
+        $("modal-save-btn").textContent = "创建账号";
+        $("modal-password-label").textContent = "初始密码";
+        $("modal-hint").textContent = "用户名 2-20 位；密码至少 8 位且同时包含字母和数字；邮箱不能是临时邮箱。";
+      } else if (mode === "edit") {
+        $("modal-title").textContent = "编辑账号资料";
+        $("modal-lead").textContent = "修改 " + acct.username + " 的用户名和邮箱。";
+        $("modal-save-btn").textContent = "保存修改";
+        $("modal-hint").textContent = "邮箱仍会经过临时邮箱域名检查。";
+      } else {
+        $("modal-title").textContent = "重置密码";
+        $("modal-lead").textContent = "为 " + acct.username + " 设置新密码，保存后该账号的所有登录会话会下线。";
+        $("modal-save-btn").textContent = "重置密码";
+        $("modal-password-label").textContent = "新密码";
+        $("modal-hint").textContent = "后台不能查看原密码；新密码至少 8 位且同时包含字母和数字。";
+      }
+      $("acc-modal").hidden = false;
+      setTimeout(() => {
+        const focusEl = showUser ? $("modal-username") : $("modal-password");
+        if (focusEl) focusEl.focus();
+      }, 30);
+    }
+    function closeAccountModal() { $("acc-modal").hidden = true; }
+    $("modal-cancel-btn").addEventListener("click", closeAccountModal);
+    $("acc-modal").addEventListener("click", (e) => { if (e.target === $("acc-modal")) closeAccountModal(); });
+    $("acc-modal-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showModalMsg("");
+      const payload = { action: modalMode === "add" ? "create" : (modalMode === "edit" ? "update" : "reset_password") };
+      if (modalMode !== "add") payload.id = modalAccountId;
+      if (modalMode !== "reset") { payload.username = $("modal-username").value.trim(); payload.email = $("modal-email").value.trim(); }
+      if (modalMode === "add") payload.password = $("modal-password").value;
+      if (modalMode === "reset") payload.new_password = $("modal-password").value;
+      const btn = $("modal-save-btn");
+      btn.disabled = true;
+      try {
+        await api("/api/admin/account", payload);
+        closeAccountModal();
+        showTop(modalMode === "add" ? "已创建账号" : (modalMode === "edit" ? "已保存资料" : "已重置密码"), "ok");
+        await loadOverview();
+      } catch (err) {
+        showModalMsg(err.message || "操作失败", "err");
+      } finally { btn.disabled = false; }
+    });
+
+    // ---------------- 发信邮箱 ----------------
+    function renderSenders() {
+      const locals = overview.local_senders || [], smtps = overview.smtp_senders || [];
+      $("local-senders-tbody").innerHTML = locals.length ? locals.map((s) =>
+        '<tr>' +
+          '<td>' + esc(s.name) + '</td><td>' + esc(s.email) + '</td>' +
+          '<td><span class="badge ' + (s.active ? "ok" : "muted") + '">' + (s.active ? "启用" : "停用") + '</span></td>' +
+          '<td class="actions">' +
+            '<button class="mini-btn" data-sact="test" data-sid="' + esc(s.id) + '">测试</button>' +
+            '<button class="mini-btn" data-sact="toggle" data-sid="' + esc(s.id) + '">' + (s.active ? "停用" : "启用") + '</button>' +
+          '</td></tr>'
+      ).join("") : '<tr><td colspan="4" class="empty-row">没有本地临时邮箱</td></tr>';
+
+      $("smtp-senders-tbody").innerHTML = smtps.length ? smtps.map((s) =>
+        '<tr>' +
+          '<td>' + esc(s.name || "—") + '</td>' +
+          '<td>' + esc(s.email) + '</td>' +
+          '<td class="mono small">' + esc(s.host) + ':' + esc(s.port) + '<br>' + esc((s.security || "").toUpperCase()) + '</td>' +
+          '<td class="mono">' + esc(s.sent_today || 0) + ' / ' + esc(s.daily_limit || 100) + '</td>' +
+          '<td><span class="badge ' + (s.active ? "ok" : "muted") + '">' + (s.active ? "启用" : "停用") + '</span>' +
+            (s.last_error ? '<div class="small" style="color:#f08c8c;margin-top:4px">' + esc(s.last_error) + '</div>' : '') + '</td>' +
+          '<td class="actions">' +
+            '<button class="mini-btn primary" data-sact="edit" data-sid="' + esc(s.id) + '">编辑</button>' +
+            '<button class="mini-btn" data-sact="test" data-sid="' + esc(s.id) + '">测试</button>' +
+            '<button class="mini-btn" data-sact="reset_quota" data-sid="' + esc(s.id) + '">重置额度</button>' +
+            '<button class="mini-btn" data-sact="toggle" data-sid="' + esc(s.id) + '">' + (s.active ? "停用" : "启用") + '</button>' +
+            '<button class="mini-btn danger" data-sact="delete" data-sid="' + esc(s.id) + '">删除</button>' +
+          '</td></tr>'
+      ).join("") : '<tr><td colspan="6" class="empty-row">还没有添加 SMTP 发信邮箱，当前使用本地临时邮箱模式</td></tr>';
+    }
+
+    function resetSenderForm() {
+      senderEditingId = "";
+      $("sender-edit-id").value = "";
+      $("sender-form").reset();
+      $("s-port").value = "465"; $("s-daily").value = "100"; $("s-security").value = "ssl";
+      $("sender-form-title").textContent = "添加 SMTP 发信邮箱";
+      $("sender-save-btn").textContent = "添加发信邮箱";
+      $("sender-cancel-btn").hidden = true;
+      $("s-password").placeholder = "邮箱 SMTP 授权码";
+    }
+    function fillSenderForm(s) {
+      senderEditingId = s.id;
+      $("sender-edit-id").value = s.id;
+      $("s-name").value = s.name || "";
+      $("s-email").value = s.email || "";
+      $("s-host").value = s.host || "";
+      $("s-port").value = s.port || 465;
+      $("s-security").value = s.security || "ssl";
+      $("s-daily").value = s.daily_limit || 100;
+      $("s-username").value = s.username || "";
+      $("s-password").value = "";
+      $("s-password").placeholder = "留空则不修改原授权码";
+      $("sender-form-title").textContent = "编辑 SMTP 发信邮箱";
+      $("sender-save-btn").textContent = "保存修改";
+      $("sender-cancel-btn").hidden = false;
+      $("senders-panel").querySelector("#sender-form").scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    $("sender-cancel-btn").addEventListener("click", resetSenderForm);
+
+    $("sender-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const payload = {
+        action: senderEditingId ? "update" : "add",
+        name: $("s-name").value.trim(),
+        email: $("s-email").value.trim(),
+        host: $("s-host").value.trim(),
+        port: Number($("s-port").value || 465),
+        security: $("s-security").value,
+        username: $("s-username").value.trim() || $("s-email").value.trim(),
+        password: $("s-password").value,
+        daily_limit: Number($("s-daily").value || 100)
+      };
+      if (senderEditingId) payload.id = senderEditingId;
+      if (!senderEditingId && !payload.password) { showTop("请填写 SMTP 授权码 / 密码", "err"); return; }
+      const wasEditing = !!senderEditingId;
+      const btn = $("sender-save-btn"); btn.disabled = true;
+      try {
+        await api("/api/admin/sender", payload);
+        resetSenderForm();
+        showTop(wasEditing ? "已保存发信邮箱" : "已添加发信邮箱", "ok");
+        await loadOverview();
+      } catch (err) { showTop(err.message || "保存失败", "err"); }
+      finally { btn.disabled = false; }
+    });
+
+    $("senders-panel").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-sact]");
+      if (!btn) return;
+      const act = btn.dataset.sact, id = btn.dataset.sid;
+      let oldText = btn.textContent;
+      try {
+        if (act === "edit") {
+          const s = (overview.smtp_senders || []).find((x) => x.id === id);
+          if (s) fillSenderForm(s);
+          return;
+        }
+        if (act === "delete" && !confirm("确定删除这个 SMTP 发信邮箱？")) return;
+        btn.disabled = true;
+        oldText = btn.textContent;
+        if (act === "test") btn.textContent = "测试中…";
+        await api("/api/admin/sender", { action: act, id });
+        showTop(act === "test" ? "测试完成，请查看本地收件箱或发件邮箱" : "操作成功", "ok");
+        await loadOverview();
+      } catch (err) {
+        showTop(err.message || "操作失败", "err");
+        btn.disabled = false; btn.textContent = oldText;
+      }
+    });
+
+    // ---------------- 本地收件箱 / 日志 ----------------
+    function renderOutbox() {
+      const list = overview.outbox || [];
+      const map = { captured: "本地收件箱", sent: "已发送", test: "测试", "test-sent": "测试已发送" };
+      $("outbox-tbody").innerHTML = list.length ? list.map((m) =>
+        '<tr>' +
+          '<td class="mono small">' + esc(fmtTime(m.created_at)) + '</td>' +
+          '<td>' + esc(m.to) + '</td>' +
+          '<td>' + esc(m.from) + '<div class="small muted">' + esc(m.sender_name || "") + '</div></td>' +
+          '<td class="mono"><strong>' + esc(m.code || "—") + '</strong></td>' +
+          '<td><span class="badge ' + (m.mode === "local" ? "warn" : "ok") + '">' + (m.mode === "local" ? "本地" : "SMTP") + '</span></td>' +
+          '<td>' + esc(map[m.status] || m.status || "") + '</td>' +
+        '</tr>'
+      ).join("") : '<tr><td colspan="6" class="empty-row">还没有发信记录</td></tr>';
+    }
+    $("outbox-refresh-btn").addEventListener("click", loadOverview);
+
+    function renderAudit() {
+      const list = overview.audit || [];
+      $("audit-tbody").innerHTML = list.length ? list.map((a) =>
+        '<tr><td class="mono small">' + esc(fmtTime(a.at)) + '</td><td>' + esc(a.actor) + '</td><td class="mono small">' + esc(a.action) + '</td><td>' + esc(a.detail) + '</td></tr>'
+      ).join("") : '<tr><td colspan="4" class="empty-row">还没有操作日志</td></tr>';
+    }
+
+    // ---------------- 拦截名单 ----------------
+    function renderBlocklist() {
+      const b = overview.blocklist || { custom: [], defaults: [] };
+      $("custom-tags").innerHTML = (b.custom || []).length
+        ? b.custom.map((d) => '<span class="tag">' + esc(d) + '<button type="button" data-remove-domain="' + esc(d) + '" title="移除">×</button></span>').join("")
+        : '<span class="muted small">暂无自定义域名（内置名单仍然生效）</span>';
+      $("default-domain-count").textContent = (b.defaults || []).length;
+      $("default-tags").innerHTML = (b.defaults || []).map((d) => '<span class="tag">' + esc(d) + '</span>').join("");
+    }
+    $("block-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const domain = $("block-domain").value.trim();
+      if (!domain) return;
+      try {
+        await api("/api/admin/blocklist", { action: "add", domain });
+        $("block-domain").value = "";
+        showTop("已添加拦截域名：" + domain, "ok");
+        await loadOverview();
+      } catch (err) { showTop(err.message || "添加失败", "err"); }
+    });
+    $("custom-tags").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-remove-domain]");
+      if (!btn) return;
+      const domain = btn.dataset.removeDomain;
+      if (!confirm("移除自定义拦截域名 " + domain + "？")) return;
+      try {
+        await api("/api/admin/blocklist", { action: "remove", domain });
+        showTop("已移除拦截域名：" + domain, "ok");
+        await loadOverview();
+      } catch (err) { showTop(err.message || "移除失败", "err"); }
+    });
+
+    // ---------------- 标签页 / 登录 / 设置 ----------------
+    document.querySelectorAll("[data-atab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const name = btn.dataset.atab;
+        document.querySelectorAll("[data-atab]").forEach((b) => b.classList.toggle("is-active", b === btn));
+        document.querySelectorAll("[data-apanel]").forEach((p) => { p.hidden = p.dataset.apanel !== name; });
+      });
+    });
+    $("refresh-btn").addEventListener("click", () => { clearTop(); loadOverview(); });
+    $("admin-logout-btn").addEventListener("click", async () => {
+      try { await api("/api/admin/logout", {}); } catch (_) {}
+      overview = null;
+      showLogin("已退出管理后台", "ok");
+    });
+    $("admin-login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearTop();
+      const btn = $("admin-login-btn"); btn.disabled = true; btn.textContent = "登录中…";
+      try {
+        await api("/api/admin/login", { password: $("admin-password").value });
+        $("admin-password").value = "";
+        await loadOverview();
+      } catch (err) {
+        showTop(err.message || "登录失败", "err");
+      } finally { btn.disabled = false; btn.textContent = "登录后台"; }
+    });
+    $("admin-pw-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearTop();
+      if ($("ap-new").value !== $("ap-new2").value) { showTop("两次输入的新密码不一致", "err"); return; }
+      const btn = $("ap-save-btn"); btn.disabled = true;
+      try {
+        await api("/api/admin/password", { old_password: $("ap-old").value, new_password: $("ap-new").value });
+        $("ap-old").value = ""; $("ap-new").value = ""; $("ap-new2").value = "";
+        overview = null;
+        showLogin("管理员密码已修改，请用新密码重新登录", "ok");
+      } catch (err) { showTop(err.message || "修改失败", "err"); }
+      finally { btn.disabled = false; }
+    });
+
+    loadOverview();
+  })();
+  </script>
+</body>
+</html>

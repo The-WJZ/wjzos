@@ -72,3 +72,8 @@ __pycache__/
 *.vhd
 *.raw
 .wjzos-*
+# 账号门户运行数据 / 本地测试脚本（2026-12-19 加）
+build-test/accounts-config.json
+build-test/accounts-store.json
+build-test/accounts-store.json.tmp
+build-test/_test_account_portal.py

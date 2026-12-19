@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0B0E14">
+  <title>注册帐号 — WJZOS</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="portal.css">
+  <script src="main.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="index.html" aria-label="WJZOS 首页"><span class="brand-mark">W</span><span>WJZOS</span><span class="version-tag">0.1.16</span></a>
+      <nav class="main-nav" aria-label="主导航">
+        <a href="index.html">官网</a>
+        <a href="register.html" aria-current="page">注册帐号</a>
+        <a href="account.html">我的账号</a>
+        <a href="admin.html">管理</a>
+      </nav>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="切换浅色或深色主题"><span aria-hidden="true">◐</span> <span class="theme-label">切换主题</span></button>
+    </div>
+  </header>
+
+  <main class="container portal-wrap">
+    <div class="portal-head">
+      <div>
+        <p class="eyebrow">ACCOUNT / REGISTER</p>
+        <h1>注册 WJZOS 帐号</h1>
+        <p>仅同一局域网内可访问 · 邮箱验证码注册 · 已拦截常见临时邮箱</p>
+      </div>
+      <div class="page-links"><a href="account.html">已有账号？去登录</a><a href="index.html">← 返回官网</a></div>
+    </div>
+
+    <div class="portal-grid">
+      <section class="portal-card">
+        <h2>创建帐号</h2>
+        <p class="lead">用户名、邮箱和密码会保存到这台电脑的局域网账号门户里。</p>
+        <div id="msg" class="msg" hidden></div>
+        <div id="code-tip" class="code-tip" hidden></div>
+        <form id="reg-form" class="portal-form" autocomplete="off">
+          <div class="form-row">
+            <label for="username">用户名</label>
+            <input class="input" id="username" name="username" maxlength="20" required placeholder="2-20 位中文、字母、数字、下划线" autocomplete="username">
+          </div>
+          <div class="form-row">
+            <label for="email">邮箱</label>
+            <input class="input" id="email" name="email" type="email" maxlength="254" required placeholder="name@example.com" autocomplete="email">
+            <p class="form-hint">QQ、163、Gmail 等常用邮箱均可；mailinator / 10minutemail 等临时邮箱会被拒绝。</p>
+          </div>
+          <div class="form-row">
+            <label for="code">邮箱验证码</label>
+            <div class="inline-code-row">
+              <input class="input" id="code" name="code" inputmode="numeric" maxlength="6" required placeholder="6 位数字验证码" autocomplete="one-time-code">
+              <button class="button button-secondary" id="send-code" type="button">发送验证码</button>
+            </div>
+          </div>
+          <div class="form-row two">
+            <div class="form-row">
+              <label for="password">密码</label>
+              <input class="input" id="password" name="password" type="password" maxlength="128" required placeholder="至少 8 位，含字母和数字" autocomplete="new-password">
+            </div>
+            <div class="form-row">
+              <label for="password2">确认密码</label>
+              <input class="input" id="password2" name="password2" type="password" maxlength="128" required placeholder="再输入一次密码" autocomplete="new-password">
+            </div>
+          </div>
+          <div class="portal-actions">
+            <button class="button button-primary" id="submit-btn" type="submit">注册帐号</button>
+            <a class="muted small" href="account.html">已有账号？直接登录</a>
+          </div>
+        </form>
+      </section>
+
+      <aside>
+        <section class="portal-card">
+          <h3>注册说明</h3>
+          <ul class="info-list">
+            <li>账号数据仅保存在这台电脑上，仅同一局域网（如 192.168.x.x）可访问。</li>
+            <li>需要邮箱验证码才能注册，验证码 10 分钟内有效。</li>
+            <li>已内置常见临时 / 一次性邮箱域名拦截，管理后台可追加自定义域名。</li>
+            <li>管理员可以修改用户名、邮箱、重置密码、停用或注销账号。</li>
+          </ul>
+        </section>
+        <section class="portal-card">
+          <h3>发信说明</h3>
+          <p class="lead small">管理员未配置 SMTP 发信邮箱时，系统使用 3 个本地临时邮箱（temp1~3@wjzos.local）走本地测试收件箱；配置 SMTP 邮箱后会自动轮换发信。</p>
+          <div class="page-links"><a href="admin.html">进入管理后台 →</a></div>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="portal-footer">WJZOS Account Portal · 仅局域网访问 · MIT License</footer>
+
+  <script>
+  (() => {
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const msg = $("msg"), codeTip = $("code-tip");
+    const sendBtn = $("send-code"), submitBtn = $("submit-btn");
+    let timer = null, left = 0;
+
+    function show(text, kind) {
+      msg.hidden = false;
+      msg.className = "msg" + (kind ? " " + kind : "");
+      msg.textContent = text;
+    }
+    function setCountdown(sec) {
+      left = Math.max(0, Math.floor(sec));
+      if (timer) clearInterval(timer);
+      const tick = () => {
+        if (left <= 0) {
+          clearInterval(timer); timer = null;
+          sendBtn.disabled = false;
+          sendBtn.textContent = "发送验证码";
+          return;
+        }
+        sendBtn.disabled = true;
+        sendBtn.textContent = "重新发送 (" + left + "s)";
+        left -= 1;
+      };
+      tick();
+      if (left >= 0) timer = setInterval(tick, 1000);
+    }
+    async function api(path, data) {
+      const res = await fetch(path, {
+        method: data ? "POST" : "GET",
+        credentials: "same-origin",
+        headers: data ? { "Content-Type": "application/json" } : {},
+        body: data ? JSON.stringify(data) : undefined
+      });
+      let j = null;
+      try { j = await res.json(); } catch (_) {}
+      if (!res.ok || !j || !j.ok) throw new Error((j && j.error) || ("请求失败（" + res.status + "）"));
+      return j;
+    }
+
+    async function boot() {
+      try {
+        const me = await api("/api/account/me");
+        if (me.authenticated && me.user) {
+          show("你已登录为 " + me.user.username + "，可直接进入「我的账号」；也可以继续注册新账号。", "ok");
+        }
+      } catch (_) {}
+      const params = new URLSearchParams(location.search);
+      if (params.get("email")) $("email").value = params.get("email");
+    }
+
+    sendBtn.addEventListener("click", async () => {
+      const email = $("email").value.trim();
+      if (!email) { show("请先填写邮箱", "err"); $("email").focus(); return; }
+      codeTip.hidden = true;
+      sendBtn.disabled = true;
+      sendBtn.textContent = "发送中…";
+      try {
+        const res = await api("/api/account/send-code", { email });
+        show(res.message || "验证码已发送", "ok");
+        setCountdown(res.cooldown || 60);
+        if (res.dev_code) {
+          codeTip.hidden = false;
+          codeTip.textContent = "本地测试模式验证码：";
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = res.dev_code;
+          btn.title = "点击填入验证码";
+          btn.addEventListener("click", () => { $("code").value = res.dev_code; $("code").focus(); });
+          codeTip.appendChild(btn);
+          codeTip.appendChild(document.createTextNode("（来自 " + (res.sender || "本地临时邮箱") + "，也可在管理后台的本地收件箱查看）"));
+        }
+      } catch (e) {
+        show(e.message || "发送失败", "err");
+        sendBtn.disabled = false;
+        sendBtn.textContent = "发送验证码";
+      }
+    });
+
+    $("reg-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const password = $("password").value;
+      if (password !== $("password2").value) { show("两次输入的密码不一致", "err"); return; }
+      submitBtn.disabled = true;
+      submitBtn.textContent = "注册中…";
+      try {
+        await api("/api/account/register", {
+          username: $("username").value.trim(),
+          email: $("email").value.trim(),
+          code: $("code").value.trim(),
+          password
+        });
+        show("注册成功，正在进入「我的账号」…", "ok");
+        setTimeout(() => { location.href = "account.html"; }, 700);
+      } catch (err) {
+        show(err.message || "注册失败", "err");
+        submitBtn.disabled = false;
+        submitBtn.textContent = "注册帐号";
+      }
+    });
+
+    boot();
+  })();
+  </script>
+</body>
+</html>

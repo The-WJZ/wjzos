@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0B0E14">
+  <title>我的账号 — WJZOS</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="portal.css">
+  <script src="main.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="index.html" aria-label="WJZOS 首页"><span class="brand-mark">W</span><span>WJZOS</span><span class="version-tag">0.1.16</span></a>
+      <nav class="main-nav" aria-label="主导航">
+        <a href="index.html">官网</a>
+        <a href="register.html">注册帐号</a>
+        <a href="account.html" aria-current="page">我的账号</a>
+        <a href="admin.html">管理</a>
+      </nav>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="切换浅色或深色主题"><span aria-hidden="true">◐</span> <span class="theme-label">切换主题</span></button>
+    </div>
+  </header>
+
+  <main class="container portal-wrap">
+    <div class="portal-head">
+      <div>
+        <p class="eyebrow">ACCOUNT / PROFILE</p>
+        <h1>我的账号</h1>
+        <p>仅同一局域网内可访问</p>
+      </div>
+      <div class="page-links"><a href="register.html">没有账号？去注册</a><a href="index.html">← 返回官网</a></div>
+    </div>
+
+    <div id="msg" class="msg" hidden></div>
+
+    <section id="login-view" class="portal-card" hidden>
+      <h2>登录 WJZOS 帐号</h2>
+      <p class="lead">使用用户名或邮箱登录。</p>
+      <form id="login-form" class="portal-form" autocomplete="on">
+        <div class="form-row">
+          <label for="login">用户名或邮箱</label>
+          <input class="input" id="login" name="login" required autocomplete="username" placeholder="用户名 / 邮箱">
+        </div>
+        <div class="form-row">
+          <label for="login-password">密码</label>
+          <input class="input" id="login-password" name="password" type="password" required autocomplete="current-password" placeholder="输入密码">
+        </div>
+        <div class="portal-actions">
+          <button class="button button-primary" id="login-btn" type="submit">登录</button>
+          <a class="small muted" href="register.html">没有账号？注册帐号</a>
+        </div>
+      </form>
+    </section>
+
+    <div id="profile-view" hidden>
+      <section class="portal-card">
+        <div class="portal-head" style="margin-bottom:18px">
+          <div><h2>账号资料</h2><p class="lead" style="margin-bottom:0">账号信息保存在本机，仅同一局域网可见。</p></div>
+          <span id="status-badge" class="badge ok">正常</span>
+        </div>
+        <div class="profile-grid">
+          <div class="profile-item"><span>用户名</span><strong id="p-username">—</strong></div>
+          <div class="profile-item"><span>邮箱</span><strong id="p-email">—</strong></div>
+          <div class="profile-item"><span>邮箱验证</span><strong id="p-verified">—</strong></div>
+          <div class="profile-item"><span>最近登录</span><strong id="p-last-login">—</strong></div>
+          <div class="profile-item"><span>注册时间</span><strong id="p-created">—</strong></div>
+          <div class="profile-item"><span>账号 ID</span><strong id="p-id" class="mono">—</strong></div>
+        </div>
+        <div class="portal-actions">
+          <button class="button button-secondary" id="logout-btn" type="button">退出登录</button>
+          <a class="muted small" href="index.html">返回官网</a>
+        </div>
+      </section>
+
+      <section class="portal-card">
+        <h2>修改用户名 / 邮箱</h2>
+        <p class="lead">修改邮箱需要先向新邮箱发送验证码；临时邮箱 / 一次性邮箱会被拦截。</p>
+        <form id="profile-form" class="portal-form" autocomplete="off">
+          <div class="form-row two">
+            <div class="form-row">
+              <label for="edit-username">用户名</label>
+              <input class="input" id="edit-username" required autocomplete="username" placeholder="2-20 位中文 / 字母 / 数字 / 下划线">
+            </div>
+            <div class="form-row">
+              <label for="edit-email">邮箱</label>
+              <input class="input" id="edit-email" type="email" required autocomplete="email">
+            </div>
+          </div>
+          <div class="form-row" id="email-code-row" hidden>
+            <label for="email-code">新邮箱验证码</label>
+            <div class="inline-code-row">
+              <input class="input" id="email-code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6 位数字验证码">
+              <button class="button button-secondary" id="send-email-code" type="button">发送验证码</button>
+            </div>
+          </div>
+          <div class="portal-actions">
+            <button class="button button-primary" id="profile-btn" type="submit">保存资料</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="portal-card">
+        <h2>修改密码</h2>
+        <p class="lead">修改后其他设备上的登录会话会全部下线。</p>
+        <form id="pw-form" class="portal-form" autocomplete="off">
+          <div class="form-row">
+            <label for="old-pw">原密码</label>
+            <input class="input" id="old-pw" type="password" required autocomplete="current-password">
+          </div>
+          <div class="form-row two">
+            <div class="form-row">
+              <label for="new-pw">新密码</label>
+              <input class="input" id="new-pw" type="password" required autocomplete="new-password" placeholder="至少 8 位，含字母和数字">
+            </div>
+            <div class="form-row">
+              <label for="new-pw2">确认新密码</label>
+              <input class="input" id="new-pw2" type="password" required autocomplete="new-password">
+            </div>
+          </div>
+          <div class="portal-actions">
+            <button class="button button-primary" id="pw-btn" type="submit">更新密码</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="portal-card">
+        <h2>注销账号</h2>
+        <p class="lead">注销后账号资料和所有登录会话会被删除，且无法恢复。需要输入当前密码确认。</p>
+        <form id="delete-form" class="portal-form" autocomplete="off">
+          <div class="form-row">
+            <label for="delete-pw">当前密码</label>
+            <input class="input" id="delete-pw" type="password" required autocomplete="current-password" placeholder="输入当前密码确认注销">
+          </div>
+          <div class="portal-actions">
+            <button class="button button-secondary" id="delete-btn" type="submit" style="color:#f08c8c;border-color:rgba(240,96,96,.55)">永久注销账号</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <footer class="portal-footer">WJZOS Account Portal · 仅局域网访问 · MIT License</footer>
+
+  <script>
+  (() => {
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const msg = $("msg"), loginView = $("login-view"), profileView = $("profile-view");
+    let currentEmail = "";
+    function show(text, kind) {
+      msg.hidden = false;
+      msg.className = "msg" + (kind ? " " + kind : "");
+      msg.textContent = text;
+    }
+    function clearMsg() { msg.hidden = true; msg.textContent = ""; }
+    async function api(path, data) {
+      const res = await fetch(path, {
+        method: data ? "POST" : "GET",
+        credentials: "same-origin",
+        headers: data ? { "Content-Type": "application/json" } : {},
+        body: data ? JSON.stringify(data) : undefined
+      });
+      let j = null;
+      try { j = await res.json(); } catch (_) {}
+      if (!res.ok || !j || !j.ok) throw new Error((j && j.error) || ("请求失败（" + res.status + "）"));
+      return j;
+    }
+    function fillProfile(u) {
+      $("p-username").textContent = u.username;
+      $("p-email").textContent = u.email;
+      $("edit-username").value = u.username;
+      $("edit-email").value = u.email;
+      $("email-code").value = "";
+      currentEmail = (u.email || "").toLowerCase();
+      updateEmailCodeRow();
+      $("p-verified").textContent = u.verified ? "已验证" : "未验证";
+      $("p-last-login").textContent = u.last_login || "—";
+      $("p-created").textContent = u.created_at || "—";
+      $("p-id").textContent = u.id;
+      const badge = $("status-badge");
+      badge.textContent = u.status === "active" ? "正常" : "已停用";
+      badge.className = "badge " + (u.status === "active" ? "ok" : "danger");
+    }
+    async function boot() {
+      try {
+        const me = await api("/api/account/me");
+        if (me.authenticated && me.user) {
+          loginView.hidden = true;
+          profileView.hidden = false;
+          fillProfile(me.user);
+        } else {
+          profileView.hidden = true;
+          loginView.hidden = false;
+        }
+      } catch (e) {
+        profileView.hidden = true;
+        loginView.hidden = false;
+        show(e.message || "加载失败", "err");
+      }
+    }
+    $("login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearMsg();
+      const btn = $("login-btn");
+      btn.disabled = true; btn.textContent = "登录中…";
+      try {
+        await api("/api/account/login", { login: $("login").value.trim(), password: $("login-password").value });
+        show("登录成功", "ok");
+        $("login-password").value = "";
+        await boot();
+      } catch (err) {
+        show(err.message || "登录失败", "err");
+      } finally {
+        btn.disabled = false; btn.textContent = "登录";
+      }
+    });
+    $("logout-btn").addEventListener("click", async () => {
+      clearMsg();
+      try { await api("/api/account/logout", {}); } catch (_) {}
+      $("login").value = ""; $("login-password").value = "";
+      show("已退出登录", "ok");
+      await boot();
+    });
+    $("pw-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearMsg();
+      if ($("new-pw").value !== $("new-pw2").value) { show("两次输入的新密码不一致", "err"); return; }
+      const btn = $("pw-btn");
+      btn.disabled = true; btn.textContent = "保存中…";
+      try {
+        await api("/api/account/change-password", { old_password: $("old-pw").value, new_password: $("new-pw").value });
+        show("密码已修改，其他设备已下线", "ok");
+        $("old-pw").value = ""; $("new-pw").value = ""; $("new-pw2").value = "";
+        await boot();
+      } catch (err) {
+        show(err.message || "修改失败", "err");
+      } finally {
+        btn.disabled = false; btn.textContent = "更新密码";
+      }
+    });
+    function emailChanged() {
+      return $("edit-email").value.trim().toLowerCase() !== currentEmail;
+    }
+    function updateEmailCodeRow() {
+      const changed = emailChanged();
+      $("email-code-row").hidden = !changed;
+      $("email-code").required = changed;
+    }
+    $("edit-email").addEventListener("input", updateEmailCodeRow);
+    $("send-email-code").addEventListener("click", async () => {
+      clearMsg();
+      const email = $("edit-email").value.trim().toLowerCase();
+      if (!emailChanged()) { show("邮箱没有变化，无需发送验证码", "err"); return; }
+      const btn = $("send-email-code");
+      btn.disabled = true; btn.textContent = "发送中…";
+      try {
+        const r = await api("/api/account/send-code", { email });
+        if (r.mode === "local" && r.dev_code) {
+          show("本地测试模式：新邮箱验证码为 " + r.dev_code + "（也已写入管理后台本地收件箱）", "ok");
+        } else {
+          show("验证码已发送到新邮箱，请查收（10 分钟内有效）", "ok");
+        }
+        let left = 60;
+        btn.textContent = left + " 秒后重发";
+        const timer = setInterval(() => {
+          left -= 1;
+          if (left <= 0) { clearInterval(timer); btn.disabled = false; btn.textContent = "发送验证码"; }
+          else { btn.textContent = left + " 秒后重发"; }
+        }, 1000);
+      } catch (err) {
+        btn.disabled = false; btn.textContent = "发送验证码";
+        show(err.message || "发送失败", "err");
+      }
+    });
+    $("profile-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearMsg();
+      const payload = { username: $("edit-username").value.trim(), email: $("edit-email").value.trim() };
+      if (emailChanged()) payload.code = $("email-code").value.trim();
+      const btn = $("profile-btn");
+      btn.disabled = true; btn.textContent = "保存中…";
+      try {
+        const r = await api("/api/account/update-profile", payload);
+        show(r.message || "资料已更新", "ok");
+        await boot();
+      } catch (err) {
+        show(err.message || "保存失败", "err");
+      } finally {
+        btn.disabled = false; btn.textContent = "保存资料";
+      }
+    });
+    $("delete-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearMsg();
+      if (!window.confirm("确定永久注销当前账号？账号资料和所有登录会话都会被删除，且无法恢复。")) return;
+      const btn = $("delete-btn");
+      btn.disabled = true; btn.textContent = "注销中…";
+      try {
+        await api("/api/account/delete", { password: $("delete-pw").value });
+        $("delete-pw").value = "";
+        $("login-password").value = "";
+        show("账号已注销", "ok");
+        await boot();
+      } catch (err) {
+        show(err.message || "注销失败", "err");
+      } finally {
+        btn.disabled = false; btn.textContent = "永久注销账号";
+      }
+    });
+    boot();
+  })();
+  </script>
+</body>
+</html>
