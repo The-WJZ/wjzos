@@ -50,6 +50,8 @@ build-test/shots/
 build-test/grubmod/
 build-test/.efi-src/
 build-test/cloudflared-parts/
+build-test/tunnel-url.txt
+build-test/tunnel*.log
 node_modules/
 __pycache__/
 *.pyc

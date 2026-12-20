@@ -386,25 +386,57 @@ def sender_public(s):
     return out
 
 
+def _host_name(value):
+    value = (value or "").strip().lower()
+    if value.startswith("["):
+        return value.split("]", 1)[0].lstrip("[")
+    if value.count(":") == 1:
+        return value.split(":", 1)[0]
+    return value
+
+
 def client_ip(handler):
     raw = handler.client_address[0] if handler.client_address else ""
     if raw.startswith("::ffff:"):
         raw = raw[7:]
-    # 本机 cloudflared 内网穿透连接来自回环地址，必须用隧道传入的真实客户端 IP，
-    # 否则公网请求会被误判成局域网并绕过管理后台限制。
+    # 本机内网穿透（cloudflared / SSH 隧道）连接来自回环地址，不能直接当成
+    # 局域网管理员；只有“本机直连 + 回环 Host + 无代理头”才算本机。
     if raw in ("127.0.0.1", "::1") and getattr(handler, "headers", None):
         h = handler.headers
+        host = _host_name(h.get("Host"))
         cf_ip = (h.get("CF-Connecting-IP") or "").strip()
-        cf_ray = h.get("CF-Ray") or ""
+        cf_ray = (h.get("CF-Ray") or "").strip()
         xff = h.get("X-Forwarded-For") or ""
-        if cf_ip:
-            ip = cf_ip
-        elif xff and cf_ray:
-            ip = xff.split(",")[0].strip()
-        elif cf_ray:
-            ip = "1.1.1.1"  # 经过隧道但缺少真实 IP 头时按公网处理（拒绝后台）
-        else:
+        xreal = (h.get("X-Real-IP") or "").strip()
+        forwarded = (h.get("Forwarded") or "").strip()
+        via = (h.get("Via") or "").strip()
+        xfp = (h.get("X-Forwarded-Proto") or "").strip()
+        proxy_present = bool(cf_ip or cf_ray or xff or xreal or forwarded or via or xfp)
+        local_host = host in ("127.0.0.1", "localhost", "::1")
+        if local_host and not proxy_present:
             ip = raw
+        else:
+            ip = ""
+            # Cloudflare 官方隧道会覆盖 CF 头，可信任其真实客户端 IP。
+            if host.endswith(".trycloudflare.com") and (cf_ip or cf_ray):
+                if cf_ip:
+                    ip = cf_ip
+                elif xff:
+                    ip = xff.split(",")[0].strip()
+            elif xreal:
+                ip = xreal
+            elif xff:
+                # 取最后一跳（由隧道代理写入的真实来源），防止客户端伪造首项。
+                ip = xff.split(",")[-1].strip()
+            elif forwarded:
+                first = forwarded.split(",", 1)[0]
+                for part in first.split(";"):
+                    if part.strip().lower().startswith("for="):
+                        ip = part.split("=", 1)[1].strip().strip('"')
+                        break
+            # 非 Cloudflare 隧道或无法解析来源，一律按公网处理（拒绝管理后台）。
+            if not ip or is_lan_ip(ip):
+                ip = "1.1.1.1"
     else:
         ip = raw
     if ip.startswith("::ffff:"):

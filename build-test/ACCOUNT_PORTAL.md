@@ -21,7 +21,8 @@ E:\toolchain\msys64\clang64\bin\python.exe reg_server.py 80 8080
 - 写操作校验 `Origin` 与 `Host` 同源，降低跨站请求伪造风险。
 - 用户会话 Cookie：`wjz_user_session`（HttpOnly、SameSite=Lax，7 天有效）。
 - 管理员会话 Cookie：`wjz_admin_session`（HttpOnly、SameSite=Lax，12 小时有效）。
-- 配合 Cloudflare Quick Tunnel（`cloudflared tunnel --url http://127.0.0.1:80`）暴露公网时，本机收到的连接来自 `127.0.0.1`；服务会优先读取 `CF-Connecting-IP`（其次在存在 `CF-Ray` 时读取 `X-Forwarded-For` 首项）还原真实公网 IP，只有本机直连且没有 Cloudflare 头时才视为回环地址，防止公网请求绕过管理后台限制。缺失真实 IP 头的隧道请求按公网处理。
+- 公网入口：本机服务仍监听 80/8080，用本机 SSH 隧道转发到公网 HTTPS。当前实际使用 `serveo.net` 免费隧道：`ssh -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -R 80:127.0.0.1:80 serveo.net`，启动脚本为 `start_tunnel.ps1`，当前地址写入 `tunnel-url.txt`（免费地址重连后会变化，且子域名包含当前公网 IP 数字）。`cloudflared` 已安装到 `E:\toolchain\cloudflared\cloudflared.exe`，但 Cloudflare Quick Tunnel 当前对本站 IP 返回 429，`localhost.run` 免费隧道又会把请求延迟数十秒，均未采用。
+- 隧道来源识别：隧道连接来自 `127.0.0.1`，服务不会仅凭回环地址放行后台——只有「本机直连 + Host 为 `127.0.0.1`/`localhost`/`::1` + 无代理头」才算本机；其他经隧道进入的请求一律按公网处理。Cloudflare 官方隧道优先取 `CF-Connecting-IP`；普通隧道优先取 `X-Real-IP`，其次取 `X-Forwarded-For` 最后一跳，解析结果若是内网/回环地址或无法确认则统一回退为 `1.1.1.1`（公网），防止伪造来源绕过 `/admin*`、`/api/admin/*` 的管理后台限制；公网在未配置 SMTP 时仍禁止本地模式发码。
 
 ## 验证码与发信邮箱
 
