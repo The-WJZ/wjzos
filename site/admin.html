@@ -151,6 +151,7 @@
         <section class="portal-card" style="margin-top:20px">
           <h3 id="sender-form-title">添加 SMTP 发信邮箱</h3>
           <p class="section-note">不用自己的个人邮箱：选「SMTP2GO 免费版」或「Brevo 免费版」，会自动填好 SMTP 主机、端口和加密方式。只需先在平台官网注册账号（可用专用非个人邮箱），按平台提示验证一个发件邮箱，再到平台的 SMTP 用户页面创建 SMTP 用户名/密码，填到下面保存并点「测试」。</p>
+          <p class="section-note" style="color:#f08c8c">注意：SMTP2GO 注册只接受「自有域名 / 企业域名」邮箱，163、QQ、Gmail、Outlook 等免费邮箱会被拒绝（错误代码 6）。没有自己的域名时请改用 Brevo，或先购买域名并开启域名邮箱。</p>
           <p class="section-note">也支持 QQ 邮箱（<code>smtp.qq.com</code> / <code>465</code> / <code>SSL</code>，密码填 SMTP 授权码）和 163 邮箱（<code>smtp.163.com</code> / <code>465</code> / <code>SSL</code>）。</p>
           <form id="sender-form" class="portal-form" autocomplete="off">
             <input type="hidden" id="sender-edit-id" value="">
