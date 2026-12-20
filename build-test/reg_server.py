@@ -374,9 +374,14 @@ class H(http.server.BaseHTTPRequestHandler):
             self._send_file(fn)
 
         else:
-            # site/ 下的其他静态资源
-            cand = os.path.normpath(os.path.join(SITE, p.lstrip("/")))
-            if cand.startswith(os.path.normpath(SITE)) and os.path.isfile(cand):
+            # site/ 下的其他静态资源（用 commonpath 防止 ../site2 这类前缀绕过）
+            site_root = os.path.normpath(SITE)
+            cand = os.path.normpath(os.path.join(site_root, p.lstrip("/")))
+            try:
+                inside = (os.path.commonpath([site_root, cand]) == site_root and cand != site_root)
+            except ValueError:
+                inside = False
+            if inside and os.path.isfile(cand):
                 self._send_file(cand)
             else:
                 self._reply(404, b'{"error":"not found"}')

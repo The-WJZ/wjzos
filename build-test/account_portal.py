@@ -811,6 +811,8 @@ def dispatch_post(handler, path, body, store, config):
         email = validate_email(body.get("email"), config, check_disposable=True)
         if any(a.get("email", "").lower() == email for a in store["accounts"].values()):
             raise ApiError(409, "该邮箱已注册，请直接登录")
+        if not is_lan_client(handler) and not active_smtp_senders(config):
+            raise ApiError(503, "发信邮箱尚未配置，暂时无法注册，请联系管理员")
         check_send_rate(store, email, ip)
         code = "%06d" % secrets.randbelow(1000000)
         sender_info = deliver_code(store, config, email, code)
@@ -863,6 +865,8 @@ def dispatch_post(handler, path, body, store, config):
         pending = store["pending_codes"].get(email)
         if not pending:
             raise ApiError(400, "请先获取验证码")
+        if pending.get("mode") == "local" and not is_lan_client(handler):
+            raise ApiError(503, "公网注册需要真实邮箱验证码，请联系管理员配置发信邮箱")
         if time.time() > pending.get("expires_at", 0):
             store["pending_codes"].pop(email, None)
             save_store()
