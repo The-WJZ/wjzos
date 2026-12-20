@@ -28,6 +28,10 @@ E:\toolchain\msys64\clang64\bin\python.exe reg_server.py 80 8080
 - 默认启用 3 个本地临时邮箱：`temp1@wjzos.local`、`temp2@wjzos.local`、`temp3@wjzos.local`。未配置 SMTP 时，验证码写入管理后台“本地收件箱”，注册页也会返回测试验证码（`dev_code`），适合局域网内测试。
 - 管理员在后台“发信邮箱”中添加真实 SMTP 邮箱（QQ 邮箱、163 邮箱、Gmail 等，需填写 SMTP 授权码）并启用后，系统按当天发信量最少自动轮换发信；连续失败会回退尝试下一个，并记录错误。停用全部 SMTP 后自动回到本地临时邮箱模式。
 - 支持 QQ/163 等常见 SMTP：SSL（465）、STARTTLS（587）或明文（25），可在后台选择。
+- 后台「发信邮箱」表单提供 **SMTP2GO 免费版** 和 **Brevo 免费版** 快速预设，选中后自动填好：
+  - SMTP2GO：`mail.smtp2go.com` / `587` / `STARTTLS` / 每日上限 `200`（免费额度 1000 封/月，SMTP 用户名密码在平台 `Sending → SMTP Users` 创建，发件地址在 `Sending → Verified Senders` 验证）
+  - Brevo：`smtp-relay.brevo.com` / `587` / `STARTTLS` / 每日上限 `300`（密码是 SMTP key，不是 API key）
+  - 平台注册需要邮箱（及可能的手机）验证，需由用户自行在平台官网完成；注册后在后台填入 SMTP 凭据、点「测试」通过即可启用，系统自动从本地临时邮箱模式切换为真实发信。
 
 ## 防止临时邮箱注册
 
