@@ -1,4 +1,4 @@
-# WJZOS 局域网账号门户
+# WJZOS 账号门户
 
 `reg_server.py` 在原有设备注册/统计服务上集成了账号注册与管理门户，逻辑在 `account_portal.py`，页面在 `../site/`。
 
@@ -17,7 +17,7 @@ E:\toolchain\msys64\clang64\bin\python.exe reg_server.py 80 8080
 
 ## 访问限制
 
-- 账号门户页面与 `/api/account/*`、`/api/admin/*` 接口只在客户端 IP 属于局域网/回环/链路本地时开放；公网 IP 访问会返回 403 页面或 JSON。
+- 注册页 `/register.html`、我的账号 `/account.html` 及 `/api/account/*` 对公网开放（前提是服务器能从公网访问）；管理后台 `/admin.html` 及 `/api/admin/*` 只允许客户端 IP 属于局域网/回环/链路本地时访问，公网 IP 访问会返回 403 页面或 JSON。
 - 写操作校验 `Origin` 与 `Host` 同源，降低跨站请求伪造风险。
 - 用户会话 Cookie：`wjz_user_session`（HttpOnly、SameSite=Lax，7 天有效）。
 - 管理员会话 Cookie：`wjz_admin_session`（HttpOnly、SameSite=Lax，12 小时有效）。

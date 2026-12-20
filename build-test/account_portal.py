@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WJZOS 局域网账号门户后端（仅同一局域网可访问）。
+"""WJZOS 账号门户后端（注册/登录公网可访问，管理后台仅同一局域网可访问）。
 
 功能:
   - 邮箱验证码注册（可配置多个 SMTP 发信邮箱轮换；未配置时使用 3 个本地临时邮箱）
@@ -403,6 +403,10 @@ def is_lan_client(handler):
     return is_lan_ip(client_ip(handler))
 
 
+def is_admin_path(path):
+    return path in ("/admin", "/admin.html") or path.startswith("/api/admin/")
+
+
 def json_reply(handler, status, payload, extra_headers=None):
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler._reply(status, body, "application/json; charset=utf-8", extra_headers)
@@ -411,9 +415,9 @@ def json_reply(handler, status, payload, extra_headers=None):
 def html_403():
     return ("<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>仅限同一局域网访问</title>"
+            "<title>管理后台仅限同一局域网访问</title>"
             "<body style='font:16px/1.8 -apple-system,sans-serif;padding:32px;background:#0B0E14;color:#E6E9EF'>"
-            "<h2>仅限同一局域网访问</h2><p>账号注册与管理页面只允许在同一个局域网内打开（例如 192.168.x.x）。</p>"
+            "<h2>管理后台仅限同一局域网访问</h2><p>账号注册与登录页面对所有用户开放；管理后台只允许在同一个局域网内打开（例如 192.168.x.x）。</p>"
             "<p><a style='color:#35D0A5' href='/'>返回首页</a></p></body></html>")
 
 
@@ -722,9 +726,9 @@ def handle_get(handler, path, query):
     is_portal = path in PAGE_MAP or path.startswith("/api/account/") or path.startswith("/api/admin/")
     if not is_portal:
         return False
-    if not is_lan_client(handler):
+    if is_admin_path(path) and not is_lan_client(handler):
         if path.startswith("/api/"):
-            json_reply(handler, 403, {"ok": False, "error": "仅同一局域网可访问"})
+            json_reply(handler, 403, {"ok": False, "error": "管理后台仅同一局域网可访问"})
         else:
             handler._reply(403, html_403().encode("utf-8"), "text/html; charset=utf-8")
         return True
@@ -782,8 +786,8 @@ def handle_post(handler, path, raw):
     is_portal = path.startswith("/api/account/") or path.startswith("/api/admin/")
     if not is_portal:
         return False
-    if not is_lan_client(handler):
-        json_reply(handler, 403, {"ok": False, "error": "仅同一局域网可访问"})
+    if is_admin_path(path) and not is_lan_client(handler):
+        json_reply(handler, 403, {"ok": False, "error": "管理后台仅同一局域网可访问"})
         return True
     if not same_origin_ok(handler):
         json_reply(handler, 403, {"ok": False, "error": "请求来源不合法"})
