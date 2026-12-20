@@ -21,10 +21,12 @@ E:\toolchain\msys64\clang64\bin\python.exe reg_server.py 80 8080
 - 写操作校验 `Origin` 与 `Host` 同源，降低跨站请求伪造风险。
 - 用户会话 Cookie：`wjz_user_session`（HttpOnly、SameSite=Lax，7 天有效）。
 - 管理员会话 Cookie：`wjz_admin_session`（HttpOnly、SameSite=Lax，12 小时有效）。
+- 配合 Cloudflare Quick Tunnel（`cloudflared tunnel --url http://127.0.0.1:80`）暴露公网时，本机收到的连接来自 `127.0.0.1`；服务会优先读取 `CF-Connecting-IP`（其次在存在 `CF-Ray` 时读取 `X-Forwarded-For` 首项）还原真实公网 IP，只有本机直连且没有 Cloudflare 头时才视为回环地址，防止公网请求绕过管理后台限制。缺失真实 IP 头的隧道请求按公网处理。
 
 ## 验证码与发信邮箱
 
 - 注册使用 6 位数字验证码，10 分钟有效；同一邮箱 60 秒冷却，每小时最多 8 次，同一 IP 每小时最多 20 次，验证码最多尝试 5 次。
+- 全站每日发送上限默认 280 封（配置项 `global_daily_limit`，按自然日重置），仅统计 SMTP 成功发送的验证码；达到上限后公网发码返回 503「今日注册验证码发送额度已用完，请明天再试」，为 Brevo 免费版 300 封/天留出余量。
 - 公网客户端在未配置可用 SMTP 发信邮箱时禁止注册（返回 503），不会回退到本地临时邮箱模式或返回 `dev_code`，防止绕过邮箱验证；本地局域网仍可使用本地临时邮箱测试。
 - 静态文件访问已用 `os.path.commonpath` 限制在 `site/` 目录内，防止 `../site*` 前缀路径穿越。
 - 默认启用 3 个本地临时邮箱：`temp1@wjzos.local`、`temp2@wjzos.local`、`temp3@wjzos.local`。未配置 SMTP 时，验证码写入管理后台“本地收件箱”，注册页也会返回测试验证码（`dev_code`），适合局域网内测试。

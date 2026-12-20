@@ -184,6 +184,10 @@ def _normalize_config():
             s["sent_date"] = today
             s["sent_today"] = 0
     c.setdefault("local_rr", 0)
+    c.setdefault("global_daily_limit", 280)
+    if c.get("global_sent_date") != today:
+        c["global_sent_date"] = today
+        c["global_sent_today"] = 0
 
 
 def _ensure_loaded():
@@ -383,7 +387,26 @@ def sender_public(s):
 
 
 def client_ip(handler):
-    ip = handler.client_address[0] if handler.client_address else ""
+    raw = handler.client_address[0] if handler.client_address else ""
+    if raw.startswith("::ffff:"):
+        raw = raw[7:]
+    # 本机 cloudflared 内网穿透连接来自回环地址，必须用隧道传入的真实客户端 IP，
+    # 否则公网请求会被误判成局域网并绕过管理后台限制。
+    if raw in ("127.0.0.1", "::1") and getattr(handler, "headers", None):
+        h = handler.headers
+        cf_ip = (h.get("CF-Connecting-IP") or "").strip()
+        cf_ray = h.get("CF-Ray") or ""
+        xff = h.get("X-Forwarded-For") or ""
+        if cf_ip:
+            ip = cf_ip
+        elif xff and cf_ray:
+            ip = xff.split(",")[0].strip()
+        elif cf_ray:
+            ip = "1.1.1.1"  # 经过隧道但缺少真实 IP 头时按公网处理（拒绝后台）
+        else:
+            ip = raw
+    else:
+        ip = raw
     if ip.startswith("::ffff:"):
         ip = ip[7:]
     return ip
@@ -600,6 +623,14 @@ def deliver_code(store, config, to_email, code):
         config["local_rr"] = (idx + 1) % max(1, len(locals_))
         return {"mode": "local", "sender": sender, "subject": subject, "body": body}
 
+    today = today_str()
+    if config.get("global_sent_date") != today:
+        config["global_sent_date"] = today
+        config["global_sent_today"] = 0
+    global_limit = max(1, int(config.get("global_daily_limit") or 280))
+    if int(config.get("global_sent_today", 0) or 0) >= global_limit:
+        raise ApiError(503, "今日注册验证码发送额度已用完，请明天再试")
+
     candidates = [s for s in smtp_senders if int(s.get("sent_today", 0) or 0) < int(s.get("daily_limit", 100) or 100)]
     if not candidates:
         raise ApiError(503, "发信邮箱今日额度已用完，请联系管理员")
@@ -638,6 +669,8 @@ def deliver_code(store, config, to_email, code):
             sender["sent_date"] = today_str()
             sender["last_used_at"] = now_iso()
             sender["last_error"] = ""
+            config["global_sent_date"] = today_str()
+            config["global_sent_today"] = int(config.get("global_sent_today", 0) or 0) + 1
             return {"mode": "smtp", "sender": sender, "subject": subject, "body": body}
         except Exception as e:
             last_err = str(e)[:180]
