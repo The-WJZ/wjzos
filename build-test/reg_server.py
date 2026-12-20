@@ -357,6 +357,12 @@ class H(http.server.BaseHTTPRequestHandler):
         elif p in ("/", "/index.html", "/download.html", "/docs.html", "/style.css", "/main.js"):
             name = "index.html" if p == "/" else p.lstrip("/")
             fn = os.path.join(SITE, name)
+            if account_portal and name.endswith(".html") and getattr(self, "command", "GET") != "HEAD":
+                if os.path.isfile(fn):
+                    try:
+                        account_portal.record_site_visit(self, "/" if name == "index.html" else "/" + name)
+                    except Exception as e:
+                        access("visit-record-error %s" % e)
             if account_portal and name.endswith(".html"):
                 try:
                     with open(fn, "r", encoding="utf-8") as f:

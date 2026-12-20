@@ -65,10 +65,14 @@
         <div class="stat-card"><span>已验证邮箱</span><strong id="st-verified">0</strong></div>
         <div class="stat-card"><span>已停用</span><strong id="st-disabled">0</strong></div>
         <div class="stat-card"><span>今日注册</span><strong id="st-today">0</strong></div>
+        <div class="stat-card"><span>官网总访问</span><strong id="st-visits-total">0</strong></div>
+        <div class="stat-card"><span>今日官网访问</span><strong id="st-visits-today">0</strong></div>
+        <div class="stat-card"><span>官网独立 IP</span><strong id="st-visits-unique">0</strong></div>
       </div>
 
       <div class="portal-tabs" role="tablist" aria-label="后台功能">
         <button class="portal-tab is-active" type="button" data-atab="accounts" role="tab">账号管理</button>
+        <button class="portal-tab" type="button" data-atab="visits" role="tab">官网访问</button>
         <button class="portal-tab" type="button" data-atab="senders" role="tab">发信邮箱</button>
         <button class="portal-tab" type="button" data-atab="outbox" role="tab">本地收件箱</button>
         <button class="portal-tab" type="button" data-atab="blocklist" role="tab">临时邮箱拦截</button>
@@ -88,8 +92,39 @@
         </div>
         <div class="table-wrap">
           <table class="data">
-            <thead><tr><th>用户名</th><th>邮箱</th><th>状态</th><th>邮箱验证</th><th>注册时间</th><th>最近登录</th><th>操作</th></tr></thead>
+            <thead><tr><th>用户名</th><th>邮箱</th><th>状态</th><th>邮箱验证</th><th>注册时间</th><th>注册 IP</th><th>最近登录</th><th>登录 IP</th><th>操作</th></tr></thead>
             <tbody id="acc-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 官网访问统计 -->
+      <section class="admin-panel" data-apanel="visits" hidden>
+        <p class="section-note">统计官网首页、下载页、文档页的访问次数与时间，每次页面加载记 1 次；保留最近 2000 条访问明细和全部每日统计。</p>
+        <div class="stat-grid">
+          <div class="stat-card"><span>累计访问次数</span><strong id="v-total">0</strong></div>
+          <div class="stat-card"><span>今日访问</span><strong id="v-today">0</strong></div>
+          <div class="stat-card"><span>独立 IP 数</span><strong id="v-unique">0</strong></div>
+        </div>
+        <h3 class="section-sub">最近访问记录（时间 / 页面 / IP）</h3>
+        <div class="table-wrap">
+          <table class="data compact">
+            <thead><tr><th>访问时间</th><th>页面</th><th>IP 地址</th></tr></thead>
+            <tbody id="visits-tbody"></tbody>
+          </table>
+        </div>
+        <h3 class="section-sub">每日访问统计</h3>
+        <div class="table-wrap">
+          <table class="data compact">
+            <thead><tr><th>日期</th><th>访问次数</th></tr></thead>
+            <tbody id="visits-daily-tbody"></tbody>
+          </table>
+        </div>
+        <h3 class="section-sub">来源 IP 统计</h3>
+        <div class="table-wrap">
+          <table class="data compact">
+            <thead><tr><th>IP 地址</th><th>访问次数</th><th>首次访问</th><th>最近访问</th></tr></thead>
+            <tbody id="visits-ip-tbody"></tbody>
           </table>
         </div>
       </section>
@@ -211,6 +246,7 @@
         <div class="form-row" id="modal-email-row"><label for="modal-email">邮箱</label><input class="input" id="modal-email" type="email" maxlength="254"></div>
         <div class="form-row" id="modal-password-row"><label for="modal-password" id="modal-password-label">密码</label><input class="input" id="modal-password" type="password" autocomplete="new-password" placeholder="至少 8 位，含字母和数字"></div>
         <p class="form-hint" id="modal-hint"></p>
+        <div id="modal-history" class="form-hint" hidden></div>
         <div class="portal-actions">
           <button class="button button-primary" id="modal-save-btn" type="submit">保存</button>
           <button class="button button-secondary" id="modal-cancel-btn" type="button">取消</button>
@@ -297,11 +333,40 @@
       $("st-verified").textContent = overview.stats.verified;
       $("st-disabled").textContent = overview.stats.disabled;
       $("st-today").textContent = overview.stats.today_registered;
+      const visits = overview.visits || {};
+      $("st-visits-total").textContent = visits.total || 0;
+      $("st-visits-today").textContent = visits.today || 0;
+      $("st-visits-unique").textContent = visits.unique_ips || 0;
       renderAccounts();
+      renderVisits();
       renderSenders();
       renderOutbox();
       renderBlocklist();
       renderAudit();
+    }
+
+    function renderVisits() {
+      const v = overview.visits || {};
+      $("v-total").textContent = v.total || 0;
+      $("v-today").textContent = v.today || 0;
+      $("v-unique").textContent = v.unique_ips || 0;
+      const recent = v.recent || [];
+      $("visits-tbody").innerHTML = recent.length ? recent.map((item) =>
+        '<tr><td class="mono small">' + esc(fmtTime(item.at)) + '</td>' +
+        '<td class="mono small">' + esc(item.path) + '</td>' +
+        '<td class="mono small">' + esc(item.ip) + '</td></tr>'
+      ).join("") : '<tr><td colspan="3" class="empty-row">还没有官网访问记录</td></tr>';
+      const daily = v.daily || [];
+      $("visits-daily-tbody").innerHTML = daily.length ? daily.map((d) =>
+        '<tr><td class="mono">' + esc(d.date) + '</td><td class="mono">' + esc(d.count) + '</td></tr>'
+      ).join("") : '<tr><td colspan="2" class="empty-row">还没有每日统计</td></tr>';
+      const visitors = v.visitors || [];
+      $("visits-ip-tbody").innerHTML = visitors.length ? visitors.map((u) =>
+        '<tr><td class="mono small">' + esc(u.ip) + '</td>' +
+        '<td class="mono">' + esc(u.count) + '</td>' +
+        '<td class="mono small">' + esc(fmtTime(u.first_seen)) + '</td>' +
+        '<td class="mono small">' + esc(fmtTime(u.last_seen)) + '</td></tr>'
+      ).join("") : '<tr><td colspan="4" class="empty-row">还没有来源 IP 记录</td></tr>';
     }
 
     // ---------------- 账号管理 ----------------
@@ -312,18 +377,22 @@
         !q || a.username.toLowerCase().includes(q) || a.email.toLowerCase().includes(q));
       const tb = $("acc-tbody");
       if (!list.length) {
-        tb.innerHTML = '<tr><td colspan="7" class="empty-row">' + (q ? "没有匹配的账号" : "还没有账号，点「新增账号」或让用户从注册页注册") + "</td></tr>";
+        tb.innerHTML = '<tr><td colspan="9" class="empty-row">' + (q ? "没有匹配的账号" : "还没有账号，点「新增账号」或让用户从注册页注册") + "</td></tr>";
         return;
       }
       tb.innerHTML = list.map((a) => {
         const active = a.status === "active";
+        const history = a.login_history || [];
+        const histTitle = history.length ? history.map((h) => fmtTime(h.at) + "  " + (h.ip || "—")).join("\n") : "暂无登录记录";
         return '<tr>' +
           '<td><strong>' + esc(a.username) + '</strong></td>' +
           '<td>' + esc(a.email) + '</td>' +
           '<td><span class="badge ' + (active ? "ok" : "danger") + '">' + (active ? "正常" : "已停用") + '</span></td>' +
           '<td><span class="badge ' + (a.verified ? "ok" : "warn") + '">' + (a.verified ? "已验证" : "未验证") + '</span></td>' +
           '<td class="mono small">' + esc(fmtTime(a.created_at)) + '</td>' +
-          '<td class="mono small">' + esc(fmtTime(a.last_login)) + '</td>' +
+          '<td class="mono small">' + esc(a.register_ip || "—") + '</td>' +
+          '<td class="mono small" title="' + esc(histTitle) + '">' + esc(fmtTime(a.last_login)) + (a.login_count ? ' <span class="muted">(' + esc(a.login_count) + '次)</span>' : '') + '</td>' +
+          '<td class="mono small">' + esc(a.last_login_ip || "—") + '</td>' +
           '<td class="actions">' +
             '<button class="mini-btn primary" data-aact="edit" data-id="' + esc(a.id) + '">编辑</button>' +
             '<button class="mini-btn" data-aact="reset" data-id="' + esc(a.id) + '">重置密码</button>' +
@@ -393,6 +462,23 @@
       $("modal-username-row").hidden = !showUser;
       $("modal-email-row").hidden = !showEmail;
       $("modal-password-row").hidden = !showPw;
+      const histBox = $("modal-history");
+      if (acct) {
+        const hist = acct.login_history || [];
+        const lines = [];
+        lines.push("注册：" + fmtTime(acct.created_at) + "  IP " + (acct.register_ip || "—"));
+        lines.push("最近登录：" + fmtTime(acct.last_login) + "  IP " + (acct.last_login_ip || "—") + "  共 " + (acct.login_count || 0) + " 次");
+        if (hist.length) {
+          lines.push("登录记录：");
+          hist.slice().reverse().forEach((h) => lines.push("  " + fmtTime(h.at) + "  " + (h.ip || "—")));
+        }
+        histBox.textContent = lines.join("\n");
+        histBox.style.whiteSpace = "pre-line";
+        histBox.hidden = false;
+      } else {
+        histBox.hidden = true;
+        histBox.textContent = "";
+      }
       if (mode === "add") {
         $("modal-title").textContent = "新增账号";
         $("modal-lead").textContent = "直接创建一个已验证账号，无需邮箱验证码。";

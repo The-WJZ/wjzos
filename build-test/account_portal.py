@@ -156,6 +156,7 @@ def _default_store():
         "outbox": [],
         "audit": [],
         "rate": {},
+        "site_visits": {"total": 0, "unique_ips": {}, "daily": {}, "recent": []},
     }
 
 
@@ -204,6 +205,14 @@ def _ensure_loaded():
             base = _default_store()
             for k, v in base.items():
                 _STORE.setdefault(k, v)
+            sv = _STORE.get("site_visits")
+            if not isinstance(sv, dict):
+                sv = {"total": 0, "unique_ips": {}, "daily": {}, "recent": []}
+                _STORE["site_visits"] = sv
+            sv.setdefault("total", 0)
+            sv.setdefault("unique_ips", {})
+            sv.setdefault("daily", {})
+            sv.setdefault("recent", [])
         if _CONFIG is None:
             if os.path.exists(CONFIG_FILE):
                 try:
@@ -233,6 +242,51 @@ def add_audit(store, actor, action, detail):
     store["audit"].append({"at": now_iso(), "actor": actor, "action": action, "detail": detail})
     if len(store["audit"]) > 500:
         store["audit"] = store["audit"][-500:]
+
+
+def record_site_visit(handler, path):
+    """记录官网页面访问次数、时间与来源 IP（每个 HTML 页面加载记 1 次）。"""
+    with _LOCK:
+        store, _ = _ensure_loaded()
+        sv = store.setdefault("site_visits", {"total": 0, "unique_ips": {}, "daily": {}, "recent": []})
+        sv.setdefault("total", 0)
+        sv.setdefault("unique_ips", {})
+        sv.setdefault("daily", {})
+        sv.setdefault("recent", [])
+        ip = client_ip(handler) or "unknown"
+        now = now_iso()
+        day = today_str()
+        sv["total"] = int(sv.get("total", 0)) + 1
+        sv["daily"][day] = int(sv["daily"].get(day, 0)) + 1
+        rec = sv["unique_ips"].get(ip) or {"first_seen": now, "last_seen": now, "count": 0}
+        rec["last_seen"] = now
+        rec["count"] = int(rec.get("count", 0)) + 1
+        sv["unique_ips"][ip] = rec
+        sv["recent"].append({"at": now, "ip": ip, "path": path})
+        if len(sv["recent"]) > 2000:
+            sv["recent"] = sv["recent"][-2000:]
+        save_store()
+
+
+def site_visits_payload(store):
+    sv = store.get("site_visits") or {}
+    daily = sv.get("daily") or {}
+    daily_list = [{"date": d, "count": int(c)} for d, c in sorted(daily.items(), reverse=True)]
+    recent = list(reversed((sv.get("recent") or [])[-200:]))
+    unique_ips = sv.get("unique_ips") or {}
+    unique_recent = sorted(
+        ({"ip": ip, "count": int(v.get("count", 0) or 0),
+          "first_seen": v.get("first_seen", ""), "last_seen": v.get("last_seen", "")}
+         for ip, v in unique_ips.items()),
+        key=lambda x: x["last_seen"], reverse=True)
+    return {
+        "total": int(sv.get("total", 0) or 0),
+        "today": int(daily.get(today_str(), 0) or 0),
+        "unique_ips": len(unique_ips),
+        "daily": daily_list[:60],
+        "recent": recent,
+        "visitors": unique_recent[:200],
+    }
 
 
 def normalize_domain(value):
@@ -313,7 +367,11 @@ def account_public(a):
         "status": a.get("status", "active"),
         "created_at": a.get("created_at", ""),
         "updated_at": a.get("updated_at", ""),
+        "register_ip": a.get("register_ip", ""),
         "last_login": a.get("last_login", ""),
+        "last_login_ip": a.get("last_login_ip", ""),
+        "login_count": int(a.get("login_count", 0) or 0),
+        "login_history": list((a.get("login_history") or [])[-20:]),
     }
 
 
@@ -594,11 +652,13 @@ def build_csv(accounts):
     out = io.StringIO()
     out.write("\ufeff")
     w = csv.writer(out)
-    w.writerow(["id", "用户名", "邮箱", "状态", "邮箱已验证", "创建时间", "最近登录", "更新时间"])
+    w.writerow(["id", "用户名", "邮箱", "状态", "邮箱已验证", "注册时间", "注册IP", "最近登录", "最近登录IP", "登录次数", "更新时间"])
     for a in sorted(accounts, key=lambda x: x.get("created_at", ""), reverse=True):
         w.writerow([a.get("id", ""), a.get("username", ""), a.get("email", ""),
                     a.get("status", "active"), "是" if a.get("verified") else "否",
-                    a.get("created_at", ""), a.get("last_login", ""), a.get("updated_at", "")])
+                    a.get("created_at", ""), a.get("register_ip", ""),
+                    a.get("last_login", ""), a.get("last_login_ip", ""),
+                    int(a.get("login_count", 0) or 0), a.get("updated_at", "")])
     return out.getvalue().encode("utf-8")
 
 
@@ -637,6 +697,7 @@ def overview_payload(store, config):
             "defaults": sorted(DISPOSABLE_DOMAINS),
         },
         "admin_uses_default_password": verify_password(DEFAULT_ADMIN_PASSWORD, config.get("admin_password_hash", "")),
+        "visits": site_visits_payload(store),
         "server_time": now_iso(),
     }
 
@@ -821,12 +882,15 @@ def dispatch_post(handler, path, body, store, config):
             "id": aid, "username": username, "email": email,
             "password_hash": hash_password(password),
             "verified": True, "status": "active",
-            "created_at": now, "updated_at": now, "last_login": now,
+            "created_at": now, "updated_at": now,
+            "register_ip": ip,
+            "last_login": now, "last_login_ip": ip,
+            "login_count": 1, "login_history": [{"at": now, "ip": ip}],
         }
         store["accounts"][aid] = acct
         store["pending_codes"].pop(email, None)
         token = new_session(store, aid, handler)
-        add_audit(store, email, "register", "新账号注册：%s <%s>" % (username, email))
+        add_audit(store, email, "register", "新账号注册：%s <%s>（IP %s）" % (username, email, ip))
         save_store()
         json_reply(handler, 200, {"ok": True, "user": account_public(acct), "message": "注册成功"},
                    {"Set-Cookie": session_cookie(USER_COOKIE, token, 7 * 24 * 3600)})
@@ -850,9 +914,16 @@ def dispatch_post(handler, path, body, store, config):
         if acct.get("status") != "active":
             raise ApiError(403, "账号已被停用，请联系管理员")
         store["rate"].pop(fail_key, None)
-        acct["last_login"] = now_iso()
+        login_now = now_iso()
+        acct["last_login"] = login_now
+        acct["last_login_ip"] = ip
+        acct["login_count"] = int(acct.get("login_count", 0) or 0) + 1
+        hist = acct.setdefault("login_history", [])
+        hist.append({"at": login_now, "ip": ip})
+        if len(hist) > 100:
+            acct["login_history"] = hist[-100:]
         token = new_session(store, acct["id"], handler)
-        add_audit(store, acct.get("email", ""), "login", "账号登录：%s" % acct.get("username", ""))
+        add_audit(store, acct.get("email", ""), "login", "账号登录：%s（IP %s）" % (acct.get("username", ""), ip))
         save_store()
         json_reply(handler, 200, {"ok": True, "user": account_public(acct)},
                    {"Set-Cookie": session_cookie(USER_COOKIE, token, 7 * 24 * 3600)})
@@ -994,7 +1065,7 @@ def dispatch_post(handler, path, body, store, config):
         return
 
     if path == "/api/admin/account":
-        admin_account_action(body, store, config)
+        admin_account_action(body, store, config, client_ip(handler))
         save_store()
         json_reply(handler, 200, {"ok": True})
         return
@@ -1029,7 +1100,7 @@ def dispatch_post(handler, path, body, store, config):
     raise ApiError(404, "接口不存在")
 
 
-def admin_account_action(body, store, config):
+def admin_account_action(body, store, config, admin_ip=""):
     action = (body.get("action") or "").strip()
     accounts = store["accounts"]
     if action == "create":
@@ -1046,9 +1117,12 @@ def admin_account_action(body, store, config):
             "id": aid, "username": username, "email": email,
             "password_hash": hash_password(password),
             "verified": bool(body.get("verified", True)), "status": "active",
-            "created_at": now, "updated_at": now, "last_login": "",
+            "created_at": now, "updated_at": now,
+            "register_ip": admin_ip or "admin",
+            "last_login": "", "last_login_ip": "",
+            "login_count": 0, "login_history": [],
         }
-        add_audit(store, "admin", "account_create", "新增账号：%s <%s>" % (username, email))
+        add_audit(store, "admin", "account_create", "新增账号：%s <%s>（管理员 IP %s）" % (username, email, admin_ip or "unknown"))
         return
 
     aid = (body.get("id") or "").strip()
