@@ -16,7 +16,7 @@ jobs:
       - name: Download ISO release asset
         run: |
           set -euo pipefail
-          curl -sSL -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/octet-stream" -o wjzos.iso "https://api.github.com/repos/The-WJZ/wjzos/releases/assets/921811980"
+          curl -sSL -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/octet-stream" -o wjzos.iso "https://api.github.com/repos/The-WJZ/wjzos/releases/assets/921847327"
           ls -l wjzos.iso
           echo "1331d6671c2257676065ff8c9fd8ff98428418e85e7a0dad2d8e989e2e711ec4  wjzos.iso" | sha256sum -c -
       - name: Commit ISO
