@@ -309,21 +309,65 @@ const Module = {
 };
 
 // ---------- 读取内核、initrd 与 ROM ----------
+// 页面本体与 Service Worker 在 GitHub Pages（同源，才能注册跨源隔离组件）；
+// 大文件走国内可访问的 gh-proxy 加速节点，并用 gzip 压缩传输后在浏览器本地解压。
+const PROXY = 'https://gh-proxy.org/https://raw.githubusercontent.com/The-WJZ/wjzos/main/demo/';
 const romNames = ['bios-256k.bin', 'vgabios-stdvga.bin', 'kvmvapic.bin', 'linuxboot_dma.bin', 'multiboot_dma.bin'];
 const NO_CACHE = { cache: 'no-store' };
+const canGzip = typeof DecompressionStream === 'function';
 setStage('正在准备 WJZOS 内核…', '加载内核、初始化内存盘与虚拟硬件 ROM', '正在加载内核资源…');
 setProgress(0);
-const fetchBytes = async (name, label) => {
+
+async function fetchDirect(name) {
+  try {
+    const r = await fetch(PROXY + name, { cache: 'force-cache' });
+    if (r.ok) return await r.arrayBuffer();
+  } catch (e) { console.warn('[proxy fetch failed]', name, e); }
   const r = await fetch('./' + name, NO_CACHE);
-  if (!r.ok) throw new Error(`${label || name} 下载失败（HTTP ${r.status}）`);
+  if (!r.ok) throw new Error(`${name} 下载失败（HTTP ${r.status}）`);
   return r.arrayBuffer();
-};
+}
+
+async function fetchGz(name, rawName, label, onProgress) {
+  if (canGzip) {
+    try {
+      const r = await fetch(PROXY + name, { cache: 'force-cache' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const total = Number(r.headers.get('content-length')) || 0;
+      let bytes;
+      const reader = r.body && r.body.getReader ? r.body.getReader() : null;
+      if (reader) {
+        const chunks = []; let got = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value); got += value.length;
+          if (onProgress) onProgress(got, total || got);
+        }
+        bytes = new Uint8Array(got);
+        let off = 0;
+        for (const ch of chunks) { bytes.set(ch, off); off += ch.length; }
+      } else {
+        bytes = new Uint8Array(await r.arrayBuffer());
+      }
+      const decompressed = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+      return await new Response(decompressed).arrayBuffer();
+    } catch (e) {
+      console.warn('[gzip/proxy failed, fallback]', name, e);
+    }
+  }
+  return fetchDirect(rawName);
+}
+
 let kernelBuf, initrdBuf, romBufs;
 try {
   [kernelBuf, initrdBuf, ...romBufs] = await Promise.all([
-    fetchBytes('WJZKernel32.elf', 'WJZOS 内核'),
-    fetchBytes('initrd.cpio', '初始化内存盘'),
-    ...romNames.map(n => fetchBytes(n)),
+    fetchGz('WJZKernel32.elf.gz', 'WJZKernel32.elf', '内核', (got, total) => {
+      ovSub.textContent = `正在下载 WJZOS 内核 · ${(got / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`;
+      setProgress(1 + Math.min(1, got / total) * 8);
+    }),
+    fetchDirect('initrd.cpio'),
+    ...romNames.map(n => fetchDirect(n)),
   ]);
 } catch (e) {
   showFatal('资源加载失败', (e && e.message) || String(e));
@@ -333,6 +377,20 @@ try {
 const baseUrl = new URL('./', import.meta.url).href;
 Module.locateFile = (path) => new URL(path, baseUrl).href;
 Module.mainScriptUrlOrBlob = new URL('./out.js', import.meta.url).href;
+
+// 下载并本地解压 ~40 MB 的 QEMU wasm（gzip 后约 14 MB），交给 Emscripten 直接编译
+setStage('正在下载 QEMU 虚拟化引擎…', '从加速节点下载压缩后的 WebAssembly，并在本地解压', '正在下载 QEMU/WASM 引擎…');
+let wasmBuf = null;
+try {
+  wasmBuf = await fetchGz('qemu-system-x86_64.wasm.gz', 'qemu-system-x86_64.wasm', 'QEMU 引擎', (got, total) => {
+    ovSub.textContent = `正在下载 QEMU 引擎 · ${(got / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`;
+    setProgress(10 + Math.min(1, got / total) * 22);
+  });
+} catch (e) {
+  showFatal('虚拟机引擎下载失败', (e && e.message) || String(e) + '。请检查网络后重新加载。');
+  throw e;
+}
+Module.wasmBinary = new Uint8Array(wasmBuf);
 Module.arguments = [
   '-nographic', '-M', 'pc', '-m', '128M', '-accel', 'tcg,tb-size=256',
   '-L', '/pack-rom/',
@@ -400,7 +458,7 @@ function decodeTile(tileIdx, len) {
   lastTileAt = performance.now();
   if (!ready) {
     const total = Math.max(1, fcols * Math.ceil(fh / 32));
-    setProgress(Math.min(99, tiles / total * 100));
+    setProgress(25 + Math.min(74, tiles / total * 74));
     ovSub.textContent = `正在绘制桌面 · ${Math.min(tiles, total)} / ${total} 图块`;
   }
 }
@@ -514,8 +572,8 @@ const metaTimer = setInterval(() => {
 }, 1000);
 
 // ---------- 启动 qemu-wasm ----------
-setStage('正在加载虚拟化引擎…', '下载并编译约 40 MB 的 QEMU WebAssembly，纯本地执行', '正在加载 QEMU/WASM 引擎…');
-setProgress(1);
+setStage('正在初始化 QEMU 引擎…', '编译 WebAssembly、分配虚拟内存并准备虚拟 CPU', '正在初始化 QEMU/WASM 引擎…');
+setProgress(33);
 try {
   await initEmscriptenModule(Module);
   setStage('正在启动 WJZOS 内核…', '初始化虚拟 CPU、内存与串口', '正在启动 WJZOS 内核…');
