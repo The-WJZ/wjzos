@@ -313,7 +313,7 @@ const Module = {
 // 页面本体与 Service Worker 在 GitHub Pages（同源，才能注册跨源隔离组件）；
 // 大文件走国内可访问的 gh-proxy 加速节点，并用 gzip 压缩传输后在浏览器本地解压。
 const PROXY = 'https://gh-proxy.org/https://raw.githubusercontent.com/The-WJZ/wjzos/main/demo/';
-const ASSET_V = '20261222f'; // 更新大文件后必须改版本号，绕开旧缓存
+const ASSET_V = '20261222g'; // 更新大文件后必须改版本号，绕开旧缓存
 const assetUrl = (name) => PROXY + name + '?v=' + ASSET_V;
 const romNames = ['bios-256k.bin', 'vgabios-stdvga.bin', 'kvmvapic.bin', 'linuxboot_dma.bin', 'multiboot_dma.bin'];
 const NO_CACHE = { cache: 'no-store' };
