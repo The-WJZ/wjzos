@@ -155,7 +155,7 @@ canvas{display:block;width:100%;height:auto;aspect-ratio:4/3;background:#000;out
     <article class="card"><span class="ico">02 / REAL KERNEL</span><h3>运行的是真实 WJZOS 内核</h3><p>页面加载的是与 ISO 相同来源的 WJZKernel x86_64 内核，由软件帧缓冲把桌面画面实时传到网页画布。</p></article>
     <article class="card"><span class="ico">03 / TOUCH &amp; KEYS</span><h3>触屏与键盘都能用</h3><p>iPad 上直接用手指点击、拖动桌面；电脑上点击画面后可尝试用键盘操作（Enter 确认、方向键移动、Backspace 删除）。</p></article>
   </section>
-  <p class="note">纯静态页面 · 无需注册或登录 · 首次打开会自动注册跨源隔离组件并刷新一次，之后由浏览器缓存加速。在线版只转发桌面画面，「终端 / 回到命令行」入口暂不可用，请先体验桌面、菜单与窗口。</p>
+  <p class="note">纯静态页面 · 无需注册或登录 · 首次打开会自动注册跨源隔离组件并刷新一次，之后由浏览器缓存加速。在线版支持桌面、菜单、窗口与终端命令行，打开终端后可直接用键盘输入命令。</p>
 </main>
 
 <script type="module">
@@ -313,7 +313,7 @@ const Module = {
 // 页面本体与 Service Worker 在 GitHub Pages（同源，才能注册跨源隔离组件）；
 // 大文件走国内可访问的 gh-proxy 加速节点，并用 gzip 压缩传输后在浏览器本地解压。
 const PROXY = 'https://gh-proxy.org/https://raw.githubusercontent.com/The-WJZ/wjzos/main/demo/';
-const ASSET_V = '20261222d'; // 更新大文件后必须改版本号，绕开旧缓存
+const ASSET_V = '20261222e'; // 更新大文件后必须改版本号，绕开旧缓存
 const assetUrl = (name) => PROXY + name + '?v=' + ASSET_V;
 const romNames = ['bios-256k.bin', 'vgabios-stdvga.bin', 'kvmvapic.bin', 'linuxboot_dma.bin', 'multiboot_dma.bin'];
 const NO_CACHE = { cache: 'no-store' };
