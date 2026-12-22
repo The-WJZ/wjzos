@@ -313,6 +313,8 @@ const Module = {
 // 页面本体与 Service Worker 在 GitHub Pages（同源，才能注册跨源隔离组件）；
 // 大文件走国内可访问的 gh-proxy 加速节点，并用 gzip 压缩传输后在浏览器本地解压。
 const PROXY = 'https://gh-proxy.org/https://raw.githubusercontent.com/The-WJZ/wjzos/main/demo/';
+const ASSET_V = '20261222d'; // 更新大文件后必须改版本号，绕开旧缓存
+const assetUrl = (name) => PROXY + name + '?v=' + ASSET_V;
 const romNames = ['bios-256k.bin', 'vgabios-stdvga.bin', 'kvmvapic.bin', 'linuxboot_dma.bin', 'multiboot_dma.bin'];
 const NO_CACHE = { cache: 'no-store' };
 const canGzip = typeof DecompressionStream === 'function';
@@ -321,10 +323,10 @@ setProgress(0);
 
 async function fetchDirect(name) {
   try {
-    const r = await fetch(PROXY + name, { cache: 'force-cache' });
+    const r = await fetch(assetUrl(name), { cache: 'force-cache' });
     if (r.ok) return await r.arrayBuffer();
   } catch (e) { console.warn('[proxy fetch failed]', name, e); }
-  const r = await fetch('./' + name, NO_CACHE);
+  const r = await fetch('./' + name + '?v=' + ASSET_V, NO_CACHE);
   if (!r.ok) throw new Error(`${name} 下载失败（HTTP ${r.status}）`);
   return r.arrayBuffer();
 }
@@ -332,7 +334,7 @@ async function fetchDirect(name) {
 async function fetchGz(name, rawName, label, onProgress) {
   if (canGzip) {
     try {
-      const r = await fetch(PROXY + name, { cache: 'force-cache' });
+      const r = await fetch(assetUrl(name), { cache: 'force-cache' });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const total = Number(r.headers.get('content-length')) || 0;
       let bytes;
