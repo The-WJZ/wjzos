@@ -522,7 +522,13 @@ onSerialData = (data) => {
     if (mode === 'header') {
       if (b === 10) {
         const parts = header.trim().split(/\s+/).map(Number);
-        if (parts.length >= 4) { resetCanvas(parts[0], parts[1], parts[2]); mode = 'frames'; fstate = 0; }
+        if (parts.length >= 4) {
+          resetCanvas(parts[0], parts[1], parts[2]); mode = 'frames'; fstate = 0;
+          // 原始握手串可能在串口里残留有效十六进制字符 (F/B/1)，先用非十六进制
+          // 分隔符 '!' 让内核重置 nibble 对齐，再开始十六进制协议。
+          inQueue.length = 0;
+          queueInputRaw([0x21]);
+        }
         else { mode = 'boot'; tail = ''; }
       } else {
         header += String.fromCharCode(b);
