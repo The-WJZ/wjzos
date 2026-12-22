@@ -294,7 +294,8 @@ pty = {
   onReadable(cb) {
     readableCbs.add(cb);
     if (inQueue.length > 0) {
-      setTimeout(() => { if (readableCbs.delete(cb)) { try { cb(); } catch (e) { console.error('[kick cb]', e); } } }, 0);
+      readableCbs.delete(cb);
+      try { cb(); } catch (e) { console.error('[kick cb]', e); }
     }
     return { dispose() { readableCbs.delete(cb); } };
   },
@@ -417,7 +418,7 @@ let img = null;
 let fstate = 0, headerPos = 0, payloadPos = 0, curTile = 0, curLen = 0;
 const hdr = new Uint8Array(4);
 const payload = new Uint8Array(3072);
-let tiles = 0, lastTileAt = 0;
+let tiles = 0, lastTileAt = 0, lastSerialAt = performance.now();
 let wakeTimer = null, lastAckAt = performance.now();
 let bootAscii = '', hsStarted = false;
 let kdbg = [], acks = 0;
@@ -469,6 +470,7 @@ function scheduleWake(delay) {
     wakeTimer = null;
     if (mode !== 'frames') return;
     if (inQueue.length === 0) queueInput([0]);
+    else notifyReadable();
   }, delay || 0);
 }
 
@@ -490,6 +492,7 @@ const readyWatch = setInterval(() => {
 }, 400);
 
 onSerialData = (data) => {
+  lastSerialAt = performance.now();
   if (!hsStarted) {
     for (let q = 0; q < data.length; q++) {
       const c = data[q];
@@ -556,11 +559,19 @@ onSerialData = (data) => {
 
 // 握手与保底唤醒：握手前发 0x00 表示“未握手”，内核到桌面后发 8 字节握手串
 const HS = new Uint8Array([0xA5, 0x5A, 0x57, 0x4A, 0x5A, 0x46, 0x42, 0x31]);
+// 握手与保底唤醒：启动阶段绝不要往串口灌 0x00！内核 serial_init() 做回环自检时
+// 若 RX FIFO 里正好有新到的 0x00，会误判为“没有串口”(g_serial_ready=0)，之后
+// 内核再也不输出任何日志，页面永远停在“正在启动内核”。
 const bootTimer = setInterval(() => {
-  if (mode === 'boot') queueInputRaw(hsStarted ? HS : [0]);
-  else if (mode === 'header') queueInput([0]); // 持续唤醒 QEMU，把卡在串口缓冲里的帧头剩余字节冲出来
-  else if (mode === 'frames' && inQueue.length === 0 && performance.now() - lastAckAt > 450 && performance.now() - lastPushAt > 250) {
-    queueInput([0]);
+  const now = performance.now();
+  if (mode === 'boot') {
+    // 内核串口自检会写 0xAE 再读回；用 0xAE 当启动唤醒字节，即使它正好在
+    // 回环自检窗口到达 RX FIFO，读回的首字节仍是 0xAE，自检不会误判。
+    queueInputRaw(hsStarted ? HS : [0xAE]);
+  } else if (mode === 'header') {
+    if (now - lastSerialAt > 400 && inQueue.length === 0) queueInput([0]);
+  } else if (mode === 'frames' && now - lastAckAt > 450 && now - lastPushAt > 250) {
+    if (inQueue.length === 0) queueInput([0]); else notifyReadable();
   }
 }, 150);
 
