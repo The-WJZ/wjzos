@@ -1,0 +1,629 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0B0E14">
+<meta name="description" content="在线体验 WJZOS：纯前端 WebAssembly 运行真实 x86_64 内核，无需服务器、无需安装。支持 iPad 触屏与桌面浏览器。">
+<title>在线体验 WJZOS — 在浏览器中运行</title>
+<link rel="icon" href="data:,">
+<script src="./coi-serviceworker.js"></script>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#0B0E14; --panel:#12161F; --panel2:#171D28; --border:#1F2633;
+  --text:#E6E9EF; --muted:#A1AABD; --accent:#35D0A5; --accent-ink:#06251D;
+  --danger:#FF7A7A; --radius:12px;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0; color:var(--text); background-color:var(--bg);
+  background-image:linear-gradient(rgba(138,147,166,.055) 1px,transparent 1px),linear-gradient(90deg,rgba(138,147,166,.055) 1px,transparent 1px);
+  background-size:32px 32px;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC","PingFang SC",sans-serif;
+  font-size:15px; line-height:1.65;
+  -webkit-text-size-adjust:100%;
+}
+a{color:var(--accent);text-underline-offset:4px}
+button{font:inherit}
+button,a{-webkit-tap-highlight-color:transparent}
+.topbar{position:sticky;top:0;z-index:30;background:rgba(11,14,20,.92);border-bottom:1px solid var(--border);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.topbar-inner{width:min(1160px,calc(100% - 32px));margin:0 auto;min-height:60px;display:flex;align-items:center;gap:14px}
+.brand{display:inline-flex;align-items:center;gap:10px;color:var(--text);text-decoration:none;font-weight:750;letter-spacing:.04em;white-space:nowrap}
+.brand-mark{display:grid;place-items:center;width:29px;height:29px;border:1px solid var(--accent);color:var(--accent);border-radius:6px;font-family:ui-monospace,monospace;font-size:14px}
+.tag{color:var(--muted);font-size:11px;font-weight:600;border:1px solid var(--border);padding:1px 6px;border-radius:4px;letter-spacing:.04em}
+.top-actions{margin-left:auto;display:flex;align-items:center;gap:8px}
+.ghost-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:36px;padding:6px 12px;color:var(--text);background:var(--panel);border:1px solid var(--border);border-radius:8px;text-decoration:none;font-size:13px;cursor:pointer;white-space:nowrap}
+.ghost-btn:hover{border-color:var(--muted)}
+.ghost-btn:active{transform:translateY(1px)}
+main{width:min(1160px,calc(100% - 32px));margin:0 auto;padding-bottom:56px}
+.hero{padding:34px 0 20px;text-align:center}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;margin:0 0 10px;color:var(--accent);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;font-weight:700;letter-spacing:.13em}
+.eyebrow-dot{width:7px;height:7px;border-radius:50%;background:var(--accent)}
+h1{margin:0 0 10px;font-size:clamp(30px,4.6vw,46px);line-height:1.18;letter-spacing:-.035em}
+h1 span{color:var(--accent)}
+.hero p{margin:0 auto;max-width:680px;color:var(--muted);font-size:14px}
+.stage{margin:0 auto;max-width:1120px}
+.screen-shell{position:relative;width:100%;background:#000;border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;box-shadow:0 26px 80px rgba(0,0,0,.5),0 0 0 1px rgba(53,208,165,.06) inset}
+canvas{display:block;width:100%;height:auto;aspect-ratio:4/3;background:#000;outline:none;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:default}
+.overlay{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;text-align:center;background:radial-gradient(ellipse at 50% 35%,#121b28 0%,#080b10 72%);transition:opacity .45s ease,visibility .45s}
+.overlay.hidden{opacity:0;visibility:hidden;pointer-events:none}
+.spinner{width:42px;height:42px;border-radius:50%;border:3px solid rgba(53,208,165,.18);border-top-color:var(--accent);animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.ov-title{font-size:18px;font-weight:700;letter-spacing:-.01em}
+.ov-sub{color:var(--muted);font-size:13px;max-width:520px;min-height:21px}
+.bar{width:min(340px,76%);height:5px;border-radius:99px;background:#1c2635;overflow:hidden;margin-top:4px}
+.bar i{display:block;height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,#249b7a,var(--accent));transition:width .25s ease}
+.ov-meta{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--muted);letter-spacing:.04em}
+.ov-tip{margin-top:6px;color:#7f8ca3;font-size:12px;max-width:520px}
+.fatal{position:absolute;inset:0;z-index:8;display:none;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;text-align:center;background:#0b0f16}
+.fatal.show{display:flex}
+.fatal h2{margin:0;font-size:18px;color:var(--danger)}
+.fatal p{margin:0;color:var(--muted);font-size:13px;max-width:520px}
+.fatal button{margin-top:8px;min-height:38px;padding:8px 16px;border:0;border-radius:8px;background:var(--accent);color:var(--accent-ink);font-weight:700;cursor:pointer}
+.hintbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-height:42px;padding:8px 12px;margin-top:10px;background:var(--panel);border:1px solid var(--border);border-radius:9px;color:var(--muted);font-size:12px}
+.state-dot{width:8px;height:8px;border-radius:50%;background:#e0a83a;flex:none}
+.state-dot.ready{background:var(--accent);box-shadow:0 0 0 3px rgba(53,208,165,.16)}
+.state-dot.err{background:var(--danger)}
+.hintbar .state-text{color:var(--text);font-weight:600}
+.hintbar .sep{opacity:.45}
+.hintbar .grow{flex:1}
+.kbd{display:inline-block;padding:1px 6px;border:1px solid var(--border);border-bottom-width:2px;border-radius:5px;background:var(--panel2);color:var(--muted);font-family:ui-monospace,monospace;font-size:11px}
+.info-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:18px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px 16px}
+.card h3{margin:0 0 4px;font-size:14px}
+.card p{margin:0;color:var(--muted);font-size:13px}
+.card .ico{font-family:ui-monospace,monospace;color:var(--accent);font-size:12px;display:block;margin-bottom:6px;letter-spacing:.08em}
+.note{margin-top:16px;color:#7f8ca3;font-size:12px;text-align:center}
+.stage:fullscreen{max-width:none;width:100vw;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#000;padding:0}
+.stage:fullscreen .screen-shell{width:min(100vw,calc(100vh * 4 / 3));max-width:none;border:0;border-radius:0;box-shadow:none}
+.stage:fullscreen .hintbar{display:none}
+.stage.pseudo-fs{position:fixed;inset:0;z-index:100;max-width:none;width:100vw;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#000;padding:0}
+.stage.pseudo-fs .screen-shell{width:min(100vw,calc(100vh * 4 / 3));max-width:none;border:0;border-radius:0;box-shadow:none}
+.stage.pseudo-fs .hintbar{display:none}
+@media (max-width:720px){
+  .topbar-inner{width:calc(100% - 20px);min-height:54px;gap:8px}
+  .tag{display:none}
+  .ghost-btn{padding:6px 9px;font-size:12px}
+  .ghost-btn .wide{display:none}
+  main{width:calc(100% - 16px)}
+  .hero{padding:22px 0 14px}
+  .hero p{font-size:13px}
+  .info-grid{grid-template-columns:1fr}
+  .hintbar .kbd{display:none}
+  .hintbar .grow{display:none}
+  .overlay{gap:8px;padding:14px}
+  .spinner{width:34px;height:34px}
+  .ov-title{font-size:15px}
+  .ov-sub,.ov-tip{font-size:12px}
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="./index.html" aria-label="WJZOS 在线体验">
+      <span class="brand-mark">W</span><span>WJZOS</span><span class="tag">ONLINE DEMO</span>
+    </a>
+    <div class="top-actions">
+      <a class="ghost-btn" href="https://github.com/The-WJZ/wjzos" target="_blank" rel="noopener">GitHub <span class="wide">↗</span></a>
+      <button class="ghost-btn" id="restartBtn" type="button" title="重新加载并启动">↻ <span class="wide">重启</span></button>
+      <button class="ghost-btn" id="fsBtn" type="button" title="全屏">⛶ <span class="wide">全屏</span></button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <p class="eyebrow"><span class="eyebrow-dot"></span> RUNS ENTIRELY IN YOUR BROWSER</p>
+    <h1>在线体验 <span>WJZOS</span></h1>
+    <p>无需安装、无需服务器。真实 x86_64 内核由 QEMU/WASM 在浏览器里本地运行；支持鼠标、触屏和键盘。</p>
+  </section>
+
+  <section class="stage" id="stage">
+    <div class="screen-shell" id="shell">
+      <canvas id="screen" width="1024" height="768" tabindex="0" aria-label="WJZOS 在线桌面，可直接点击或触摸操作"></canvas>
+      <div class="overlay" id="overlay" role="status" aria-live="polite">
+        <div class="spinner" aria-hidden="true"></div>
+        <div class="ov-title" id="ovTitle">正在加载 WJZOS 在线体验…</div>
+        <div class="ov-sub" id="ovSub">纯前端 WebAssembly 运行，不连接任何后端服务器</div>
+        <div class="bar"><i id="bar"></i></div>
+        <div class="ov-meta" id="ovMeta">0%</div>
+        <div class="ov-tip">首次启动需加载约 45 MB 运行资源并模拟 x86_64 启动，通常约 1 分钟，请保持页面打开。</div>
+      </div>
+      <div class="fatal" id="fatal">
+        <h2 id="fatalTitle">无法启动在线体验</h2>
+        <p id="fatalMsg"></p>
+        <button type="button" onclick="location.reload()">重新加载</button>
+      </div>
+    </div>
+    <div class="hintbar" id="hintbar">
+      <span class="state-dot" id="stateDot"></span>
+      <span class="state-text" id="stateText">正在准备运行环境…</span>
+      <span class="sep">·</span>
+      <span id="hintText">就绪后可直接点击或触摸桌面</span>
+      <span class="grow"></span>
+      <span class="kbd">Enter</span><span>确认</span>
+      <span class="kbd">方向键</span><span>移动</span>
+      <span class="kbd">Backspace</span><span>删除</span>
+    </div>
+  </section>
+
+  <section class="info-grid" aria-label="说明">
+    <article class="card"><span class="ico">01 / NO SERVER</span><h3>不依赖后端服务器</h3><p>QEMU 已编译为 WebAssembly，内核、初始化内存盘与虚拟硬件全部在你自己的浏览器里运行，没有远程桌面、隧道或限时链接。</p></article>
+    <article class="card"><span class="ico">02 / REAL KERNEL</span><h3>运行的是真实 WJZOS 内核</h3><p>页面加载的是与 ISO 相同来源的 WJZKernel x86_64 内核，由软件帧缓冲把桌面画面实时传到网页画布。</p></article>
+    <article class="card"><span class="ico">03 / TOUCH &amp; KEYS</span><h3>触屏与键盘都能用</h3><p>iPad 上直接用手指点击、拖动桌面；电脑上点击画面后可尝试用键盘操作（Enter 确认、方向键移动、Backspace 删除）。</p></article>
+  </section>
+  <p class="note">纯静态页面 · 无需注册或登录 · 首次打开会自动注册跨源隔离组件并刷新一次，之后由浏览器缓存加速。</p>
+</main>
+
+<script type="module">
+import initEmscriptenModule from './out.js';
+
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d', { alpha: false });
+const stage = document.getElementById('stage');
+const overlay = document.getElementById('overlay');
+const bar = document.getElementById('bar');
+const ovTitle = document.getElementById('ovTitle');
+const ovSub = document.getElementById('ovSub');
+const ovMeta = document.getElementById('ovMeta');
+const fatalEl = document.getElementById('fatal');
+const fatalTitle = document.getElementById('fatalTitle');
+const fatalMsg = document.getElementById('fatalMsg');
+const stateDot = document.getElementById('stateDot');
+const stateText = document.getElementById('stateText');
+const hintText = document.getElementById('hintText');
+const restartBtn = document.getElementById('restartBtn');
+const fsBtn = document.getElementById('fsBtn');
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const startedAt = performance.now();
+let ready = false, fatalShown = false;
+
+function setStage(title, sub, state) {
+  if (ready || fatalShown) return;
+  if (title) ovTitle.textContent = title;
+  if (sub) ovSub.textContent = sub;
+  if (state) stateText.textContent = state;
+}
+function setProgress(pct) {
+  const p = Math.max(0, Math.min(100, Math.round(pct)));
+  bar.style.width = p + '%';
+  const sec = Math.round((performance.now() - startedAt) / 1000);
+  ovMeta.textContent = p > 0 ? `${p}% · 已用 ${sec}s` : `已等待 ${sec}s`;
+}
+function showFatal(title, msg) {
+  if (fatalShown) return;
+  fatalShown = true;
+  ready = false;
+  fatalTitle.textContent = title || '无法启动在线体验';
+  fatalMsg.textContent = msg || '';
+  fatalEl.classList.add('show');
+  overlay.classList.add('hidden');
+  stateDot.classList.add('err');
+  stateText.textContent = '启动失败';
+}
+window.addEventListener('error', e => console.error('[win error]', e.message));
+window.addEventListener('unhandledrejection', e => console.error('[reject]', e.reason && (e.reason.stack || e.reason.message) || e.reason));
+
+restartBtn.addEventListener('click', () => location.reload());
+function updateFsLabel() {
+  const on = !!document.fullscreenElement || stage.classList.contains('pseudo-fs');
+  fsBtn.innerHTML = (on ? '⤢' : '⛶') + ' <span class="wide">' + (on ? '退出全屏' : '全屏') + '</span>';
+  fsBtn.title = on ? '退出全屏' : '全屏';
+}
+fsBtn.addEventListener('click', async () => {
+  if (!!document.fullscreenElement || stage.classList.contains('pseudo-fs')) {
+    if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch (e) {} }
+    stage.classList.remove('pseudo-fs');
+    updateFsLabel();
+    return;
+  }
+  if (stage.requestFullscreen && document.fullscreenEnabled) {
+    try { await stage.requestFullscreen(); updateFsLabel(); return; } catch (e) {}
+  }
+  stage.classList.add('pseudo-fs');
+  updateFsLabel();
+});
+document.addEventListener('fullscreenchange', updateFsLabel);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && stage.classList.contains('pseudo-fs')) { stage.classList.remove('pseudo-fs'); updateFsLabel(); }
+});
+
+// ---------- 跨源隔离检测（SharedArrayBuffer 所需） ----------
+if (!self.crossOriginIsolated) {
+  setStage('正在启用浏览器运行环境…', '首次打开会自动刷新一次以启用跨源隔离', '正在注册运行环境…');
+  for (let i = 0; i < 45 && !self.crossOriginIsolated; i++) await sleep(150);
+  if (!self.crossOriginIsolated) {
+    showFatal('浏览器未启用所需的跨源隔离', '在线体验需要 HTTPS 下的 SharedArrayBuffer（跨源隔离）。请使用最新版 Safari / Chrome / Edge，并关闭无痕模式后重试；如果刚刚刷新过仍看到此提示，请再手动刷新一次。');
+    throw new Error('crossOriginIsolated unavailable');
+  }
+}
+if (typeof SharedArrayBuffer === 'undefined') {
+  showFatal('浏览器不支持 SharedArrayBuffer', '请升级到最新版 Safari（iOS/iPadOS 15.2+）或 Chrome / Edge。');
+  throw new Error('SharedArrayBuffer unavailable');
+}
+
+// ---------- 虚拟串口 ↔ qemu-wasm ----------
+// QEMU 的 stdio 是带 Ctrl-A(0x01) 转义的 mux 通道，直接送裸二进制会吞字节。
+// 因此发往 PTY 的所有协议字节都编码成两位小写十六进制 ASCII，由内核解码还原。
+const HEX = '0123456789abcdef';
+const inQueue = [];
+const readableCbs = new Set();
+let onSerialData = () => {};
+let pty = null;
+let inPushed = 0, lastPushAt = 0;
+
+function notifyReadable() {
+  const cbs = [...readableCbs];
+  readableCbs.clear();
+  for (const cb of cbs) { try { cb(); } catch (e) { console.error('[readable cb]', e); } }
+}
+// 帧流阶段的键鼠协议走十六进制编码，避免 0x01 被 QEMU stdio mux 当成 Ctrl-A 转义吞掉
+function queueInput(bytes) {
+  lastPushAt = performance.now();
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i] & 0xff;
+    inQueue.push(HEX.charCodeAt((b >> 4) & 15), HEX.charCodeAt(b & 15));
+    inPushed++;
+  }
+  notifyReadable();
+}
+// 握手阶段发裸字节（8 字节握手串里没有 0x01，不走 mux 转义）
+function queueInputRaw(bytes) {
+  lastPushAt = performance.now();
+  for (let i = 0; i < bytes.length; i++) { inQueue.push(bytes[i] & 0xff); inPushed++; }
+  notifyReadable();
+}
+
+pty = {
+  get readable() { return inQueue.length > 0; },
+  get writable() { return true; },
+  read(n) {
+    const count = Math.min(n === undefined ? inQueue.length : n, inQueue.length);
+    return inQueue.splice(0, count);
+  },
+  write(data) { onSerialData(data); return data.length; },
+  ioctl(cmd) {
+    if (cmd === 'TCGETS') return { iflag: 25856, oflag: 5, cflag: 191, lflag: 35387, cc: new Array(32).fill(0) };
+    if (cmd === 'TCSETS') return;
+    if (cmd === 'TIOCGWINSZ') return [80, 24];
+  },
+  onReadable(cb) {
+    readableCbs.add(cb);
+    if (inQueue.length > 0) {
+      setTimeout(() => { if (readableCbs.delete(cb)) { try { cb(); } catch (e) { console.error('[kick cb]', e); } } }, 0);
+    }
+    return { dispose() { readableCbs.delete(cb); } };
+  },
+  onSignal() { return { dispose() {} }; }
+};
+
+const Module = {
+  pty,
+  print: (...a) => console.log('[qemu]', ...a),
+  printErr: (...a) => console.warn('[qemu err]', ...a),
+  onAbort: (what) => { console.error('[qemu abort]', what); showFatal('虚拟机意外中止', '模拟器中止了运行：' + what + '。请点击重新加载再试一次。'); },
+};
+
+// ---------- 读取内核、initrd 与 ROM ----------
+const romNames = ['bios-256k.bin', 'vgabios-stdvga.bin', 'kvmvapic.bin', 'linuxboot_dma.bin', 'multiboot_dma.bin'];
+const NO_CACHE = { cache: 'no-store' };
+setStage('正在准备 WJZOS 内核…', '加载内核、初始化内存盘与虚拟硬件 ROM', '正在加载内核资源…');
+setProgress(0);
+const fetchBytes = async (name, label) => {
+  const r = await fetch('./' + name, NO_CACHE);
+  if (!r.ok) throw new Error(`${label || name} 下载失败（HTTP ${r.status}）`);
+  return r.arrayBuffer();
+};
+let kernelBuf, initrdBuf, romBufs;
+try {
+  [kernelBuf, initrdBuf, ...romBufs] = await Promise.all([
+    fetchBytes('WJZKernel32.elf', 'WJZOS 内核'),
+    fetchBytes('initrd.cpio', '初始化内存盘'),
+    ...romNames.map(n => fetchBytes(n)),
+  ]);
+} catch (e) {
+  showFatal('资源加载失败', (e && e.message) || String(e));
+  throw e;
+}
+
+const baseUrl = new URL('./', import.meta.url).href;
+Module.locateFile = (path) => new URL(path, baseUrl).href;
+Module.mainScriptUrlOrBlob = new URL('./out.js', import.meta.url).href;
+Module.arguments = [
+  '-nographic', '-M', 'pc', '-m', '128M', '-accel', 'tcg,tb-size=256',
+  '-L', '/pack-rom/',
+  '-kernel', '/pack/WJZKernel32.elf', '-initrd', '/pack/initrd.cpio',
+  '-append', 'wjzos.slot=a', '-nic', 'none',
+];
+Module.preRun = [ (mod) => {
+  try { mod.FS.mkdir('/pack-rom'); } catch (e) {}
+  try { mod.FS.mkdir('/pack'); } catch (e) {}
+  mod.FS.writeFile('/pack-rom/bios-256k.bin', new Uint8Array(romBufs[0]));
+  mod.FS.writeFile('/pack-rom/vgabios-stdvga.bin', new Uint8Array(romBufs[1]));
+  mod.FS.writeFile('/pack-rom/kvmvapic.bin', new Uint8Array(romBufs[2]));
+  mod.FS.writeFile('/pack-rom/linuxboot_dma.bin', new Uint8Array(romBufs[3]));
+  mod.FS.writeFile('/pack-rom/multiboot_dma.bin', new Uint8Array(romBufs[4]));
+  mod.FS.writeFile('/pack/WJZKernel32.elf', new Uint8Array(kernelBuf));
+  mod.FS.writeFile('/pack/initrd.cpio', new Uint8Array(initrdBuf));
+} ];
+
+// ---------- 串口帧流接收（WJZFB1 协议） ----------
+let mode = 'boot';
+let tail = '', header = '';
+let fw = 1024, fh = 768, fcols = 32;
+let img = null;
+let fstate = 0, headerPos = 0, payloadPos = 0, curTile = 0, curLen = 0;
+const hdr = new Uint8Array(4);
+const payload = new Uint8Array(3072);
+let tiles = 0, lastTileAt = 0;
+let wakeTimer = null, lastAckAt = performance.now();
+let bootAscii = '', hsStarted = false;
+let kdbg = [], acks = 0;
+
+const lutR = new Uint8Array(32), lutB = new Uint8Array(32), lutG = new Uint8Array(64);
+for (let i = 0; i < 32; i++) { lutR[i] = Math.round(i * 255 / 31); lutB[i] = Math.round(i * 255 / 31); }
+for (let i = 0; i < 64; i++) lutG[i] = Math.round(i * 255 / 63);
+
+function resetCanvas(w, h, cols) {
+  fw = w; fh = h; fcols = cols;
+  canvas.width = w; canvas.height = h;
+  img = ctx.createImageData(w, h);
+  const d = img.data;
+  for (let i = 3; i < d.length; i += 4) d[i] = 255;
+}
+
+function decodeTile(tileIdx, len) {
+  const tx = tileIdx % fcols, ty = Math.floor(tileIdx / fcols);
+  const x0 = tx * 32, y0 = ty * 32;
+  const tw = Math.min(32, fw - x0), th = Math.min(32, fh - y0);
+  if (tw <= 0 || th <= 0) return;
+  const total = tw * th;
+  const data = img.data;
+  let p = 0, n = 0;
+  while (n < total && p + 2 < len + 1) {
+    const run = payload[p] + 1;
+    const c = payload[p + 1] | (payload[p + 2] << 8);
+    p += 3;
+    const r = lutR[(c >> 11) & 31], g = lutG[(c >> 5) & 63], b = lutB[c & 31];
+    for (let k = 0; k < run && n < total; k++, n++) {
+      const px = n % tw, py = (n / tw) | 0;
+      const off = ((y0 + py) * fw + (x0 + px)) * 4;
+      data[off] = r; data[off + 1] = g; data[off + 2] = b; data[off + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0, x0, y0, tw, th);
+  tiles++;
+  lastTileAt = performance.now();
+  if (!ready) {
+    const total = Math.max(1, fcols * Math.ceil(fh / 32));
+    setProgress(Math.min(99, tiles / total * 100));
+    ovSub.textContent = `正在绘制桌面 · ${Math.min(tiles, total)} / ${total} 图块`;
+  }
+}
+
+function scheduleWake(delay) {
+  if (wakeTimer !== null || mode !== 'frames') return;
+  wakeTimer = setTimeout(() => {
+    wakeTimer = null;
+    if (mode !== 'frames') return;
+    if (inQueue.length === 0) queueInput([0]);
+  }, delay || 0);
+}
+
+function markReady() {
+  if (ready || fatalShown) return;
+  ready = true;
+  setProgress(100);
+  overlay.classList.add('hidden');
+  stateDot.classList.remove('waiting');
+  stateDot.classList.add('ready');
+  stateText.textContent = 'WJZOS 已就绪 · 纯前端本地运行';
+  hintText.textContent = '点击「文件」菜单、拖动窗口试试';
+  canvas.focus({ preventScroll: true });
+  try { console.log(`[wjzos] ready in ${Math.round((performance.now() - startedAt) / 1000)}s, tiles=${tiles}`); } catch (e) {}
+}
+const readyWatch = setInterval(() => {
+  if (ready || fatalShown) return;
+  if (mode === 'frames' && (tiles >= 768 || (tiles >= 560 && performance.now() - lastTileAt > 1400))) markReady();
+}, 400);
+
+onSerialData = (data) => {
+  if (!hsStarted) {
+    for (let q = 0; q < data.length; q++) {
+      const c = data[q];
+      if (c >= 32 && c < 127) bootAscii += String.fromCharCode(c);
+      else if (c === 10 || c === 13) bootAscii += '\n';
+      if (bootAscii.length > 600) bootAscii = bootAscii.slice(-300);
+    }
+    if (bootAscii.includes('start_mode=')) {
+      hsStarted = true;
+      setStage('内核已启动，正在连接桌面画面…', '通过虚拟串口握手并启动帧缓冲传输', '内核已启动，正在连接桌面…');
+      setTimeout(() => { if (mode === 'boot') queueInputRaw(HS); }, 50);
+    }
+  }
+  for (let i = 0; i < data.length; i++) {
+    const b = data[i];
+    if (mode === 'boot') {
+      if (b >= 32 && b < 127) {
+        tail = (tail + String.fromCharCode(b)).slice(-64);
+        if (tail.endsWith('WJZFB1 ')) {
+          mode = 'header'; header = ''; tail = '';
+          inQueue.length = 0; // 丢掉可能还在排队的裸握手字节，后续输入全部走十六进制编码
+          setStage('正在接收桌面画面…', '实时传输软件帧缓冲画面', '正在接收桌面画面…');
+        }
+      } else tail = '';
+      continue;
+    }
+    if (mode === 'header') {
+      if (b === 10) {
+        const parts = header.trim().split(/\s+/).map(Number);
+        if (parts.length >= 4) { resetCanvas(parts[0], parts[1], parts[2]); mode = 'frames'; fstate = 0; }
+        else { mode = 'boot'; tail = ''; }
+      } else {
+        header += String.fromCharCode(b);
+        if (header.length > 80) { mode = 'boot'; tail = ''; }
+      }
+      continue;
+    }
+    if (fstate === 0) {
+      if (b === 0xF2) { fstate = 1; headerPos = 0; }
+      else if (b === 0xF4) { acks++; lastAckAt = performance.now(); scheduleWake(0); }
+      else if (b === 0xFE) { fstate = 3; }
+      continue;
+    }
+    if (fstate === 3) { kdbg.push(b); if (kdbg.length > 300) kdbg.shift(); fstate = 0; continue; }
+    if (fstate === 1) {
+      hdr[headerPos++] = b;
+      if (headerPos === 4) {
+        curTile = hdr[0] | (hdr[1] << 8);
+        curLen = hdr[2] | (hdr[3] << 8);
+        fstate = 2; payloadPos = 0;
+      }
+      continue;
+    }
+    if (fstate === 2) {
+      payload[payloadPos++] = b;
+      if (payloadPos >= curLen) {
+        decodeTile(curTile, curLen);
+        fstate = 0;
+      }
+      continue;
+    }
+  }
+};
+
+// 握手与保底唤醒：握手前发 0x00 表示“未握手”，内核到桌面后发 8 字节握手串
+const HS = new Uint8Array([0xA5, 0x5A, 0x57, 0x4A, 0x5A, 0x46, 0x42, 0x31]);
+const bootTimer = setInterval(() => {
+  if (mode === 'boot') queueInputRaw(hsStarted ? HS : [0]);
+  else if (mode === 'frames' && inQueue.length === 0 && performance.now() - lastAckAt > 450 && performance.now() - lastPushAt > 250) {
+    queueInput([0]);
+  }
+}, 150);
+
+const metaTimer = setInterval(() => {
+  if (ready || fatalShown) { clearInterval(metaTimer); return; }
+  if (tiles === 0) {
+    const sec = Math.round((performance.now() - startedAt) / 1000);
+    ovMeta.textContent = `已等待 ${sec}s`;
+  }
+}, 1000);
+
+// ---------- 启动 qemu-wasm ----------
+setStage('正在加载虚拟化引擎…', '下载并编译约 40 MB 的 QEMU WebAssembly，纯本地执行', '正在加载 QEMU/WASM 引擎…');
+setProgress(1);
+try {
+  await initEmscriptenModule(Module);
+  setStage('正在启动 WJZOS 内核…', '初始化虚拟 CPU、内存与串口', '正在启动 WJZOS 内核…');
+} catch (e) {
+  console.error('[init failed]', e);
+  showFatal('虚拟机引擎加载失败', (e && e.message) || String(e) + '。请检查网络后重新加载。');
+}
+
+// ---------- 鼠标 / 触屏 / 键盘输入 ----------
+function mouseRecord(x, y, btn) {
+  x = Math.max(0, Math.min(1023, Math.round(x)));
+  y = Math.max(0, Math.min(767, Math.round(y)));
+  return [0x03, x & 255, (x >> 8) & 255, y & 255, (y >> 8) & 255, btn & 7];
+}
+function sendMouse(x, y, btn) { queueInput(mouseRecord(x, y, btn)); }
+let lastMouseAt = 0, pendingMouse = null, mouseTimer = null;
+function queueMouse(x, y, btn, force) {
+  const now = performance.now();
+  if (force || now - lastMouseAt >= 30) {
+    lastMouseAt = now;
+    pendingMouse = null;
+    sendMouse(x, y, btn);
+  } else {
+    pendingMouse = [x, y, btn];
+    if (mouseTimer === null) {
+      mouseTimer = setTimeout(() => {
+        mouseTimer = null;
+        if (pendingMouse) {
+          const [px, py, pb] = pendingMouse;
+          pendingMouse = null; lastMouseAt = performance.now();
+          sendMouse(px, py, pb);
+        }
+      }, 32);
+    }
+  }
+}
+function eventToGuest(e) {
+  const r = canvas.getBoundingClientRect();
+  if (!r.width || !r.height) return [0, 0];
+  return [(e.clientX - r.left) * fw / r.width, (e.clientY - r.top) * fh / r.height];
+}
+let activePointer = null;
+canvas.addEventListener('pointerdown', e => {
+  if (!ready) return;
+  e.preventDefault();
+  activePointer = e.pointerId;
+  try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+  try { canvas.focus({ preventScroll: true }); } catch (err) {}
+  const [x, y] = eventToGuest(e);
+  queueMouse(x, y, 1, true);
+});
+canvas.addEventListener('pointermove', e => {
+  if (!ready) return;
+  if (e.pointerType !== 'mouse' && activePointer !== e.pointerId) return;
+  const [x, y] = eventToGuest(e);
+  const btn = (e.buttons & 1) ? 1 : 0;
+  queueMouse(x, y, btn, false);
+});
+function endPointer(e) {
+  if (!ready) return;
+  if (activePointer !== null && e.pointerId !== activePointer && e.pointerType !== 'mouse') return;
+  activePointer = null;
+  try { if (canvas.hasPointerCapture && canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId); } catch (err) {}
+  const [x, y] = eventToGuest(e);
+  queueMouse(x, y, 0, true);
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+canvas.addEventListener('lostpointercapture', e => { if (activePointer === e.pointerId) { activePointer = null; } });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('dragstart', e => e.preventDefault());
+
+function sendKeyCode(code) { queueInput([0x01, code & 255]); }
+function sendSpecial(code) { queueInput([0x02, code & 255]); }
+const SPECIAL = {
+  ArrowUp: 1, ArrowDown: 2, ArrowLeft: 3, ArrowRight: 4,
+  PageUp: 5, PageDown: 6, Home: 7, End: 8,
+  Enter: null, Backspace: null, Tab: null, Escape: null, Delete: null,
+};
+window.addEventListener('keydown', e => {
+  if (!ready) return;
+  const tag = e.target && e.target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON' || e.isComposing) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  let handled = true;
+  if (e.key.length === 1) {
+    const c = e.key.charCodeAt(0);
+    if (c >= 32 && c < 127) sendKeyCode(c); else handled = false;
+  } else if (e.key in SPECIAL) {
+    if (e.key === 'Enter') sendKeyCode(13);
+    else if (e.key === 'Backspace') sendKeyCode(127);
+    else if (e.key === 'Tab') sendKeyCode(9);
+    else if (e.key === 'Escape') sendKeyCode(27);
+    else if (e.key === 'Delete') sendKeyCode(127);
+    else sendSpecial(SPECIAL[e.key]);
+  } else handled = false;
+  if (handled) e.preventDefault();
+});
+
+// 调试/测试接口（CDP 自动化验证用）
+window.__sendMouse = (x, y, btn) => sendMouse(x, y, btn);
+window.__sendKey = (s) => { for (const ch of s) sendKeyCode(ch.codePointAt(0) & 255); };
+window.__sendSpecial = (n) => sendSpecial(n);
+window.__tiles = () => tiles;
+window.__acks = () => acks;
+window.__kdbg = () => kdbg.slice();
+window.__state = () => ({ ready, mode, tiles, acks, crossOriginIsolated: self.crossOriginIsolated, qlen: inQueue.length, pushed: inPushed });
+window.__mouse = (x, y, btn) => sendMouse(x, y, btn);
+</script>
+</body>
+</html>
