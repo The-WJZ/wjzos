@@ -558,6 +558,7 @@ onSerialData = (data) => {
 const HS = new Uint8Array([0xA5, 0x5A, 0x57, 0x4A, 0x5A, 0x46, 0x42, 0x31]);
 const bootTimer = setInterval(() => {
   if (mode === 'boot') queueInputRaw(hsStarted ? HS : [0]);
+  else if (mode === 'header') queueInput([0]); // 持续唤醒 QEMU，把卡在串口缓冲里的帧头剩余字节冲出来
   else if (mode === 'frames' && inQueue.length === 0 && performance.now() - lastAckAt > 450 && performance.now() - lastPushAt > 250) {
     queueInput([0]);
   }
