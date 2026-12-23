@@ -16,15 +16,15 @@ jobs:
       - name: Download ISO release asset
         run: |
           set -euo pipefail
-          curl -sSL -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/octet-stream" -o wjzos.iso "https://api.github.com/repos/The-WJZ/wjzos/releases/assets/924731076"
+          curl -sSL -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/octet-stream" -o wjzos.iso "https://api.github.com/repos/The-WJZ/wjzos/releases/assets/927974721"
           ls -l wjzos.iso
-          echo "b357b61d9f532a628691046b6a276c935cb68dd20b9ff171095bd5fe2d23bc93  wjzos.iso" | sha256sum -c -
+          echo "ed30d56129c51c2c6a3428efb89c572b2e0478854500c25a195061e9c9df8479  wjzos.iso" | sha256sum -c -
       - name: Commit ISO
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add wjzos.iso
           if ! git diff --cached --quiet; then
-            git commit -m "Update WJZOS 0.1.19 ISO for GitHub Pages"
+            git commit -m "Update WJZOS 0.1.20 ISO for GitHub Pages"
             git push
           fi
