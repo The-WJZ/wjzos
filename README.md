@@ -911,6 +911,8 @@ exec = "main.py"
 - [x] **内核内建设置页 / 账户页**（关于、显示、外观、输入、账户；改完立即生效并落盘）— `settings.c`、`account.c`
 - [x] **注册与更新清单**（设备 ID 上报、`/api/latest` 版本查询、固定下载地址 `/wjzos.iso`）— `account.c`、`build-test/reg_server.py`
 - [x] **指针对齐**（触控/鼠标上下方向修正，`ptr x|y|abs` 运行时翻转）— `drivers/input.c`、`shell.c`
+- [x] **Rust 桌面 0.1.20 台前调度**（最多 6 应用、前台唯一/后台挂起、缩略卡片切换与上滑关闭）— `WJZKernel/ruststore/src/desktop.rs`
+- [x] **0.1.20 原生应用与启动动画**（文件/备忘录/计算器、6 应用 Dock、启动与回桌面缩放动画、重启/关机菜单）— `desktop.rs`、`fb.c`、`store.c`
 - [x] **v0.1.7 全量代码审计**（42 个 .c 告警扫描 + 关键路径通读，修 6 处缺陷）— [docs/BUG-REPORT.md](docs/BUG-REPORT.md)
 
 ### 进行中 🔧

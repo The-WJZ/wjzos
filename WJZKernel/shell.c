@@ -271,7 +271,7 @@ static void cmd_ptr(int argc, char **argv) {
     WJZKernel_console_puts("触控 (已写回 settings.conf):\n");
     for (int i = 0; i < 3; i++)
         WJZKernel_console_printf("  %-8s %s\n", names[i],
-            WJZKernel_settings_live(keys[i], i == 0 || i == 2) ? "开" : "关");
+            WJZKernel_settings_live(keys[i], i == 2) ? "开" : "关");
     WJZKernel_console_puts("用法: touch y|x|abs  (切换一项, 立即生效不用重启)\n");
 }
 
@@ -525,6 +525,103 @@ static void cmd_touch(int argc, char **argv) {
         return;
     }
     WJZKernel_vfs_close(fd);
+}
+
+/* ── 写文件: ramfs 走 VFS 写, /mnt 走 ext2 整文件写 ─────────────── */
+
+#define EDIT_MAX 24576
+static char g_edit_buf[EDIT_MAX];
+
+static int shell_write_file(const char *path, const void *data, uint32_t len,
+                            uint16_t mode) {
+    if (strncmp(path, "/mnt/", 5) == 0) {
+        if (!WJZKernel_ext2_ready()) return -1;
+        WJZKernel_ext2_unlink(path);   /* create 不允许重名, 覆盖前先删 */
+        int ino = WJZKernel_ext2_create(path, data, len, mode);
+        return ino > 0 ? 0 : -1;
+    }
+
+    WJZKernel_fd_t fd = WJZKernel_vfs_open(path, 0x100 | 0x200, 0644);
+    if (fd < 0) return -1;
+    const char *p = (const char *)data;
+    uint32_t left = len;
+    while (left > 0) {
+        WJZKernel_ssize_t n = WJZKernel_vfs_write(fd, p, left);
+        if (n <= 0) {
+            WJZKernel_vfs_close(fd);
+            return -1;
+        }
+        p += n;
+        left -= (uint32_t)n;
+    }
+    WJZKernel_vfs_close(fd);
+    return 0;
+}
+
+static void cmd_write(int argc, char **argv) {
+    if (argc < 2) {
+        WJZKernel_console_puts("用法: write <文件> [文字...]  (覆盖写入, 自动补换行; 多行用 edit)\n");
+        return;
+    }
+    char path[CWD_MAX * 2];
+    resolve_path(argv[1], path, sizeof(path));
+
+    static char buf[1024];
+    int n = 0;
+    for (int i = 2; i < argc; i++) {
+        const char *p = argv[i];
+        if (i > 2) {
+            if (n >= (int)sizeof(buf) - 2) break;
+            buf[n++] = ' ';
+        }
+        while (*p && n < (int)sizeof(buf) - 2) buf[n++] = *p++;
+    }
+    if (argc > 2) buf[n++] = '\n';
+    buf[n] = '\0';
+
+    if (shell_write_file(path, buf, (uint32_t)n, 0x81A4) != 0) {
+        WJZKernel_console_printf("write: 写入失败 %s\n", path);
+        return;
+    }
+    WJZKernel_console_printf("已写入 %s (%d 字节)\n", path, n);
+}
+
+static void cmd_edit(int argc, char **argv) {
+    if (argc < 2) {
+        WJZKernel_console_puts("用法: edit <文件>  (逐行输入, 单独一行 . 保存退出, Ctrl-C 取消)\n");
+        return;
+    }
+    char path[CWD_MAX * 2];
+    resolve_path(argv[1], path, sizeof(path));
+
+    WJZKernel_console_printf("编辑 %s: 逐行输入, 单独一行 . 保存退出, Ctrl-C 取消\n", path);
+    int used = 0, lines = 0, hit_limit = 0;
+    for (;;) {
+        WJZKernel_console_printf("%d> ", lines + 1);
+        if (!read_line()) {
+            WJZKernel_console_puts("已取消, 未修改文件\n");
+            return;
+        }
+        char *line = WJZKernel_term_line();
+        int len = *WJZKernel_term_len();
+        if (len == 1 && line[0] == '.') break;
+        if (used + len + 1 > EDIT_MAX) {
+            hit_limit = 1;
+            break;
+        }
+        memcpy(g_edit_buf + used, line, (size_t)len);
+        used += len;
+        g_edit_buf[used++] = '\n';
+        lines++;
+    }
+    g_edit_buf[used] = '\0';
+    if (shell_write_file(path, g_edit_buf, (uint32_t)used, 0x81A4) != 0) {
+        WJZKernel_console_printf("edit: 写入失败 %s\n", path);
+        return;
+    }
+    WJZKernel_console_printf("已写入 %s (%d 字节, %d 行)\n", path, used, lines);
+    if (hit_limit)
+        WJZKernel_console_printf("已达到 %d 字节上限, 后面的行没有保存\n", EDIT_MAX);
 }
 
 static void cmd_user(int argc, char **argv) {
@@ -947,13 +1044,22 @@ static void cmd_mount(int argc, char **argv) {
 /* 块设备状态: 有没有 virtio-blk, 容量多大, I/O 有没有出错 */
 static void cmd_blk(int argc, char **argv) {
     (void)argc; (void)argv;
-    if (!WJZKernel_blk_present()) {
+    int n = WJZKernel_blk_count();
+    if (n <= 0 || !WJZKernel_blk_present()) {
         WJZKernel_console_puts("没有块设备 (QEMU 启动时没加 -drive if=virtio)\n");
         return;
     }
-    uint64_t cap = WJZKernel_blk_capacity();     /* 单位 512B 扇区 */
-    WJZKernel_console_printf("设备: virtio-blk  容量: %lu 扇区 (%lu KB)\n",
-                             (unsigned long)cap, (unsigned long)(cap / 2));
+    int boot_dev = WJZKernel_blk_boot_dev();
+    int data_dev = WJZKernel_blk_data_dev();
+    for (int i = 0; i < n; i++) {
+        uint64_t cap = WJZKernel_blk_dev_capacity(i);   /* 单位 512B 扇区 */
+        const char *role = "";
+        if (i == boot_dev && i == data_dev) role = " [启动盘 + 数据盘]";
+        else if (i == boot_dev) role = " [启动盘]";
+        else if (i == data_dev) role = " [ext2 数据盘]";
+        WJZKernel_console_printf("设备 %d: virtio-blk  容量: %lu 扇区 (%lu KB)%s\n",
+                                 i, (unsigned long)cap, (unsigned long)(cap / 2), role);
+    }
     WJZKernel_console_printf("ext2: %s\n",
                              WJZKernel_ext2_ready() ? "已识别" : "未识别");
     WJZKernel_console_printf("I/O 错误计数: %lu\n",
@@ -1351,6 +1457,8 @@ static const shell_cmd_t g_commands[] = {
     { "cat",      "cat <文件>",       "显示文件内容",        cmd_cat },
     { "mkdir",    "mkdir <目录>",     "创建目录",            cmd_mkdir },
     { "touch",    "touch <文件>",     "创建空文件",          cmd_touch },
+    { "write",    "write <文件> [文字...]", "覆盖写入一行文字", cmd_write },
+    { "edit",     "edit <文件>",      "逐行编辑文本 (单独一行 . 保存)", cmd_edit },
     { "rm",       "rm <文件>",        "删除文件",            cmd_rm },
     { "mount",    "mount [fs 挂载点]", "显示挂载表/挂载文件系统", cmd_mount },
     { "blk",      "blk",              "块设备状态 (容量/I/O 错误)", cmd_blk },

@@ -360,19 +360,20 @@ static int ui_cx = -1, ui_cy = -1;
 /*
  * 阻塞读一个事件。给 Rust 的形态尽量扁平:
  *   type: 0=键盘 1=触摸 2=鼠标   key/ch: 键盘事件才有
- *   x/y: 鼠标/触摸落到屏幕上的位置(绝对像素)   down: 左键/按下
+ *   x/y: 鼠标/触摸落到屏幕上的位置(绝对像素)
+ *   buttons: 按键掩码 bit0=左键 bit1=右键 bit2=中键; 触摸按下为 1
+ *   wheel: 滚轮增量, 正=向上
  * 返回 0 表示读到事件, <0 表示没有输入设备。
  */
-int wjz_ui_read(int *type, unsigned *key, int *ch, int *x, int *y, int *down) {
-    WJZKernel_input_event_t ev;
-    ev.type = WJZKERNEL_EVENT_KEY;
-    /* WJZKernel_input_read 成功返回 0（不是 1），负值才算失败 */
-    if (WJZKernel_input_read(&ev) != 0) return -1;
-
+static int ui_emit_event(const WJZKernel_input_event_t *evp,
+                         int *type, unsigned *key, int *ch, int *x, int *y,
+                         int *buttons, int *wheel) {
+    const WJZKernel_input_event_t ev = *evp;
     if (type) *type = (int)ev.type;
     if (key) *key = 0;
     if (ch) *ch = 0;
-    if (down) *down = 0;
+    if (buttons) *buttons = 0;
+    if (wheel) *wheel = 0;
 
     if (ev.type == WJZKERNEL_EVENT_KEY) {
         if (key) *key = ev.key.keycode;
@@ -390,11 +391,12 @@ int wjz_ui_read(int *type, unsigned *key, int *ch, int *x, int *y, int *down) {
         /* dy 是 PS/2 语义 (向上为正), 屏幕坐标向下为正, 必须减不能加 ——
          * 加的话真实鼠标往上推、指针往下走。绝对坐标设备不走这条。 */
         else { ui_cx += ev.mouse.dx; ui_cy -= ev.mouse.dy; }
-        if (down) *down = (ev.mouse.buttons & 1) ? 1 : 0;
+        if (buttons) *buttons = (int)(ev.mouse.buttons & 7);
+        if (wheel) *wheel = ev.mouse.wheel;
     } else {                        /* 触摸 */
         ui_cx = ev.touch.x;
         ui_cy = ev.touch.y;
-        if (down) *down = ev.touch.down ? 1 : 0;
+        if (buttons) *buttons = ev.touch.down ? 1 : 0;
     }
     if (ui_cx < 0) ui_cx = 0;
     if (ui_cy < 0) ui_cy = 0;
@@ -404,5 +406,66 @@ int wjz_ui_read(int *type, unsigned *key, int *ch, int *x, int *y, int *down) {
     if (x) *x = ui_cx;
     if (y) *y = ui_cy;
     return 0;
+}
+
+int wjz_ui_read(int *type, unsigned *key, int *ch, int *x, int *y, int *buttons, int *wheel) {
+    WJZKernel_input_event_t ev;
+    ev.type = WJZKERNEL_EVENT_KEY;
+    /* WJZKernel_input_read 成功返回 0（不是 1），负值才算失败 */
+    if (WJZKernel_input_read(&ev) != 0) return -1;
+    return ui_emit_event(&ev, type, key, ch, x, y, buttons, wheel);
+}
+
+/* 非阻塞/限时等待事件: 给桌面动画和前台调度用。
+ * 返回 0=读到事件, 1=超时没事件, -1=没有输入设备。 */
+extern void WJZKernel_browser_tick(void);
+int wjz_ui_poll(int timeout_ms, int *type, unsigned *key, int *ch, int *x, int *y,
+                int *buttons, int *wheel) {
+    WJZKernel_input_event_t ev;
+    uint64_t t0 = WJZKernel_timer_monotonic_ns();
+    uint64_t limit = (timeout_ms > 0) ? (uint64_t)timeout_ms * 1000000ULL : 0ULL;
+    for (;;) {
+        WJZKernel_input_usb_poll();
+        WJZKernel_browser_tick();
+        if (WJZKernel_input_poll(&ev, 1) > 0) {
+            return ui_emit_event(&ev, type, key, ch, x, y, buttons, wheel);
+        }
+        if (limit == 0ULL) return 1;
+        uint64_t now = WJZKernel_timer_monotonic_ns();
+        if (now - t0 >= limit) return 1;
+        WJZKernel_timer_sleep_ms(5);
+    }
+}
+
+/* 单调毫秒时钟（动画用） */
+int wjz_ui_now_ms(void) {
+    return (int)(WJZKernel_timer_monotonic_ns() / 1000000ULL);
+}
+
+/* 把整块区域按 num/den 压暗（台前调度 / 启动动画背景用） */
+void wjz_ui_dim(int x, int y, int w, int h, int num, int den) {
+    if (x < 0 || y < 0 || w <= 0 || h <= 0) return;
+    WJZKernel_fb_dim((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h,
+                     (uint32_t)num, (uint32_t)den);
+}
+
+/* 帧缓冲背景快照：启动/关闭动画每帧只恢复卡片脏矩形，避免重画整张壁纸 */
+int wjz_ui_bg_save(void) { return WJZKernel_fb_bg_save(); }
+void wjz_ui_bg_restore(void) { WJZKernel_fb_bg_restore(); }
+void wjz_ui_bg_restore_rect(int x, int y, int w, int h) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (w > 0 && h > 0) WJZKernel_fb_bg_restore_rect((uint32_t)x, (uint32_t)y,
+                                                      (uint32_t)w, (uint32_t)h);
+}
+int wjz_ui_home_save(void) { return WJZKernel_fb_home_save(); }
+int wjz_ui_home_restore(void) { return WJZKernel_fb_home_restore(); }
+
+/* 通用 VFS 列目录（ramfs + ext2 都走 VFS），返回 0 成功 */
+int wjz_ui_vfs_listdir(const char *path, int idx, char *name, int max, int *is_dir) {
+    return WJZKernel_vfs_listdir(path, idx, name, max, is_dir);
+}
+int wjz_ui_vfs_is_dir(const char *path) {
+    return WJZKernel_vfs_is_dir(path) ? 1 : 0;
 }
 

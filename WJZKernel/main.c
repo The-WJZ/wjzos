@@ -51,6 +51,7 @@ static WJZKernel_boot_info_t g_boot;
  *  最坏情况只是失去调试输出, 绝不能拖垮启动。
  * ═══════════════════════════════════════════════════════════════ */
 static int g_serial_ready = 0;
+static int g_browser_mode = 0;      /* qemu-wasm 静态网页模式: COM1 发帧, COM2 收输入 */
 
 static void serial_init(void) {
     /* x86 串口初始化 */
@@ -72,11 +73,241 @@ static void serial_init(void) {
 
 void serial_putc(char c) {
     if (!g_serial_ready) return;
+    /* 浏览器模式: COM1 专用于二进制帧流, 不再混入内核日志 */
+    if (g_browser_mode) return;
     /* 带超时的等待: 硬件状态异常时也不能把内核拖死 */
     for (int i = 0; i < 100000; i++) {
         if (inb(COM1 + 5) & 0x20) break;
     }
     outb(COM1, c);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ *  qemu-wasm 浏览器无服务器模式
+ *
+ *  浏览器端用 qemu-wasm (WebAssembly 版 QEMU, x86_64) 直接运行本 ISO,
+ *  不需要任何后端。QEMU 的 VGA 输出在 wasm 版里没有显示前端, 所以这里
+ *  自己把线性帧缓冲切成 32x32 图块, 通过 COM1 输出简单的 RLE 帧流;
+ *  浏览器把键鼠事件通过 COM2 发回来, 注入现有输入队列。
+ *
+ *  COM1 -> 浏览器: 启动日志(ASCII) + 握手标记 "\nWJZFB1 w h cols rows\n"
+ *                  + 图块记录 [0xF2][idx lo][idx hi][len lo][len hi][payload]
+ *  COM2 <- 浏览器: 握手 A5 5A 'W' 'J' 'Z' 'F' 'B' '1'
+ *                  键盘 [0x01][ascii]  特殊键 [0x02][code]
+ *                  鼠标 [0x03][x lo][x hi][y lo][y hi][buttons][wheel]
+ *                  buttons: bit0=左键 bit1=右键 bit2=中键; wheel: 有符号字节, 正=向上
+ * ═══════════════════════════════════════════════════════════════ */
+/* qemu-wasm 只有一个 stdio 字符设备, COM1 双向复用: 输出帧流, 输入键鼠 */
+#define COM2 0x3F8
+
+extern void WJZKernel_fb_mark_all_dirty(void);
+extern int  WJZKernel_fb_take_dirty_tile(int idx);
+extern void WJZKernel_browser_push_key(unsigned char ch);
+extern void WJZKernel_browser_push_mouse_abs(int x, int y, uint32_t buttons, int32_t wheel);
+
+static void serial2_init(void) {
+    /* COM2 宏现在指向 COM1 (qemu-wasm 的单 stdio), 初始化已在 serial_init 完成 */
+}
+
+static void browser_raw_putc(unsigned char c) {
+    if (!g_serial_ready) return;
+    for (int i = 0; i < 100000; i++) {
+        if (inb(COM1 + 5) & 0x20) break;
+    }
+    outb(COM1, c);
+}
+
+static void browser_raw_puts(const char *s) {
+    while (*s) browser_raw_putc((unsigned char)*s++);
+}
+
+static void browser_raw_dec(uint32_t v) {
+    char tmp[12]; int n = 0;
+    if (v == 0) { browser_raw_putc('0'); return; }
+    while (v > 0 && n < 11) { tmp[n++] = (char)('0' + v % 10); v /= 10; }
+    while (n > 0) browser_raw_putc((unsigned char)tmp[--n]);
+}
+
+static unsigned char g_tile_payload[3072];
+static unsigned short g_tile_px[1024];
+static int g_browser_scan = 0;
+
+/* 串口 RX 中断 (IRQ4): 只负责把 hlt 中的 CPU 叫醒, 真正的协议解析在
+ * browser_poll_input() 里做。没有它时, 浏览器发来的唤醒字节只能靠
+ * QEMU 的虚拟时钟顺带触发 PIT, 偶尔会卡死 (公网实测停在 198/768 图块)。 */
+static void browser_serial_rx_isr(void) { }
+static int g_hex_hi = -1;
+
+static void browser_enable(void) {
+    g_browser_mode = 1;
+    g_hex_hi = -1;
+    WJZKernel_fb_mark_all_dirty();
+    g_browser_scan = 0;
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    uint32_t w = (fb && fb->valid) ? fb->width : 0;
+    uint32_t h = (fb && fb->valid) ? fb->height : 0;
+    browser_raw_puts("\nWJZFB1 ");
+    browser_raw_dec(w); browser_raw_putc(' ');
+    browser_raw_dec(h); browser_raw_putc(' ');
+    browser_raw_dec((w + 31) / 32); browser_raw_putc(' ');
+    browser_raw_dec((h + 31) / 32); browser_raw_putc('\n');
+    /* 丢掉握手阶段残留在 RX FIFO 里的裸字节, 避免被当成十六进制输入 */
+    for (int i = 0; i < 64; i++) {
+        if (!(inb(COM1 + 5) & 0x01)) break;
+        (void)inb(COM1);
+    }
+    /* 打开 16550 RX 中断并放开 PIC 的 IRQ4 屏蔽位 */
+    irq_register(4, browser_serial_rx_isr);
+    outb(0x21, (unsigned char)(inb(0x21) & ~0x10));
+    outb(COM1 + 1, 0x01);
+}
+
+static void browser_send_tile(WJZKernel_FB *fb, int idx, int cols) {
+    int tx = idx % cols, ty = idx / cols;
+    int x0 = tx * 32, y0 = ty * 32;
+    int tw = (int)fb->width - x0; if (tw > 32) tw = 32;
+    int th = (int)fb->height - y0; if (th > 32) th = 32;
+    if (tw <= 0 || th <= 0) return;
+
+    int total = tw * th;
+    for (int y = 0; y < th; y++) {
+        for (int x = 0; x < tw; x++) {
+            uint32_t rgb = WJZKernel_fb_getpixel((uint32_t)(x0 + x), (uint32_t)(y0 + y));
+            g_tile_px[y * tw + x] = (unsigned short)(
+                (((rgb >> 16) & 0xF8) << 8) |
+                (((rgb >> 8) & 0xFC) << 3) |
+                ((rgb & 0xF8) >> 3));
+        }
+    }
+
+    int n = 0, i = 0;
+    while (i < total) {
+        unsigned short c = g_tile_px[i];
+        int run = 1;
+        while (i + run < total && run < 128 && g_tile_px[i + run] == c) run++;
+        g_tile_payload[n++] = (unsigned char)(run - 1);
+        g_tile_payload[n++] = (unsigned char)(c & 0xFF);
+        g_tile_payload[n++] = (unsigned char)(c >> 8);
+        i += run;
+    }
+    if (n > (int)sizeof(g_tile_payload)) return;
+
+    browser_raw_putc(0xF2);
+    browser_raw_putc((unsigned char)(idx & 0xFF));
+    browser_raw_putc((unsigned char)((idx >> 8) & 0xFF));
+    browser_raw_putc((unsigned char)(n & 0xFF));
+    browser_raw_putc((unsigned char)((n >> 8) & 0xFF));
+    for (int k = 0; k < n; k++) browser_raw_putc(g_tile_payload[k]);
+}
+
+static int g_hs_pos = 0;
+/* 供 Rust 桌面在浏览器帧流里打调试控制码: 0xFE + code */
+void wjz_ui_dbg(int code) {
+    if (!g_browser_mode || !g_serial_ready) return;
+    browser_raw_putc(0xFE);
+    browser_raw_putc((unsigned char)(code & 0xFF));
+}
+static unsigned char g_rec[8];
+static int g_rec_have = 0, g_rec_need = 0, g_rec_cmd = 0;
+static const unsigned char g_hs[8] = { 0xA5, 0x5A, 'W', 'J', 'Z', 'F', 'B', '1' };
+
+static void browser_handle_record(void) {
+    if (g_rec_cmd == 0x01) {
+        WJZKernel_browser_push_key(g_rec[1]);
+    } else if (g_rec_cmd == 0x02) {
+        static const unsigned char spec[9] = {
+            0, WJZKERNEL_KEY_UP, WJZKERNEL_KEY_DOWN, WJZKERNEL_KEY_LEFT,
+            WJZKERNEL_KEY_RIGHT, WJZKERNEL_KEY_PGUP, WJZKERNEL_KEY_PGDN,
+            WJZKERNEL_KEY_HOME, WJZKERNEL_KEY_END
+        };
+        int code = g_rec[1];
+        if (code >= 1 && code <= 8) WJZKernel_browser_push_key(spec[code]);
+    } else if (g_rec_cmd == 0x03) {
+        int x = (int)g_rec[1] | ((int)g_rec[2] << 8);
+        int y = (int)g_rec[3] | ((int)g_rec[4] << 8);
+        int wheel = (int)(int8_t)g_rec[6];
+        if (g_browser_mode) { browser_raw_putc(0xFE); browser_raw_putc((unsigned char)(0x10 | (g_rec[5] & 7))); }
+        WJZKernel_browser_push_mouse_abs(x, y, g_rec[5], wheel);
+    }
+}
+
+static int browser_hex_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static void browser_poll_input(void) {
+    for (int guard = 0; guard < 512; guard++) {
+        unsigned char lsr = inb(COM2 + 5);
+        if (!(lsr & 0x01)) break;
+        unsigned char raw = inb(COM2);
+
+        /* 握手阶段发裸 8 字节 (不含 0x01, 不受 Ctrl-A mux 影响), 与此前验证过的路径一致 */
+        if (!g_browser_mode) {
+            unsigned char b = raw;
+            if (b == g_hs[g_hs_pos]) {
+                g_hs_pos++;
+                if (g_hs_pos == 8) { g_hs_pos = 0; browser_enable(); }
+            } else {
+                g_hs_pos = (b == g_hs[0]) ? 1 : 0;
+            }
+            continue;
+        }
+
+        /* 进入帧流后 qemu-wasm 的 stdio 是带 Ctrl-A (0x01) 转义的 mux 通道, 裸二进制会被吞字节.
+         * 所以浏览器侧把协议字节编码成两位 ASCII 十六进制, 内核在这里还原. */
+        int hv = browser_hex_val(raw);
+        if (hv < 0) {
+            /* 任意非十六进制字节都是同步分隔符: 丢弃半截 nibble 和未完成的记录,
+             * 这样浏览器在帧头之后塞进来的 '!' 能把握手残留的原始字节彻底隔开。 */
+            g_hex_hi = -1;
+            g_rec_need = 0; g_rec_have = 0; g_rec_cmd = 0;
+            continue;
+        }
+        if (g_hex_hi < 0) { g_hex_hi = hv; continue; }
+        unsigned char b = (unsigned char)((g_hex_hi << 4) | hv);
+        g_hex_hi = -1;
+
+        if (g_rec_need == 0) {
+            if (b == 0x01 || b == 0x02) { g_rec_cmd = b; g_rec_need = 2; g_rec_have = 1; g_rec[0] = b; }
+            else if (b == 0x03)          { g_rec_cmd = b; g_rec_need = 7; g_rec_have = 1; g_rec[0] = b; }
+        } else {
+            g_rec[g_rec_have++] = b;
+            if (g_rec_have >= g_rec_need) {
+                browser_handle_record();
+                g_rec_need = 0; g_rec_have = 0; g_rec_cmd = 0;
+            }
+        }
+    }
+}
+
+void WJZKernel_browser_tick(void) {
+    browser_poll_input();
+    if (!g_browser_mode) return;
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    if (!fb || !fb->valid) return;
+
+    /* 心跳 ACK 放在本 tick 最前面: 这样它后面紧跟图块字节, QEMU 会把它一起冲出串口;
+     * 若放末尾, 最后一个字节会卡在 QEMU 的 UART 里睡大觉。 */
+    browser_raw_putc(0xF4);
+
+    int cols = (int)(fb->width + 31) / 32;
+    int rows = (int)(fb->height + 31) / 32;
+    int total = cols * rows;
+    if (total > 64 * 64) total = 64 * 64;
+
+    int sent = 0;
+    /* 一次 tick 多推几块: 每次 hlt/wake 往返约几百毫秒, 8 块会把整屏 768 块
+     * 拖到 60 秒; 64 块能把桌面首屏和终端切换都压到几秒内。 */
+    for (int i = 0; i < total && sent < 64; i++) {
+        if (g_browser_scan >= total) g_browser_scan = 0;
+        int idx = g_browser_scan++;
+        if (!WJZKernel_fb_take_dirty_tile(idx)) continue;
+        browser_send_tile(fb, idx, cols);
+        sent++;
+    }
 }
 
 /* 内核日志: 同时上屏 + 串口。
@@ -580,6 +811,10 @@ void kernel_main(void) {
     } else {
         WJZKernel_fb_init_from_multiboot2(multiboot_info);
     }
+    if (!WJZKernel_fb_get()) {
+        /* QEMU -kernel (multiboot1) 不提供 VGA 帧缓冲, 用内核内存里的帧缓冲 */
+        WJZKernel_fb_init_software();
+    }
 
     /* 先把屏幕清干净, 否则开机日志会和 SeaBIOS/iPXE 的残留文字叠在一起 */
     WJZKernel_console_init();
@@ -588,6 +823,7 @@ void kernel_main(void) {
 
     /* ── 阶段 0: 串口调试 ── */
     serial_init();
+    serial2_init();
     /* 静默启动: 屏幕上只留这一行, 让人知道机器活着; 详细日志进串口 */
     kwarn("WJZOS " WJZ_VERSION "  正在启动...\n");
     kprint("\n");

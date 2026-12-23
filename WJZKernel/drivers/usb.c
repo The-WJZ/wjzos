@@ -1182,6 +1182,7 @@ static int ehci_poll_slot(int idx, uint8_t *out, int max) {
     }
 
     uint32_t remain = (tok >> 16) & 0x7FFFu;
+    if (remain > h->maxp) remain = h->maxp;   /* 控制器异常回报时避免 len 为负、一直读不到数据 */
     int len = (int)h->maxp - (int)remain;
     if (len < 0) len = 0;
     if (len > max) len = max;

@@ -79,6 +79,11 @@ void wjz_desk_launch(int app) {
     }
 }
 
+/* 电源菜单: action 1=重启 2=关机 3=挂起 (与 WJZKERNEL_POWER_* 一致) */
+int wjz_desk_power(int action) {
+    return WJZKernel_power_action(action);
+}
+
 void WJZKernel_desktop(void) {
     wjz_desktop_run();
 }

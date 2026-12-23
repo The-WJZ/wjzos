@@ -20,6 +20,8 @@
 
 /* main.c 中的串口输出 (非 static, 供这里镜像一份日志) */
 extern void serial_putc(char c);
+/* qemu-wasm 浏览器模式: 串口键鼠注入 + 脏块帧输出; 终端等待输入时也必须驱动它 */
+extern void WJZKernel_browser_tick(void);
 
 /* ═══════════════════════════════════════════════════════════════
  *  模式与几何
@@ -731,6 +733,9 @@ char WJZKernel_console_getchar(void) {
     uint64_t last_blink = WJZKernel_timer_monotonic_ns();
 
     for (;;) {
+        /* 浏览器模式没有真实的 PS/2 键盘中断泵: 不跑 browser_tick 就既收不到
+         * 网页发来的按键, 也不会把终端画面/光标变化推成帧块。 */
+        WJZKernel_browser_tick();
         WJZKernel_input_event_t ev;
         if (WJZKernel_input_poll(&ev, 1) == 0) {
             uint64_t now = WJZKernel_timer_monotonic_ns();

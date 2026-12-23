@@ -8,8 +8,46 @@
 #include "fb.h"
 #include <string.h>     /* memcpy: 整行滚动搬运 */
 
+extern void *WJZKernel_mm_alloc_pages(int order);
+
 static WJZKernel_FB  g_fb;
 static WJZKernel_FB *g_fb_ptr = 0;
+
+/* 软件帧缓冲: qemu-wasm 的 -nographic/multiboot1 不提供显示设备,
+ * 桌面渲染直接写到这块 BSS 内存, 再由串口图块流送到浏览器。 */
+static uint32_t g_soft_fb[1024 * 768] __attribute__((aligned(4096)));
+
+/* 浏览器串口帧流: 32x32 图块的脏标记。绘制函数顺手标脏,
+ * 空闲时由主循环把脏块编码后经 COM1 发给 qemu-wasm。 */
+static uint8_t g_fb_dirty[64 * 64];
+
+static void fb_mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    WJZKernel_FB *fb = g_fb_ptr;
+    if (!fb || !fb->valid || w == 0 || h == 0) return;
+    if (x >= fb->width || y >= fb->height) return;
+    if (w > fb->width - x) w = fb->width - x;
+    if (h > fb->height - y) h = fb->height - y;
+    uint32_t cols = (fb->width + 31) / 32;
+    uint32_t tx0 = x / 32, tx1 = (x + w - 1) / 32;
+    uint32_t ty0 = y / 32, ty1 = (y + h - 1) / 32;
+    for (uint32_t ty = ty0; ty <= ty1 && ty < 64; ty++) {
+        for (uint32_t tx = tx0; tx <= tx1 && tx < 64; tx++) {
+            uint32_t idx = ty * cols + tx;
+            if (idx < 64 * 64) g_fb_dirty[idx] = 1;
+        }
+    }
+}
+
+void WJZKernel_fb_mark_all_dirty(void) {
+    memset(g_fb_dirty, 1, sizeof(g_fb_dirty));
+}
+
+int WJZKernel_fb_take_dirty_tile(int idx) {
+    if (idx < 0 || idx >= 64 * 64) return 0;
+    if (!g_fb_dirty[idx]) return 0;
+    g_fb_dirty[idx] = 0;
+    return 1;
+}
 
 /* 把 8 位颜色通道放到 framebuffer 的字段位置 (支持 5/6/8 位掩码) */
 static uint32_t pack_channel(uint32_t v, uint8_t size, uint8_t pos) {
@@ -163,6 +201,12 @@ int WJZKernel_fb_init_from_multiboot2(const void *mb_info) {
     return -1;
 }
 
+int WJZKernel_fb_init_software(void) {
+    return WJZKernel_fb_init_raw((uint64_t)(uintptr_t)g_soft_fb, 1024 * 4,
+                                 1024, 768, 32,
+                                 16, 8, 8, 8, 0, 8);
+}
+
 WJZKernel_FB *WJZKernel_fb_get(void) {
     return g_fb_ptr;
 }
@@ -175,6 +219,7 @@ void WJZKernel_fb_putpixel(uint32_t x, uint32_t y, uint32_t rgb) {
     if (!fb || !fb->valid) return;
     if (x >= fb->width || y >= fb->height) return;
 
+    fb_mark_dirty(x, y, 1, 1);
     row = (volatile uint8_t *)(uintptr_t)fb->addr +
           (uint64_t)y * fb->pitch;
     pixel = pack_rgb(fb, rgb);
@@ -224,6 +269,7 @@ void WJZKernel_fb_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     if (w > fb->width - x)  w = fb->width - x;
     if (h > fb->height - y) h = fb->height - y;
     if (w == 0 || h == 0) return;
+    fb_mark_dirty(x, y, w, h);
 
     /* 颜色只打包一次。
      * 以前是每像素调一次 putpixel: 函数调用 + 边界检查 + pack_rgb 全都在
@@ -260,6 +306,7 @@ void WJZKernel_fb_dim(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     if (w > fb->width - x)  w = fb->width - x;
     if (h > fb->height - y) h = fb->height - y;
     if (w == 0 || h == 0) return;
+    fb_mark_dirty(x, y, w, h);
 
     for (uint32_t dy = 0; dy < h; dy++) {
         volatile uint8_t *row = (volatile uint8_t *)(uintptr_t)fb->addr +
@@ -294,6 +341,67 @@ void WJZKernel_fb_dim(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     }
 }
 
+/* ── 动画背景快照 (最多 1024x768x32) ── */
+#define WB_BG_MAX_W 1024u
+#define WB_BG_MAX_H 768u
+/* 每行单独 1 页（4KB，正好 1024 个 32 位像素）；buddy 最大只给 1MB，按行存最省事 */
+static uint32_t *g_wb_bg_rows[WB_BG_MAX_H];
+static uint32_t *g_wb_home_rows[WB_BG_MAX_H];
+
+static int fb_save_buf(uint32_t **rows) {
+    WJZKernel_FB *fb = g_fb_ptr;
+    if (!fb || !fb->valid || fb->bpp != 32) return -1;
+    if (fb->width > WB_BG_MAX_W || fb->height > WB_BG_MAX_H) return -1;
+    if (!rows) return -1;
+    for (uint32_t y = 0; y < fb->height; y++) {
+        if (!rows[y]) {
+            rows[y] = (uint32_t *)WJZKernel_mm_alloc_pages(0);
+            if (!rows[y]) return -1;
+        }
+        volatile uint32_t *src = (volatile uint32_t *)(uintptr_t)fb->addr +
+                                 (uint64_t)y * (fb->pitch / 4u);
+        uint32_t *dst = rows[y];
+        for (uint32_t x = 0; x < fb->width; x++) dst[x] = src[x];
+    }
+    return 0;
+}
+
+static void fb_copy_rect_from(uint32_t **rows, uint32_t x, uint32_t y,
+                              uint32_t w, uint32_t h) {
+    WJZKernel_FB *fb = g_fb_ptr;
+    if (!fb || !fb->valid || fb->bpp != 32 || !rows) return;
+    if (x >= fb->width || y >= fb->height) return;
+    if (w > fb->width - x)  w = fb->width - x;
+    if (h > fb->height - y) h = fb->height - y;
+    if (w == 0 || h == 0) return;
+    fb_mark_dirty(x, y, w, h);
+    for (uint32_t dy = 0; dy < h; dy++) {
+        const uint32_t *src = rows[y + dy];
+        if (!src) continue;
+        volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)fb->addr +
+                                 (uint64_t)(y + dy) * (fb->pitch / 4u);
+        for (uint32_t dx = 0; dx < w; dx++) dst[x + dx] = src[x + dx];
+    }
+}
+
+int WJZKernel_fb_bg_save(void) { return fb_save_buf(g_wb_bg_rows); }
+void WJZKernel_fb_bg_restore(void) {
+    WJZKernel_FB *fb = g_fb_ptr;
+    if (!fb || !fb->valid) return;
+    fb_copy_rect_from(g_wb_bg_rows, 0, 0, fb->width, fb->height);
+}
+void WJZKernel_fb_bg_restore_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    fb_copy_rect_from(g_wb_bg_rows, x, y, w, h);
+}
+int WJZKernel_fb_home_save(void) { return fb_save_buf(g_wb_home_rows); }
+int WJZKernel_fb_home_restore(void) {
+    WJZKernel_FB *fb = g_fb_ptr;
+    if (!fb || !fb->valid || fb->bpp != 32) return -1;
+    if (fb->width > WB_BG_MAX_W || fb->height > WB_BG_MAX_H) return -1;
+    fb_copy_rect_from(g_wb_home_rows, 0, 0, fb->width, fb->height);
+    return 0;
+}
+
 void WJZKernel_fb_blit_1bpp(uint32_t x, uint32_t y, const uint8_t *glyph,
                             uint32_t gw, uint32_t gh,
                             uint32_t fg, uint32_t bg) {
@@ -301,6 +409,7 @@ void WJZKernel_fb_blit_1bpp(uint32_t x, uint32_t y, const uint8_t *glyph,
     uint32_t stride, gy, gx;
 
     if (!fb || !fb->valid || !glyph || gw == 0 || gh == 0) return;
+    fb_mark_dirty(x, y, gw, gh);
 
     /* 前景/背景同样只打包一次: 每个字符原来要 pack 128 次 */
     uint32_t fgp = pack_rgb(fb, fg);
@@ -343,6 +452,7 @@ void WJZKernel_fb_scroll_up_region(uint32_t y0, uint32_t h, uint32_t pixels) {
     if (!fb || !fb->valid || pixels == 0) return;
     if (y0 >= fb->height) return;
     if (h > fb->height - y0) h = fb->height - y0;
+    fb_mark_dirty(0, y0, fb->width, h);
 
     if (pixels >= h) {
         WJZKernel_fb_fill(0, y0, fb->width, h, 0);

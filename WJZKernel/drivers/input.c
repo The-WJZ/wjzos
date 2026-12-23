@@ -46,11 +46,35 @@ static int g_alt = 0;
 static WJZKernel_input_event_t g_input_queue[INPUT_QUEUE_SIZE];
 static int g_input_head = 0, g_input_tail = 0, g_input_count = 0;
 
+static uint64_t irq_save(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static void irq_restore(uint64_t flags) {
+    if (flags & (1ULL << 9)) __asm__ volatile("sti" : : : "memory");
+}
+
+/* PS/2 中断处理与 USB/浏览器轮询都会调用 push_event, 关中断保护队列计数与尾指针 */
 static void push_event(const WJZKernel_input_event_t *ev) {
-    if (g_input_count >= INPUT_QUEUE_SIZE) return;
-    g_input_queue[g_input_tail] = *ev;
-    g_input_tail = (g_input_tail + 1) % INPUT_QUEUE_SIZE;
-    g_input_count++;
+    uint64_t flags = irq_save();
+    if (g_input_count < INPUT_QUEUE_SIZE) {
+        g_input_queue[g_input_tail] = *ev;
+        g_input_tail = (g_input_tail + 1) % INPUT_QUEUE_SIZE;
+        g_input_count++;
+    }
+    irq_restore(flags);
+}
+
+static int pop_event(WJZKernel_input_event_t *ev) {
+    uint64_t flags = irq_save();
+    if (g_input_count <= 0) { irq_restore(flags); return 0; }
+    *ev = g_input_queue[g_input_head];
+    g_input_head = (g_input_head + 1) % INPUT_QUEUE_SIZE;
+    g_input_count--;
+    irq_restore(flags);
+    return 1;
 }
 
 /* PS/2 键盘中断处理 */
@@ -152,19 +176,24 @@ static int ps2_mouse_write(uint8_t byte) {
     return (inb(KBD_DATA_PORT) == PS2_ACK) ? 0 : -1;
 }
 
-/* 3 字节数据包重组状态 */
-static uint8_t g_mouse_packet[3];
+/* 3/4 字节数据包重组状态。IntelliMouse 协议是 4 字节, 第 4 字节带滚轮和侧键;
+ * 不支持滚轮的普通鼠标仍用 3 字节包。 */
+static uint8_t g_mouse_packet[4];
 static int g_mouse_index = 0;
+static int g_mouse_need = 3;
+static int g_mouse_wheel = 0;
 
-/* 往队列里塞一个鼠标事件 (PS/2 和 USB 鼠标共用) */
-static void push_mouse_event(int32_t dx, int32_t dy, uint32_t buttons) {
+/* 往队列里塞一个鼠标事件 (PS/2 和 USB 鼠标共用)
+ * buttons: bit0=左键 bit1=右键 bit2=中键; wheel: 正=向上滚 */
+static void push_mouse_event(int32_t dx, int32_t dy, uint32_t buttons, int32_t wheel) {
     WJZKernel_input_event_t ev = {
         .type = WJZKERNEL_EVENT_MOUSE,
         .timestamp_ns = WJZKernel_timer_monotonic_ns(),
         .mouse = {
             .dx = dx,
             .dy = dy,
-            .buttons = buttons,
+            .buttons = buttons & 0x07,
+            .wheel = wheel,
         }
     };
     push_event(&ev);
@@ -181,7 +210,7 @@ void mouse_isr(void) {
     }
 
     g_mouse_packet[g_mouse_index++] = byte;
-    if (g_mouse_index < 3) return;
+    if (g_mouse_index < g_mouse_need) return;
     g_mouse_index = 0;
 
     uint8_t flags = g_mouse_packet[0];
@@ -195,7 +224,16 @@ void mouse_isr(void) {
     if (flags & 0x10) dx -= 256;
     if (flags & 0x20) dy -= 256;
 
-    push_mouse_event(dx, dy, (uint32_t)(flags & 0x07));
+    int32_t wheel = 0;
+    if (g_mouse_wheel && g_mouse_need == 4) {
+        /* IntelliMouse 第 4 字节: 低 4 位是滚轮, 4-bit 有符号补码。
+         * PS/2 的 Z 正向是向下滚, 内核统一成"向上为正", 这里取反。 */
+        int z = g_mouse_packet[3] & 0x0F;
+        if (z & 0x08) z -= 16;
+        wheel = -z;
+    }
+
+    push_mouse_event(dx, dy, (uint32_t)(flags & 0x07), wheel);
 }
 
 /* 轮询鼠标事件: 从共享输入队列中摘除最早的一个鼠标事件。
@@ -397,7 +435,8 @@ static void usb_mouse_report(const uint8_t *r, int len) {
     /* HID 鼠标的 dy 是"向下为正", 内核内部统一用 PS/2 那套"向上为正",
      * 不取反的话指针上下会反着走。 */
     push_mouse_event((int32_t)(int8_t)r[1], -(int32_t)(int8_t)r[2],
-                     (uint32_t)(r[0] & 0x07));
+                     (uint32_t)(r[0] & 0x07),
+                     len >= 4 ? (int32_t)(int8_t)r[3] : 0);
 }
 
 /* ── 绝对坐标设备 (UTM/QEMU usb-tablet、触控屏) ──────────────────
@@ -438,7 +477,7 @@ static void usb_abs_report(int idx, const uint8_t *r, int len) {
                                  a.x_lmin, a.x_lmax, a.y_lmin, a.y_lmax,
                                  a.x_off, a.x_size, a.y_off, a.y_size,
                                  WJZKernel_settings_live("touch_flip_x", 0),
-                                 WJZKernel_settings_live("touch_flip_y", 1),
+                                 WJZKernel_settings_live("touch_flip_y", 0),
                                  WJZKernel_settings_live("touch_abs", 1));
     }
 
@@ -454,10 +493,10 @@ static void usb_abs_report(int idx, const uint8_t *r, int len) {
     int32_t ay = hid_map(y, a.y_lmin, a.y_lmax, h);
 
     /* 方向修正: settings.conf 里 touch_flip_x / touch_flip_y。
-     * UTM (iPad) 的 usb-tablet 上报的 Y 是"从下往上"增大的, 直接映射
-     * 就是手指往下、指针往上, 所以 Y 默认翻一次; QEMU 的 usb-tablet
-     * 是标准的左上原点, 真觉得反了在设置里把"触控上下翻转"关掉即可。 */
-    int flip_y = WJZKernel_settings_live("touch_flip_y", 1);
+     * USB HID 绝对指针/数位板 (含 QEMU usb-tablet) 按规范是左上原点,
+     * 所以默认不翻转; UTM 等设备如果 Y 轴反了, 在设置里打开"触控上下翻转"
+     * (touch_flip_y=1) 即可。默认翻转会把 QEMU 顶部菜单栏点成屏幕底部。 */
+    int flip_y = WJZKernel_settings_live("touch_flip_y", 0);
     if (WJZKernel_settings_live("touch_flip_x", 0)) ax = w - ax;
     if (flip_y)                                     ay = h - ay;
 
@@ -477,7 +516,7 @@ static void usb_abs_report(int idx, const uint8_t *r, int len) {
         int32_t dy = (s_ly < 0) ? 0 : ay - s_ly;
         int moved = (dx || dy || (btn & 0x07) != s_lb);
         s_lx = ax; s_ly = ay; s_lb = btn & 0x07;
-        if (moved) push_mouse_event(dx, -dy, btn & 0x07);   /* 见上: 换成"向上为正" */
+        if (moved) push_mouse_event(dx, -dy, btn & 0x07, 0);   /* 见上: 换成"向上为正" */
         return;
     }
 
@@ -487,6 +526,7 @@ static void usb_abs_report(int idx, const uint8_t *r, int len) {
         .mouse = {
             .dx = 0, .dy = 0,
             .buttons = btn & 0x07,
+            .wheel = 0,
             .abs_x = ax, .abs_y = ay,
             .abs = 1,
         }
@@ -525,6 +565,8 @@ int WJZKernel_input_init(void) {
 
     /* 初始化 PS/2 鼠标 (8042 辅助端口) */
     g_mouse_index = 0;
+    g_mouse_need = 3;
+    g_mouse_wheel = 0;
 
     /* 使能辅助端口 (鼠标时钟) */
     if (kbd_wait_input_clear(PS2_TIMEOUT) == 0) {
@@ -533,6 +575,18 @@ int WJZKernel_input_init(void) {
 
     /* 通过 0xD4 把后续 0x60 数据导向鼠标 */
     (void)ps2_mouse_write(0xF6);   /* 恢复默认参数 */
+    /* IntelliMouse 探测: 200/100/80 采样率握手后读设备 ID, 3/4 表示支持滚轮,
+     * 之后数据包变 4 字节; 普通鼠标会继续返回 ID 0, 仍按 3 字节解析。 */
+    (void)ps2_mouse_write(0xF3); (void)ps2_mouse_write(200);
+    (void)ps2_mouse_write(0xF3); (void)ps2_mouse_write(100);
+    (void)ps2_mouse_write(0xF3); (void)ps2_mouse_write(80);
+    if (ps2_mouse_write(0xF2) == 0 && kbd_wait_output_full(PS2_TIMEOUT) == 0) {
+        int mid = inb(KBD_DATA_PORT);
+        if (mid == 3 || mid == 4) {
+            g_mouse_wheel = 1;
+            g_mouse_need = 4;
+        }
+    }
     (void)ps2_mouse_write(0xF3);   /* 设置采样率 */
     (void)ps2_mouse_write(0x64);   /* 100 Hz */
     (void)ps2_mouse_write(0xE8);   /* 设置分辨率 */
@@ -575,6 +629,34 @@ int WJZKernel_input_init(void) {
     return 0;
 }
 
+/* 浏览器串口输入注入 (qemu-wasm 的 COM2 协议) */
+void WJZKernel_browser_push_key(unsigned char ch) {
+    if (!ch) return;
+    WJZKernel_input_event_t ev = {
+        .type = WJZKERNEL_EVENT_KEY,
+        .timestamp_ns = WJZKernel_timer_monotonic_ns(),
+        .key = { .keycode = 0, .pressed = true, .ch = (char)ch }
+    };
+    push_event(&ev);
+}
+
+void WJZKernel_browser_push_mouse_abs(int x, int y, uint32_t buttons, int32_t wheel) {
+    WJZKernel_input_event_t ev = {
+        .type = WJZKERNEL_EVENT_MOUSE,
+        .timestamp_ns = WJZKernel_timer_monotonic_ns(),
+        .mouse = {
+            .dx = 0, .dy = 0,
+            .buttons = buttons & 0x07,
+            .wheel = wheel,
+            .abs_x = x, .abs_y = y,
+            .abs = 1,
+        }
+    };
+    push_event(&ev);
+}
+
+extern void WJZKernel_browser_tick(void);
+
 int WJZKernel_input_read(WJZKernel_input_event_t *event) {
     /* 阻塞等待事件。
      *
@@ -585,22 +667,19 @@ int WJZKernel_input_read(WJZKernel_input_event_t *event) {
     while (g_input_count == 0) {
         /* 没有 PS/2 事件时顺便问一下 USB 键盘 (UTM/QEMU 把输入接在 USB 上) */
         WJZKernel_input_usb_poll();
+        WJZKernel_browser_tick();   /* qemu-wasm 串口输入 + 脏块帧输出 */
         if (g_input_count > 0) break;
         __asm__ volatile("sti; hlt");
     }
 
-    *event = g_input_queue[g_input_head];
-    g_input_head = (g_input_head + 1) % INPUT_QUEUE_SIZE;
-    g_input_count--;
+    while (!pop_event(event))
+        ;
     return 0;
 }
 
 int WJZKernel_input_poll(WJZKernel_input_event_t *events, int max_events) {
     int n = 0;
-    while (n < max_events && g_input_count > 0) {
-        events[n++] = g_input_queue[g_input_head];
-        g_input_head = (g_input_head + 1) % INPUT_QUEUE_SIZE;
-        g_input_count--;
-    }
+    while (n < max_events && pop_event(&events[n]))
+        n++;
     return n;
 }

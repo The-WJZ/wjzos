@@ -27,6 +27,9 @@ int WJZKernel_fb_init_raw(uint64_t addr, uint32_t pitch,
                           uint8_t green_pos, uint8_t green_size,
                           uint8_t blue_pos, uint8_t blue_size);
 
+/* 无 VGA/无 multiboot 帧缓冲时的内存帧缓冲 (浏览器串口模式用) */
+int WJZKernel_fb_init_software(void);
+
 /* 已初始化的帧缓冲; 未初始化时返回 NULL */
 WJZKernel_FB *WJZKernel_fb_get(void);
 
@@ -45,6 +48,13 @@ void WJZKernel_fb_scroll_up(uint32_t pixels);
 /* 把一块区域按 num/den 压暗 (弹窗背景遮罩) */
 void WJZKernel_fb_dim(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                       uint32_t num, uint32_t den);
+
+/* 桌面动画用: 把当前 32bpp 帧缓冲快照到内核缓冲 / 从快照恢复(整屏或矩形) */
+int  WJZKernel_fb_bg_save(void);
+void WJZKernel_fb_bg_restore(void);
+void WJZKernel_fb_bg_restore_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+int  WJZKernel_fb_home_save(void);
+int  WJZKernel_fb_home_restore(void);
 
 /* 只把 [y0, y0+h) 这块区域上移 pixels 行, 区域底部填黑;
  * 区域以外 (比如顶部标签栏) 一个像素都不动 */

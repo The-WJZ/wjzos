@@ -163,6 +163,7 @@ static WJZKernel_ssize_t ramfs_write(void *file, const void *buf, WJZKernel_size
         uint32_t order = 0;
         while (((uint64_t)WJZKERNEL_PAGE_SIZE << order) < need && order < 12) order++;
         uint64_t cap = (uint64_t)WJZKERNEL_PAGE_SIZE << order;
+        if (need > cap) return -1;   /* 超过 ramfs 单文件上限 (16 MB), 拒绝而不是写穿 */
 
         void *new_data = WJZKernel_mm_alloc_pages((int)order);
         if (!new_data) return -1;

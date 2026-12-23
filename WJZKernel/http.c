@@ -182,6 +182,12 @@ static int http_once(const char *url, char *out, int out_max, int *out_len,
         }
     }
 
+    char hosthdr[160];
+    if ((!use_tls && port == 80) || (use_tls && port == 443))
+        snprintf(hosthdr, sizeof(hosthdr), "%s", host);
+    else
+        snprintf(hosthdr, sizeof(hosthdr), "%s:%u", host, (unsigned)port);
+
     char req[768];
     int rn = snprintf(req, sizeof(req),
         "GET %s HTTP/1.0\r\n"
@@ -190,7 +196,7 @@ static int http_once(const char *url, char *out, int out_max, int *out_len,
         "Accept: text/html,text/plain,*/*\r\n"
         "Accept-Encoding: identity\r\n"
         "Connection: close\r\n\r\n",
-        path, host);
+        path, hosthdr);
     if (rn <= 0 || rn >= (int)sizeof(req)) {
         WJZKernel_net_tcp_close();
         set_err(err, err_max, "请求太长");
@@ -358,6 +364,12 @@ int WJZKernel_http_download(const char *url, const WJZKernel_http_sink_t *sink,
         return -1;
     }
 
+    char hosthdr[160];
+    if ((!use_tls && port == 80) || (use_tls && port == 443))
+        snprintf(hosthdr, sizeof(hosthdr), "%s", host);
+    else
+        snprintf(hosthdr, sizeof(hosthdr), "%s:%u", host, (unsigned)port);
+
     char req[768];
     int rn = snprintf(req, sizeof(req),
         "GET %s HTTP/1.0\r\n"
@@ -366,7 +378,7 @@ int WJZKernel_http_download(const char *url, const WJZKernel_http_sink_t *sink,
         "Accept: application/octet-stream,*/*\r\n"
         "Accept-Encoding: identity\r\n"
         "Connection: close\r\n\r\n",
-        path, host);
+        path, hosthdr);
     if (rn <= 0 || rn >= (int)sizeof(req)) {
         WJZKernel_net_tcp_close();
         set_err(err, err_max, "请求太长");

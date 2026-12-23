@@ -746,6 +746,20 @@ void WJZKernel_browser_run(const char *url) {
             }
 
             uint32_t buttons = ev.mouse.buttons;
+            if (ev.mouse.wheel != 0) {
+                int w = ev.mouse.wheel;
+                if (w > 5) w = 5;
+                if (w < -5) w = -5;
+                int step = LINE_H * 3;
+                g_scroll -= w * step;
+                if (g_scroll < 0) g_scroll = 0;
+                int maxs = g_total_h - view_h;
+                if (maxs < 0) maxs = 0;
+                if (g_scroll > maxs) g_scroll = maxs;
+                redraw();
+                prev_buttons = (int)buttons;
+                continue;
+            }
             if (!prev_buttons && (buttons & 1)) {
                 if (in_close_button(cx, cy)) {
                     prev_buttons = (int)buttons;

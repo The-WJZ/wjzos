@@ -98,8 +98,8 @@ static KItem g_items[N_ITEMS] = {
       { "US 101", "UK", "德语", 0 }, 3, 3, 0 },
     { "touch_abs", "触控绝对坐标", "触控屏按 HID 绝对坐标定位", K_SWITCH,
       { "关", "开", 0, 0 }, 2, 3, 1 },
-    { "touch_flip_y", "触控上下翻转", "手指上下方向反了就关掉它", K_SWITCH,
-      { "关", "开", 0, 0 }, 2, 3, 1 },
+    { "touch_flip_y", "触控上下翻转", "手指上下方向反了就打开它", K_SWITCH,
+      { "关", "开", 0, 0 }, 2, 3, 0 },
     { "touch_flip_x", "触控左右翻转", "手指左右方向反了就打开它", K_SWITCH,
       { "关", "开", 0, 0 }, 2, 3, 0 },
     /* 5 账户 (都不落盘): 设备 ID / 注册状态 + 两个动作 */
@@ -814,6 +814,18 @@ void WJZKernel_settings_run(void) {
             else               WJZKernel_cursor_move(ev.mouse.dx, ev.mouse.dy);
 
             uint32_t buttons = ev.mouse.buttons;
+            if (ev.mouse.wheel != 0) {
+                int n = ev.mouse.wheel > 0 ? ev.mouse.wheel : -ev.mouse.wheel;
+                int dir = ev.mouse.wheel > 0 ? -1 : 1;
+                if (n > 5) n = 5;
+                for (int k = 0; k < n; k++) move_sel(dir);
+                prev_buttons = (int)buttons;
+                continue;
+            }
+            if (!prev_buttons && (buttons & 2)) {
+                prev_buttons = (int)buttons;
+                break;                                  /* 右键 = 返回/关闭 */
+            }
             if (!prev_buttons && (buttons & 1)) {
                 int32_t cx = 0, cy = 0;
                 WJZKernel_cursor_position(&cx, &cy);

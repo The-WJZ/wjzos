@@ -17,7 +17,7 @@
 
 /* 版本号只在这里写一次: 注册上报、更新清单、设置页、开机画面全用它。
  * 换版本时改这里 + build-test/version.txt (服务端清单也读那个文件)。 */
-#define WJZ_VERSION "0.1.16"
+#define WJZ_VERSION "0.1.20"
 
 /* ═══════════════════════════════════════════════════════════════
  *  klib — 内核自带的 freestanding libc 子集 (klib.c)
@@ -546,7 +546,7 @@ typedef struct {
     union {
         struct { uint32_t keycode; bool pressed; char ch; } key;
         struct { int32_t x, y; uint32_t slot; bool down; } touch;
-        struct { int32_t dx, dy; uint32_t buttons; int32_t abs_x, abs_y; uint8_t abs; } mouse;
+        struct { int32_t dx, dy; uint32_t buttons; int32_t wheel; int32_t abs_x, abs_y; uint8_t abs; } mouse;
     };
 } WJZKernel_input_event_t;
 

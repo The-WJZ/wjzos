@@ -17,7 +17,8 @@ extern "C" {
     fn wjz_ui_leave();
     fn wjz_ui_cursor(mode: i32, x: i32, y: i32);
     fn wjz_ui_read(t: *mut i32, key: *mut u32, ch: *mut i32,
-                   x: *mut i32, y: *mut i32, down: *mut i32) -> i32;
+                   x: *mut i32, y: *mut i32,
+                   buttons: *mut i32, wheel: *mut i32) -> i32;
 
     fn wjz_net_ready() -> i32;
     fn wjz_path_exists(p: *const u8) -> i32;
@@ -51,7 +52,7 @@ const ZS_SRC_REMOTE: &[u8] = "清单: 服务器\0".as_bytes();
 const ZS_SRC_LOCAL: &[u8] = "清单: 内置\0".as_bytes();
 const ZS_EMPTY1: &[u8] = "还没装任何应用\0".as_bytes();
 const ZS_EMPTY0: &[u8] = "清单是空的\0".as_bytes();
-const ZS_HINT: &[u8] = "↑↓ 选择   Enter 安装/运行   Tab 切页   R 刷新   Esc 退出\0".as_bytes();
+const ZS_HINT: &[u8] = "↑↓ 选择   Enter 安装/运行   Tab 切页   滚轮滚动   右键返回   R 刷新   Esc 退出\0".as_bytes();
 const ZS_INSTALL: &[u8] = "安装\0".as_bytes();
 const ZS_RUN: &[u8] = "运行\0".as_bytes();
 const ZS_OK: &[u8] = "好的\0".as_bytes();
@@ -400,15 +401,20 @@ unsafe fn dialog(title: &[u8], line1: &[u8], line2: &[u8]) {
     wjz_ui_cursor(1, 0, 0);
 
     loop {
-        let (mut ty, mut key, mut ch, mut x, mut y, mut down) =
-            (0i32, 0u32, 0i32, 0i32, 0i32, 0i32);
-        if wjz_ui_read(&mut ty, &mut key, &mut ch, &mut x, &mut y, &mut down) != 0 { continue; }
+        let (mut ty, mut key, mut ch, mut x, mut y, mut buttons, mut wheel) =
+            (0i32, 0u32, 0i32, 0i32, 0i32, 0i32, 0i32);
+        if wjz_ui_read(&mut ty, &mut key, &mut ch, &mut x, &mut y,
+                       &mut buttons, &mut wheel) != 0 { continue; }
         if ty == 0 {
             if ch >= K_UP as i32 && ch <= K_END as i32 { continue; }
             if ch == 27 || ch == 3 { return; }
             if ch == b'\n' as i32 || ch == b'\r' as i32 || ch == b' ' as i32 { return; }
-        } else if down == 1 {
-            if x >= bx && x < bx + bw && y >= by && y < by + bh { return; }
+        } else {
+            if (buttons & 1) != 0 {
+                if x >= bx && x < bx + bw && y >= by && y < by + bh { return; }
+            } else if (buttons & 2) != 0 {
+                return;      /* 右键 = 关闭弹窗 (同 Esc) */
+            }
         }
     }
 }
@@ -540,7 +546,8 @@ pub unsafe fn run() {
     /* 只在状态真变了才整屏重画。以前每个输入事件都重画一遍列表,
      * 在 UTM 的触摸屏上就是"手指一动整页闪一下"。 */
     let mut dirty = true;
-    let mut pressed = 0;           /* 按下的沿: 按住不放不该连点好几次 */
+    let mut pressed = 0;           /* 左键按下的沿: 按住不放不该连点好几次 */
+    let mut right_pressed = 0;     /* 右键按下的沿 */
 
     loop {
         if dirty {
@@ -549,18 +556,38 @@ pub unsafe fn run() {
             dirty = false;
         }
 
-        let (mut t, mut key, mut ch, mut x, mut y, mut down) =
-            (0i32, 0u32, 0i32, 0i32, 0i32, 0i32);
-        if wjz_ui_read(&mut t, &mut key, &mut ch, &mut x, &mut y, &mut down) != 0 { continue; }
+        let (mut t, mut key, mut ch, mut x, mut y, mut buttons, mut wheel) =
+            (0i32, 0u32, 0i32, 0i32, 0i32, 0i32, 0i32);
+        if wjz_ui_read(&mut t, &mut key, &mut ch, &mut x, &mut y,
+                       &mut buttons, &mut wheel) != 0 { continue; }
 
         if t != 0 {
-            if down == 1 && pressed == 0 {
+            let left = (buttons & 1) != 0;
+            let right = (buttons & 2) != 0;
+            if left && pressed == 0 {
                 pressed = 1;
                 click(x, y);
                 if EXIT { break; }
                 dirty = true;          /* 可能开了弹窗或换了页, 整屏补一遍 */
-            } else if down == 0 {
+            } else if !left {
                 pressed = 0;
+            }
+            if right && right_pressed == 0 {
+                right_pressed = 1;
+                break;                 /* 右键 = 返回桌面 */
+            } else if !right {
+                right_pressed = 0;
+            }
+            if wheel != 0 && NVIEW > 0 {
+                let mut k = SEL as i32;
+                k += if wheel > 0 { -1 } else { 1 };
+                if k < 0 { k = 0; }
+                if k >= NVIEW as i32 { k = NVIEW as i32 - 1; }
+                SEL = k as usize;
+                let per = per_page(&layout());
+                if SEL < OFF { OFF = SEL; }
+                if SEL >= OFF + per { OFF = SEL + 1 - per; }
+                dirty = true;
             }
             continue;
         }
