@@ -313,7 +313,7 @@ const Module = {
 // 页面本体与 Service Worker 在 GitHub Pages（同源，才能注册跨源隔离组件）；
 // 大文件走国内可访问的 gh-proxy 加速节点，并用 gzip 压缩传输后在浏览器本地解压。
 const PROXY = 'https://gh-proxy.org/https://raw.githubusercontent.com/The-WJZ/wjzos/main/demo/';
-const ASSET_V = '20261222h'; // 更新大文件后必须改版本号，绕开旧缓存
+const ASSET_V = '20261223a'; // 更新大文件后必须改版本号，绕开旧缓存
 const assetUrl = (name) => PROXY + name + '?v=' + ASSET_V;
 const romNames = ['bios-256k.bin', 'vgabios-stdvga.bin', 'kvmvapic.bin', 'linuxboot_dma.bin', 'multiboot_dma.bin'];
 const NO_CACHE = { cache: 'no-store' };
@@ -603,28 +603,31 @@ try {
 }
 
 // ---------- 鼠标 / 触屏 / 键盘输入 ----------
-function mouseRecord(x, y, btn) {
+function mouseRecord(x, y, btn, wheel) {
   x = Math.max(0, Math.min(1023, Math.round(x)));
   y = Math.max(0, Math.min(767, Math.round(y)));
-  return [0x03, x & 255, (x >> 8) & 255, y & 255, (y >> 8) & 255, btn & 7];
+  let w = Math.max(-127, Math.min(127, Math.round(wheel || 0))) & 255;
+  return [0x03, x & 255, (x >> 8) & 255, y & 255, (y >> 8) & 255, btn & 7, w];
 }
-function sendMouse(x, y, btn) { queueInput(mouseRecord(x, y, btn)); }
+function sendMouse(x, y, btn, wheel) { queueInput(mouseRecord(x, y, btn, wheel || 0)); }
 let lastMouseAt = 0, pendingMouse = null, mouseTimer = null;
-function queueMouse(x, y, btn, force) {
+let lastMouseX = 512, lastMouseY = 384;
+function queueMouse(x, y, btn, wheel, force) {
+  lastMouseX = x; lastMouseY = y;
   const now = performance.now();
   if (force || now - lastMouseAt >= 30) {
     lastMouseAt = now;
     pendingMouse = null;
-    sendMouse(x, y, btn);
+    sendMouse(x, y, btn, wheel);
   } else {
-    pendingMouse = [x, y, btn];
+    pendingMouse = [x, y, btn, wheel || 0];
     if (mouseTimer === null) {
       mouseTimer = setTimeout(() => {
         mouseTimer = null;
         if (pendingMouse) {
-          const [px, py, pb] = pendingMouse;
+          const [px, py, pb, pw] = pendingMouse;
           pendingMouse = null; lastMouseAt = performance.now();
-          sendMouse(px, py, pb);
+          sendMouse(px, py, pb, pw);
         }
       }, 32);
     }
@@ -635,6 +638,10 @@ function eventToGuest(e) {
   if (!r.width || !r.height) return [0, 0];
   return [(e.clientX - r.left) * fw / r.width, (e.clientY - r.top) * fh / r.height];
 }
+function domButtons(e) {
+  /* DOM: 1=左 2=右 4=中, 与内核 buttons 位定义一致 */
+  return (e.buttons & 7) || (e.button === 0 ? 1 : e.button === 1 ? 4 : e.button === 2 ? 2 : 0);
+}
 let activePointer = null;
 canvas.addEventListener('pointerdown', e => {
   if (!ready) return;
@@ -643,14 +650,13 @@ canvas.addEventListener('pointerdown', e => {
   try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
   try { canvas.focus({ preventScroll: true }); } catch (err) {}
   const [x, y] = eventToGuest(e);
-  queueMouse(x, y, 1, true);
+  queueMouse(x, y, domButtons(e), 0, true);
 });
 canvas.addEventListener('pointermove', e => {
   if (!ready) return;
   if (e.pointerType !== 'mouse' && activePointer !== e.pointerId) return;
   const [x, y] = eventToGuest(e);
-  const btn = (e.buttons & 1) ? 1 : 0;
-  queueMouse(x, y, btn, false);
+  queueMouse(x, y, e.buttons & 7, 0, false);
 });
 function endPointer(e) {
   if (!ready) return;
@@ -658,12 +664,25 @@ function endPointer(e) {
   activePointer = null;
   try { if (canvas.hasPointerCapture && canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId); } catch (err) {}
   const [x, y] = eventToGuest(e);
-  queueMouse(x, y, 0, true);
+  queueMouse(x, y, e.type === 'pointerup' ? (e.buttons & 7) : 0, 0, true);
 }
 canvas.addEventListener('pointerup', endPointer);
 canvas.addEventListener('pointercancel', endPointer);
-canvas.addEventListener('lostpointercapture', e => { if (activePointer === e.pointerId) { activePointer = null; } });
+canvas.addEventListener('lostpointercapture', e => {
+  if (activePointer === e.pointerId) {
+    activePointer = null;
+    if (ready) queueMouse(lastMouseX, lastMouseY, 0, 0, true);
+  }
+});
 canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('wheel', e => {
+  if (!ready) return;
+  e.preventDefault();
+  const [x, y] = eventToGuest(e);
+  /* 浏览器 deltaY 向下为正; 内核滚轮向上为正 */
+  const w = e.deltaY > 0 ? -1 : (e.deltaY < 0 ? 1 : 0);
+  if (w) queueMouse(x, y, e.buttons & 7, w, true);
+}, { passive: false });
 canvas.addEventListener('dragstart', e => e.preventDefault());
 
 function sendKeyCode(code) { queueInput([0x01, code & 255]); }
@@ -694,14 +713,14 @@ window.addEventListener('keydown', e => {
 });
 
 // 调试/测试接口（CDP 自动化验证用）
-window.__sendMouse = (x, y, btn) => sendMouse(x, y, btn);
+window.__sendMouse = (x, y, btn, wheel) => sendMouse(x, y, btn, wheel);
 window.__sendKey = (s) => { for (const ch of s) sendKeyCode(ch.codePointAt(0) & 255); };
 window.__sendSpecial = (n) => sendSpecial(n);
 window.__tiles = () => tiles;
 window.__acks = () => acks;
 window.__kdbg = () => kdbg.slice();
 window.__state = () => ({ ready, mode, tiles, acks, crossOriginIsolated: self.crossOriginIsolated, qlen: inQueue.length, pushed: inPushed });
-window.__mouse = (x, y, btn) => sendMouse(x, y, btn);
+window.__mouse = (x, y, btn, wheel) => sendMouse(x, y, btn, wheel);
 </script>
 </body>
 </html>
