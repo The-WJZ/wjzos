@@ -1559,6 +1559,41 @@ uint64_t syscall_handler(uint64_t *regs) {
         wjz_gui_focus_set((int)a);
         regs[14] = 0;
         break;
+    case 53: { /* WJZ_SYS_JS_EVAL: (script, out_buf, cap) 运行 /bin/quickjs -e 并捕获输出 */
+        if (!task || !task->is_user) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        static char jsscript[8192];
+        static char jsout[4096];
+        extern void WJZKernel_console_capture_begin(char *buf, int cap);
+        extern int WJZKernel_console_capture_end(void);
+        if (WJZKernel_user_read_string(a, jsscript, (int)sizeof(jsscript)) <= 0) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break;
+        }
+        int cap = (int)c;
+        if (cap <= 0 || cap > (int)sizeof(jsout) || !WJZKernel_user_range_ok(b, cap)) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break;
+        }
+        char *cargv[4];
+        cargv[0] = "/bin/quickjs"; cargv[1] = "-e"; cargv[2] = jsscript; cargv[3] = 0;
+        WJZKernel_console_capture_begin(jsout, (int)sizeof(jsout));
+        WJZKernel_task_t *jt = WJZKernel_task_create("/bin/quickjs", cargv, 0);
+        int jn = 0;
+        if (jt) {
+            WJZKernel_sched_add(jt);
+            WJZKernel_task_wait_all();
+            jn = WJZKernel_console_capture_end();
+        } else {
+            WJZKernel_console_capture_end();
+            jn = -1;
+        }
+        if (jn >= 0) {
+            if (jn > cap - 1) jn = cap - 1;
+            if (WJZKernel_user_write_buf(b, jsout, jn + 1) < 0) {
+                regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break;
+            }
+            regs[14] = (uint64_t)jn;
+        } else regs[14] = (uint64_t)-1;
+        break;
+    }
     default:
         regs[14] = WJZKERNEL_ERR_NOSYS;
         break;

@@ -392,6 +392,9 @@ int wjz_user_http_get(const char *url, char *out, int cap, int *out_len, int tim
     (void)g_arg_len_dummy;
     return (int)rc;
 }
+int wjz_user_js_eval(const char *script, char *out, int cap) {
+    return (int)sc6(WJZ_SYS_JS_EVAL, (long)(uintptr_t)script, (long)(uintptr_t)out, cap, 0, 0);
+}
 int wjz_http_get(const char *url, char *out, int cap, int *out_len) {
     return wjz_user_http_get(url, out, cap, out_len, 2000);
 }

@@ -30,6 +30,7 @@ int  wjz_ui_read_ex(int *type, unsigned *key, int *ch, int *x, int *y, int *butt
 int  wjz_ui_poll_ex(int timeout_ms, int *type, unsigned *key, int *ch, int *x, int *y,
                     int *buttons, int *wheel, char *text, int *tlen);
 int  wjz_user_http_get(const char *url, char *out, int cap, int *out_len, int timeout_ms);
+int  wjz_user_js_eval(const char *script, char *out, int cap);
 int  wjz_http_last_info(char *err, int cap, int *redirect);
 int  wjz_user_now_ms(void);
 void wjz_user_exit(int code);

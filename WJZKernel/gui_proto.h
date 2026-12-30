@@ -117,6 +117,7 @@ typedef struct {
 #define WJZ_SYS_GUI_COMMIT     50  /* (target_app, ubuf, len) 投递 UTF-8 整串 */
 #define WJZ_SYS_GUI_FOCUS_GET  51  /* () -> 当前焦点 app id */
 #define WJZ_SYS_GUI_FOCUS_SET  52  /* (app) 桌面登记前台焦点 */
+#define WJZ_SYS_JS_EVAL        53  /* (script, out_buf, cap) -> 捕获输出字节数 (运行 /bin/quickjs -e) */
 
 #ifdef __cplusplus
 }

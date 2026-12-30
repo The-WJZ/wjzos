@@ -627,7 +627,25 @@ static void console_putc_raw(char c) {
     if (!g_gfx) move_cursor();
 }
 
+static char *s_cap_buf = 0;
+static int s_cap_cap = 0, s_cap_len = 0, s_cap_active = 0;
+void WJZKernel_console_capture_begin(char *buf, int cap) {
+    s_cap_buf = buf; s_cap_cap = cap; s_cap_len = 0; s_cap_active = (buf && cap > 0);
+    if (buf && cap > 0) buf[0] = 0;
+}
+int WJZKernel_console_capture_end(void) {
+    int n = s_cap_len;
+    s_cap_active = 0; s_cap_buf = 0; s_cap_cap = 0;
+    return n;
+}
+int WJZKernel_console_capture_append(char c) {
+    if (!s_cap_active || !s_cap_buf) return 0;
+    if (s_cap_len < s_cap_cap - 1) { s_cap_buf[s_cap_len++] = c; s_cap_buf[s_cap_len] = 0; }
+    return 1;
+}
+
 void WJZKernel_console_putc(char c) {
+    if (s_cap_active) { WJZKernel_console_capture_append(c); return; }
     /* 静音期: 只走串口, 不碰屏幕, 也不动 g_cx/g_cy —— 退出全屏程序时
      * 屏幕是由快照还原的, 文本坐标必须和快照里那一屏保持一致。 */
     if (s_screen_mute) {

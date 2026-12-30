@@ -947,6 +947,238 @@ static void fetch_img_dims(void) {
     }
 }
 
+/* ── v4 内联 <script>：内核 JS_EVAL + QuickJS + 最小 DOM 桥 ─────────────
+ * 通过新增 syscall 53 调用 /bin/quickjs -e，捕获 stdout 标记行：
+ *   @@L hex(console.log) / @@E hex(错误) / @@W hex(document.write HTML)
+ *   @@S hex(id):hex(prop):hex(value)  （textContent / innerHTML）
+ * 脚本报错只记录并显示红色提示，不阻断正文渲染。 */
+static char g_dom[RAW_CAP + 4096];
+static int  g_dom_len;
+static char g_jslog[900];
+static int  g_jslog_len;
+static char g_jserr[256];
+static int  g_nscript;
+typedef struct { char id[40]; char prop[12]; char val[300]; } JsMut;
+static JsMut g_jmut[12];
+static int g_njmut;
+
+static int hxval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static int hex_decode(const char *h, int n, char *out, int cap) {
+    int o = 0;
+    for (int i = 0; i + 1 < n && o < cap - 1; i += 2) {
+        int a = hxval(h[i]), b = hxval(h[i + 1]);
+        if (a < 0 || b < 0) break;
+        out[o++] = (char)((a << 4) | b);
+    }
+    out[o] = 0;
+    return o;
+}
+static void js_log_add(const char *s) {
+    int l = (int)strlen(s);
+    if (g_jslog_len + l + 2 >= (int)sizeof(g_jslog)) return;
+    memcpy(g_jslog + g_jslog_len, s, (unsigned long)l);
+    g_jslog_len += l;
+    g_jslog[g_jslog_len++] = '\n';
+    g_jslog[g_jslog_len] = 0;
+}
+static void js_parse_output(const char *out, char *wbuf, int wcap, int *wlen) {
+    int i = 0;
+    while (out[i]) {
+        int ls = i;
+        while (out[i] && out[i] != '\n' && out[i] != '\r') i++;
+        int le = i;
+        while (out[i] == '\n' || out[i] == '\r') i++;
+        if (le - ls < 5 || out[ls] != '@' || out[ls + 1] != '@') continue;
+        char k = out[ls + 2];
+        const char *payload = out + ls + 4; /* skip @@X: */
+        int plen = le - (ls + 4);
+        if (k == 'L') {
+            char tmp[256]; hex_decode(payload, plen, tmp, sizeof(tmp)); js_log_add(tmp);
+        } else if (k == 'E') {
+            hex_decode(payload, plen, g_jserr, sizeof(g_jserr));
+        } else if (k == 'W') {
+            char tmp[1024]; int tl = hex_decode(payload, plen, tmp, sizeof(tmp));
+            if (*wlen + tl < wcap - 1) { memcpy(wbuf + *wlen, tmp, (unsigned long)tl); *wlen += tl; wbuf[*wlen] = 0; }
+        } else if (k == 'S' && g_njmut < 12) {
+            const char *p1 = payload;
+            const char *e1 = payload; while (e1 < out + le && *e1 != ':') e1++;
+            if (e1 >= out + le) continue;
+            const char *p2 = e1 + 1, *e2 = p2; while (e2 < out + le && *e2 != ':') e2++;
+            if (e2 >= out + le) continue;
+            JsMut *m = &g_jmut[g_njmut];
+            hex_decode(p1, (int)(e1 - p1), m->id, sizeof(m->id));
+            hex_decode(p2, (int)(e2 - p2), m->prop, sizeof(m->prop));
+            hex_decode(e2 + 1, (int)((out + le) - (e2 + 1)), m->val, sizeof(m->val));
+            g_njmut++;
+        }
+    }
+}
+
+static void js_run_one(const char *src, int slen, char *wbuf, int wcap, int *wlen) {
+    static const char pre[] =
+        "function __2(c){var h=c.toString(16);return h.length<2?'0'+h:h;}"
+        "function __h(s){s=String(s);var o='';for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);"
+        "if(c<128)o+=__2(c);else if(c<2048)o+=__2(192|(c>>6))+__2(128|(c&63));"
+        "else o+=__2(224|(c>>12))+__2(128|((c>>6)&63))+__2(128|(c&63));}return o;}"
+        "var __w='';var __els={};"
+        "function __el(id){if(!__els[id])__els[id]={id:id,_t:'',_h:'',"
+        "set textContent(v){this._t=String(v);print('@@S:'+__h(this.id)+':'+__h('t')+':'+__h(this._t));},"
+        "get textContent(){return this._t;},"
+        "set innerHTML(v){this._h=String(v);print('@@S:'+__h(this.id)+':'+__h('h')+':'+__h(this._h));},"
+        "get innerHTML(){return this._h;}};return __els[id];}"
+        "var document={write:function(){for(var i=0;i<arguments.length;i++)__w+=String(arguments[i]);},"
+        "getElementById:function(id){return __el(id);}};"
+        "var console={log:function(){var a=[];for(var i=0;i<arguments.length;i++)a.push(String(arguments[i]));print('@@L:'+__h(a.join(' ')));},"
+        "error:function(){var a=[];for(var i=0;i<arguments.length;i++)a.push(String(arguments[i]));print('@@L:'+__h('ERR '+a.join(' ')));}};"
+        "try{";
+    static const char mid[] = "}catch(e){print('@@E:'+__h((e&&e.message)?e.message:e));}"
+        "if(__w.length)print('@@W:'+__h(__w));";
+    static char script[7600];
+    int n = 0;
+    int pl = (int)strlen(pre);
+    if (pl + slen + 120 >= (int)sizeof(script)) return;
+    memcpy(script, pre, (unsigned long)pl); n = pl;
+    memcpy(script + n, src, (unsigned long)slen); n += slen;
+    script[n++] = 10;
+    int ml = (int)strlen(mid);
+    memcpy(script + n, mid, (unsigned long)ml); n += ml; script[n] = 0;
+    static char out[4096];
+    int rc = wjz_user_js_eval(script, out, (int)sizeof(out));
+    if (rc < 0) { snprintf(g_jserr, sizeof(g_jserr), "JS_EVAL 调用失败 rc=%d", rc); return; }
+    js_parse_output(out, wbuf, wcap, wlen);
+}
+
+static int ci_find(const char *h, int n, int from, const char *needle) {
+    int nl = (int)strlen(needle);
+    for (int i = from; i + nl <= n; i++) if (ci_equal_n(h + i, needle, nl)) return i;
+    return -1;
+}
+static int dom_token_eq(const char *s, int n, const char *t) {
+    int l = (int)strlen(t); if (l != n) return 0;
+    for (int i = 0; i < n; i++) {
+        char a = s[i], b = t[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+static void dom_escape_text(const char *in, char *out, int cap) {
+    int o = 0;
+    for (int i = 0; in[i] && o < cap - 8; i++) {
+        if (in[i] == '&') { memcpy(out + o, "&amp;", 5); o += 5; }
+        else if (in[i] == '<') { memcpy(out + o, "&lt;", 4); o += 4; }
+        else if (in[i] == '>') { memcpy(out + o, "&gt;", 4); o += 4; }
+        else out[o++] = in[i];
+    }
+    out[o] = 0;
+}
+static void dom_apply_set(const char *id, const char *prop, const char *val) {
+    int n = g_dom_len;
+    char pat1[64], pat2[64];
+    snprintf(pat1, sizeof(pat1), "id=\"%s\"", id);
+    snprintf(pat2, sizeof(pat2), "id='%s'", id);
+    int at = -1, plen = 0;
+    for (int i = 0; i < n; i++) {
+        if (strncmp(g_dom + i, pat1, strlen(pat1)) == 0) { at = i; plen = (int)strlen(pat1); break; }
+        if (strncmp(g_dom + i, pat2, strlen(pat2)) == 0) { at = i; plen = (int)strlen(pat2); break; }
+    }
+    if (at < 0) return;
+    /* 回退到开始标签的 '<'，取标签名 */
+    int ts = at;
+    while (ts > 0 && g_dom[ts] != '<') ts--;
+    if (g_dom[ts] != '<') return;
+    int ns = ts + 1;
+    while (ns < n && ((g_dom[ns] >= 'a' && g_dom[ns] <= 'z') || (g_dom[ns] >= 'A' && g_dom[ns] <= 'Z') || g_dom[ns] == '-')) ns++;
+    char tag[16]; int tn = ns - (ts + 1); if (tn > 15) tn = 15;
+    for (int i = 0; i < tn; i++) { char c = g_dom[ts + 1 + i]; if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a'); tag[i] = c; }
+    tag[tn] = 0;
+    int oe = at + plen;
+    while (oe < n && g_dom[oe] != '>') oe++;
+    if (oe >= n) return;
+    int os = oe + 1;
+    char close[24]; snprintf(close, sizeof(close), "</%s>", tag);
+    int ce = ci_find(g_dom, n, os, close);
+    if (ce < 0) return;
+    char esc[700];
+    const char *ins = val;
+    if (prop[0] == 't') { dom_escape_text(val, esc, sizeof(esc)); ins = esc; }
+    int il = (int)strlen(ins);
+    if (g_dom_len + il >= (int)sizeof(g_dom) - 1) return;
+    { int mv = n - ce; if (os + il < ce) { for (int q = 0; q < mv; q++) g_dom[os + il + q] = g_dom[ce + q]; } else { for (int q = mv - 1; q >= 0; q--) g_dom[os + il + q] = g_dom[ce + q]; } }
+    memcpy(g_dom + os, ins, (unsigned long)il);
+    g_dom_len = n + il - (ce - os);
+    g_dom[g_dom_len] = 0;
+}
+
+static int run_inline_scripts(const char *h, int n) {
+    g_dom_len = 0; g_jslog_len = 0; g_jslog[0] = 0; g_jserr[0] = 0;
+    g_nscript = 0; g_njmut = 0;
+    int i = 0, last = 0;
+    while (i + 8 < n) {
+        if (h[i] == '<' && ci_equal_n(h + i + 1, "script", 6) &&
+            (h[i + 7] == ' ' || h[i + 7] == '>' || h[i + 7] == '\t' || h[i + 7] == '\r' || h[i + 7] == '\n')) {
+            int gt = i + 7; while (gt < n && h[gt] != '>') gt++;
+            if (gt >= n) break;
+            int cs = gt + 1;
+            int ce = ci_find(h, n, cs, "</script>");
+            if (ce < 0) break;
+            char src[1800];
+            int sl = ce - cs; if (sl > (int)sizeof(src) - 1) sl = (int)sizeof(src) - 1;
+            memcpy(src, h + cs, (unsigned long)sl); src[sl] = 0;
+            char attr[160]; int has_src = extract_attr(h + i + 1, gt - (i + 1), "src", attr, sizeof(attr));
+            /* 复制 script 之前的内容 */
+            int keep = i - last;
+            if (g_dom_len + keep < (int)sizeof(g_dom) - 1) {
+                memcpy(g_dom + g_dom_len, h + last, (unsigned long)keep); g_dom_len += keep;
+            }
+            if (!has_src) {
+                g_nscript++;
+                char wbuf[4096]; int wlen = 0; wbuf[0] = 0;
+                js_run_one(src, sl, wbuf, (int)sizeof(wbuf), &wlen);
+                if (wlen > 0 && g_dom_len + wlen < (int)sizeof(g_dom) - 1) {
+                    memcpy(g_dom + g_dom_len, wbuf, (unsigned long)wlen); g_dom_len += wlen;
+                    g_dom[g_dom_len] = 0;
+                }
+            }
+            i = ce + 9; last = i; continue;
+        }
+        i++;
+    }
+    if (last < n && g_dom_len + (n - last) < (int)sizeof(g_dom) - 1) {
+        memcpy(g_dom + g_dom_len, h + last, (unsigned long)(n - last)); g_dom_len += n - last;
+    }
+    g_dom[g_dom_len] = 0;
+    for (int k = 0; k < g_njmut; k++) dom_apply_set(g_jmut[k].id, g_jmut[k].prop, g_jmut[k].val);
+    return g_dom_len;
+}
+
+static void append_js_outputs(void) {
+    unsigned char save_sty = g_cur_sty; unsigned int save_col = g_cur_col;
+    g_cur_sty = STY_CODE; g_cur_col = 0x0F766Eu;
+    if (g_jslog_len > 0 || g_jserr[0]) {
+        if (g_txt_len > 0 && g_txt[g_txt_len - 1] != '\n') add_txt('\n');
+        add_txt('\n'); add_str("── JS 输出 ──"); add_txt('\n');
+        int i = 0;
+        while (i < g_jslog_len) {
+            int ls = i; while (i < g_jslog_len && g_jslog[i] != '\n') i++;
+            char line[256]; int ln = i - ls; if (ln > 240) ln = 240;
+            memcpy(line, g_jslog + ls, (unsigned long)ln); line[ln] = 0;
+            add_str("log: "); add_str(line); add_txt('\n');
+            if (i < g_jslog_len) i++;
+        }
+        if (g_jserr[0]) {
+            g_cur_col = 0xDC2626u; add_str("JS 错误: "); add_str(g_jserr); add_txt('\n');
+        }
+    }
+    g_cur_sty = save_sty; g_cur_col = save_col;
+}
+
 /* 状态码 → 横幅文案与颜色 */
 static void fill_status_label(void) {
     g_status_label[0] = 0;
@@ -1033,15 +1265,17 @@ static void load_url(const char *url) {
     g_raw[out_len] = 0;
     strncpy(g_cur_url, full, MAX_URL - 1);
     g_cur_url[MAX_URL - 1] = 0;
-    html_to_text(g_raw, out_len);
+    int dom_len = run_inline_scripts(g_raw, out_len);
+    html_to_text(g_dom, dom_len);
+    append_js_outputs();
     reflow(W - 64);
     fetch_img_dims();
     fill_status_label();
     if (g_status == 204 && out_len <= 0)
         snprintf(g_status_msg, sizeof(g_status_msg), "%s · 服务器未返回正文（204）", g_status_label);
     else
-        snprintf(g_status_msg, sizeof(g_status_msg), "%s · 已加载 %d 字节 · %d 行 · 链接 %d 个",
-                 g_status_label, out_len, g_nlines, g_nlinks);
+        snprintf(g_status_msg, sizeof(g_status_msg), "%s · 已加载 %d 字节 · %d 行 · 链接 %d 个 · 脚本 %d 个",
+                 g_status_label, out_len, g_nlines, g_nlinks, g_nscript);
     g_dirty = 1;
 }
 
