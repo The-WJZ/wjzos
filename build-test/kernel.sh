@@ -28,7 +28,9 @@ if [ -x /mingw64/bin/cargo.exe ]; then
     cd /e/wjzos/WJZKernel/ruststore || exit 1
     cargo build --release --target x86_64-unknown-none \
       -Z build-std=core,compiler_builtins 2>&1 | tail -12
-    echo "rust rc=${PIPESTATUS[0]}" )
+    rrc=${PIPESTATUS[0]}
+    echo "rust rc=$rrc"
+    [ $rrc -eq 0 ] || exit 1 )
 else
   echo "没有 cargo, 跳过商店模块"
 fi
@@ -41,10 +43,10 @@ fi
 
 echo "===== 链接 ====="
 OBJS="boot.o font_data.o userprog.o chewing_data.o main.o klib.o mm.o sched.o \
-task.o vfs.o ipc.o idt.o timer.o device.o console.o shell.o fb.o font.o cursor.o \
-cpu.o usermode.o browser.o term.o settings.o account.o heap.o snap.o chewing_port.o ime.o libc/shim.o pci.o \
-dialog.o bootanim.o sha256.o desktop.o \
-net.o http.o html.o tls.o dhcp.o py.o initrd.o virtio_blk.o ext2.o iso9660.o bootslot.o store.o"
+task.o vfs.o ipc.o idt.o timer.o device.o console.o shell.o click.o fb.o font.o cursor.o \
+cpu.o usermode.o term.o settings_core.o account.o heap.o snap.o chewing_port.o ime.o libc/shim.o pci.o \
+dialog.o bootanim.o sha256.o desktop.o gui.o \
+net.o http.o html.o tls.o dhcp.o py.o initrd.o virtio_blk.o ext2.o iso9660.o bootslot.o store.o linux_abi.o"
 for f in chewing/src/*.o chewing/src/common/*.o drivers/*.o; do
   case "$f" in
     *compat*|*chewingio*|*chewingutil*|*choice*|*dict*|*tree*|*bopomofo*|*pinyin*|*mod_aux*|*userphrase*|*hash*|*utf8*|*key2pho*) OBJS="$OBJS $f" ;;

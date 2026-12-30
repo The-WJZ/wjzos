@@ -41,6 +41,22 @@ static int g_rows = 25;
 static int g_fg = COL_LIGHTGRAY;
 static int g_bg = COL_BLACK;
 
+/* ── 回滚缓冲 (scrollback) ────────────────────────────────────────
+ * 历史行环形缓冲 + 全局行序号 serial。屏幕行 r 对应的历史序号为:
+ *   serial = (sb_next - 1) - view_off - (g_rows - 1 - r)
+ * 滚轮只改 view_off; 新输出/键入时 view_off 归零, 回到跟随最新。
+ * 点击登记也按 serial 绑定 (见 click.c), 历史行被环形缓冲挤出时随
+ * drop_before 一并清掉。 */
+#define SB_MAX   384
+#define SB_COLS  160
+
+static uint16_t sb_cp[SB_MAX][SB_COLS];
+static uint8_t  sb_col[SB_MAX][SB_COLS];
+static int      sb_len[SB_MAX];
+static int      sb_count;          /* 缓冲内有效行数 0..SB_MAX */
+static int      sb_next;            /* 下一行序号; 当前活动行 = sb_next-1 */
+static int      view_off;          /* 向上回看的行数, 0 = 跟随最新 */
+
 /* VGA 16 色 -> 0x00RRGGBB */
 static const uint32_t g_pal[16] = {
     0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
@@ -234,6 +250,96 @@ static void pend_clear_cell(int row, int col) {
     if (col + 1 == s_pend_len[row]) s_pend_len[row] = col;
 }
 
+/* ── 回滚缓冲: 环形行管理 ─────────────────────────────────────── */
+
+static int sb_active_idx(void) { return (sb_next - 1) % SB_MAX; }
+
+/* 新开一行作为活动行; 容量满时挤出最旧行, 并让 click 清掉过期登记。 */
+static void sb_newline(void) {
+    if (sb_count < SB_MAX) {
+        sb_count++;
+    } else {
+        /* 最旧有效序号 = sb_next - SB_MAX; 小于它的登记全部失效 */
+        WJZKernel_click_drop_before(sb_next - SB_MAX + 1);
+    }
+    sb_next++;
+    int idx = sb_active_idx();
+    sb_len[idx] = 0;
+    memset(sb_cp[idx], 0, sizeof(sb_cp[idx]));
+}
+
+static void sb_put_cell(int col, uint16_t cp) {
+    if (sb_count == 0 || col < 0 || col >= SB_COLS) return;
+    int idx = sb_active_idx();
+    sb_cp[idx][col]  = cp;
+    sb_col[idx][col] = (uint8_t)((g_fg & 0x0F) | ((g_bg & 0x0F) << 4));
+    if (col + 1 > sb_len[idx]) sb_len[idx] = col + 1;
+}
+
+static void sb_clear_cell(int col) {
+    if (sb_count == 0 || col < 0 || col >= SB_COLS) return;
+    int idx = sb_active_idx();
+    sb_cp[idx][col] = 0;
+    if (col + 1 == sb_len[idx]) sb_len[idx] = col;
+}
+
+/* 把环形缓冲里的一行画到屏幕 y 像素处 (render_view 用) */
+static void sb_draw_row(int idx, uint32_t y) {
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    uint32_t w = fb ? fb->width : (uint32_t)(g_cols * CELL_W);
+    if (pal_of(g_bg) != 0)
+        WJZKernel_fb_fill(0, y, w, (uint32_t)ROW_H, pal_of(g_bg));
+
+    int len = sb_len[idx];
+    for (int cx = 0; cx < len && cx < g_cols; cx++) {
+        uint16_t cp = sb_cp[idx][cx];
+        if (cp == 0 || cp == 0xFFFF) continue;
+
+        uint8_t col = sb_col[idx][cx];
+        uint32_t fg = pal_of(col & 0x0F);
+        uint32_t bg = pal_of((col >> 4) & 0x0F);
+        uint32_t x  = (uint32_t)(cx * CELL_W);
+
+        if (cp < 0x80) {
+            const uint8_t *g = WJZKernel_font_ascii((uint8_t)cp);
+            if (!g) g = WJZKernel_font_ascii('?');
+            if (g) WJZKernel_fb_blit_1bpp(x, y + ROW_OFF, g, 8, 16, fg, bg);
+        } else {
+            const uint8_t *g = WJZKernel_font_cjk(cp);
+            if (g) WJZKernel_fb_blit_1bpp(x, y + ROW_OFF, g, 16, 16, fg, bg);
+        }
+    }
+}
+
+/* 按当前 view_off 把整屏从环形缓冲重画一遍 (滚轮回看/回到底部时用) */
+static void render_view(void) {
+    if (!g_gfx) return;
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    uint32_t w = fb ? fb->width : (uint32_t)(g_cols * CELL_W);
+
+    int cur = WJZKernel_cursor_is_visible();
+    if (cur) WJZKernel_cursor_hide();
+
+    WJZKernel_fb_fill(0, (uint32_t)g_y0, w,
+                      (uint32_t)(g_rows * ROW_H), pal_of(g_bg));
+    for (int r = 0; r < g_rows; r++) {
+        int serial, ok;
+        WJZKernel_console_serial_at_row(r, &serial, &ok);
+        if (!ok) continue;
+        sb_draw_row(serial % SB_MAX, (uint32_t)(g_y0 + r * ROW_H));
+    }
+
+    if (cur) WJZKernel_cursor_show();
+}
+
+/* 把缓冲/视图状态整体清空 (清屏、切标签用); 不动屏幕像素 */
+static void sb_reset(void) {
+    sb_count = 0;
+    sb_next  = 0;
+    view_off = 0;
+    sb_newline();
+}
+
 /* 把缓冲里的第 prow 行画到屏幕 y 像素处 */
 static void pend_draw_row(int prow, uint32_t y) {
     WJZKernel_FB *fb = WJZKernel_fb_get();
@@ -290,6 +396,7 @@ static void flush_pending(void) {
         int first = k - g_rows;
         for (int i = 0; i < g_rows; i++)
             pend_draw_row(first + i, (uint32_t)(g_y0 + i * ROW_H));
+        /* 登记按 serial 绑定, 环形缓冲挤出旧行时才清理, 这里不再清空表 */
     } else {
         /* 一次搬 k 行, 再把新的 k 行贴到底部 */
         WJZKernel_fb_scroll_up_region((uint32_t)g_y0, h, (uint32_t)(k * ROW_H));
@@ -317,6 +424,7 @@ static void put_ascii(uint8_t ch) {
         } else {
             pend_put(g_cy - g_rows, g_cx, (uint16_t)ch);
         }
+        sb_put_cell(g_cx, (uint16_t)ch);
     } else {
         vga_put_glyph(ch);
     }
@@ -343,6 +451,8 @@ static void put_codepoint(uint32_t cp) {
                 pend_put(prow, g_cx, (uint16_t)cp);
                 pend_put(prow, g_cx + 1, 0xFFFF);
             }
+            sb_put_cell(g_cx, (uint16_t)cp);
+            sb_put_cell(g_cx + 1, 0xFFFF);
             g_cx += 2;
             if (g_cx >= g_cols) { g_cx = 0; g_cy++; }
             return;
@@ -368,6 +478,7 @@ static void do_backspace(void) {
         } else {
             pend_clear_cell(g_cy - g_rows, g_cx);
         }
+        sb_clear_cell(g_cx);
     } else {
         VGA_MEM[g_cy * VGA_COLS + g_cx] = blank_cell();
     }
@@ -412,6 +523,8 @@ void WJZKernel_console_clear(void) {
     g_cy = 0;
 
     pend_reset();
+    sb_reset();
+    WJZKernel_click_clear();                /* 清屏后旧的可点击条目全部失效 */
 
     if (g_gfx) {
         WJZKernel_FB *fb = WJZKernel_fb_get();
@@ -489,6 +602,7 @@ static void console_putc_raw(char c) {
     case '\n':
         g_cx = 0;
         g_cy++;
+        if (g_gfx) sb_newline();
         break;
 
     case '\r':
@@ -520,6 +634,14 @@ void WJZKernel_console_putc(char c) {
         if (c == '\n') serial_putc('\r');
         serial_putc(c);
         return;
+    }
+
+    /* 回看历史时一旦有新输出, 立即回到底部跟随最新 (先把攒行落屏, 再按
+     * 跟随视图重画一屏), 之后的字符直接画到底部。 */
+    if (view_off > 0) {
+        view_off = 0;
+        flush_pending();
+        render_view();
     }
 
     /* 指针是直接画在帧缓冲上的: 写字符前先把它下面的背景还原,
@@ -716,6 +838,62 @@ int WJZKernel_console_top_inset(void) {
     return g_y0;
 }
 
+/* 像素坐标 → 控制台格子。不在文本区 (标签栏上方/越界/文本模式) 时 *ok=0。 */
+void WJZKernel_console_cell_at(int x, int y, int *row, int *col, int *ok) {
+    *ok = 0;
+    if (!g_gfx || !row || !col) return;
+    if (y < g_y0 || x < 0) return;
+    int r = (y - g_y0) / ROW_H;
+    int c = x / CELL_W;
+    if (r < 0 || r >= g_rows || c < 0 || c >= g_cols) return;
+    *row = r;
+    *col = c;
+    *ok = 1;
+}
+
+/* 屏幕行 row -> 历史序号 serial; 已滚出历史 / 越界时 *ok=0。 */
+void WJZKernel_console_serial_at_row(int row, int *serial, int *ok) {
+    *ok = 0;
+    if (serial) *serial = 0;
+    if (row < 0 || row >= g_rows) return;
+    /* 屏幕当前画到第 g_cy 行: 正常绘制时 (未回看) 屏幕第 row 行就是
+     * 序号 sb_next-1-(g_cy-row)。屏幕满 (g_cy==g_rows-1) 时退化成
+     * "最后 g_rows 行"; 清屏/点目录后屏幕未满 (g_cy 很小) 时自动变成
+     * "从第 0 行起自上而下", 两种布局都能命中。 */
+    int s;
+    if (view_off == 0) {
+        if (row > g_cy) return;
+        s = sb_next - 1 - (g_cy - row);
+    } else {
+        s = sb_next - 1 - view_off - (g_rows - 1 - row);
+    }
+    if (s < 0) return;
+    if (s < sb_next - sb_count) return;     /* 已被环形缓冲挤出 */
+    if (serial) *serial = s;
+    *ok = 1;
+}
+
+/* 当前活动行的历史序号 (登记可点击条目时取) */
+int WJZKernel_console_current_serial(void) { return sb_next - 1; }
+
+/* 滚轮: wheel>0 向上回看旧内容, <0 向下回到最新。只改 view_off 并重画整屏。 */
+void WJZKernel_console_wheel(int wheel) {
+    if (!g_gfx) return;
+    int maxoff = sb_count - g_rows;
+    if (maxoff < 0) maxoff = 0;
+    if (wheel > 0) view_off += wheel;
+    else           view_off -= -wheel;
+    if (view_off < 0) view_off = 0;
+    if (view_off > maxoff) view_off = maxoff;
+    render_view();
+}
+
+/* 清空回滚历史与点击登记 (切标签用); 不碰当前屏幕像素。 */
+void WJZKernel_console_reset_history(void) {
+    sb_reset();
+    WJZKernel_click_clear();
+}
+
 /* ═══════════════════════════════════════════════════════════════
  *  字符读取: 从键盘事件队列取一个 ASCII 字符
  * ═══════════════════════════════════════════════════════════════ */
@@ -754,9 +932,22 @@ char WJZKernel_console_getchar(void) {
         }
         if (ev.type != WJZKERNEL_EVENT_KEY) {
             if (ev.type == WJZKERNEL_EVENT_MOUSE) {
-                if (ev.mouse.abs) WJZKernel_cursor_set(ev.mouse.abs_x, ev.mouse.abs_y);
-                else               WJZKernel_cursor_move(ev.mouse.dx, ev.mouse.dy);
+                int32_t mx, my;
+                if (ev.mouse.abs) {
+                    WJZKernel_cursor_set(ev.mouse.abs_x, ev.mouse.abs_y);
+                    mx = ev.mouse.abs_x;
+                    my = ev.mouse.abs_y;
+                } else {
+                    WJZKernel_cursor_move(ev.mouse.dx, ev.mouse.dy);
+                    WJZKernel_cursor_position(&mx, &my);
+                }
+                /* 滚轮: 只改回滚视图, 不参与标签栏/点击条目命中 */
+                if (ev.mouse.wheel != 0) {
+                    WJZKernel_console_wheel(ev.mouse.wheel);
+                    continue;
+                }
                 WJZKernel_term_mouse(ev.mouse.buttons);   /* 标签栏点击 */
+                WJZKernel_click_mouse(mx, my, ev.mouse.buttons); /* 可点击条目 */
             }
             continue;
         }

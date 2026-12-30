@@ -1,3 +1,5 @@
+# [DEPRECATED 2026-12-27] 本脚本用 Windows 自带 simsun/msyh/simhei 渲染位图，微软字体许可不允许再分发派生位图。
+# 0.1.22 起 font_cjk.bin 改用 GNU Unifont 18.0.02 由 tools/genfont_open.py 生成；请勿再用本脚本产出发布字库。
 #
 # genfont.ps1 - Generate the embedded 8x16 ASCII + 16x16 GB2312 font blob.
 #

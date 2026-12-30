@@ -20,7 +20,7 @@ ROOT=initrd-root
 
 echo "===== 1/3 编译用户态程序 ====="
 rm -rf "$ROOT"
-mkdir -p "$ROOT/bin" "$ROOT/etc" "$ROOT/pkg"
+mkdir -p "$ROOT/bin" "$ROOT/etc" "$ROOT/pkg" "$ROOT/pkg/ui"
 
 $CCX -ffreestanding -nostdlib -O2 -fno-pic -fno-stack-protector -mcmodel=large \
      -fuse-ld=lld \
@@ -39,6 +39,9 @@ $CCX -ffreestanding -nostdlib -O2 -fno-pic -fno-stack-protector -mcmodel=large \
      -Wl,-T,user/user.ld -Wl,-e,_start -Wl,--build-id=none \
      -o "$ROOT/pkg/sysinfo.elf" user/sysinfo.c
 cp "$ROOT/bin/hello.elf" "$ROOT/pkg/hello.elf"
+
+# Linux ABI 冒烟测试 (static-pie, 无解释器)
+if [ -f hello-linux.elf ]; then cp -f hello-linux.elf "$ROOT/bin/hello-linux.elf"; fi
 
 # 虚拟机面板: 内核里没有 vm 命令, 只能 pkg install vm 再 pkg run vm
 $CCX -ffreestanding -nostdlib -O2 -fno-pic -fno-stack-protector -mcmodel=large \
@@ -72,10 +75,24 @@ with open(sys.argv[1], "w", newline="") as f:
         f.write("line %03d  the quick brown fox jumps over the lazy dog\n" % i)
 PY
 
-# 顺便验证 "python <文件>" 能从 initrd 里读脚本 (MiniPy 支持的语法)
+# 完整 CPython 3.15.3 (musl static-pie) + 标准库 zip
+mkdir -p "$ROOT/python/lib/python3.15/lib-dynload"
+: > "$ROOT/python/lib/python3.15/lib-dynload/README.txt"
+cp -f pyassets/python "$ROOT/python/python"
+cp -f pyassets/python315.zip "$ROOT/python/lib/python315.zip"
+chmod +x "$ROOT/python/python" 2>/dev/null || true
+ls -la "$ROOT/python/python" "$ROOT/python/lib/python315.zip"
+
+# python <文件> 的真实 CPython 演示脚本
 cat > "$ROOT/etc/hello.py" <<'PY'
-print("mini python from initrd")
-print(sum(range(1, 101)))
+import sys, platform, json, math, hashlib
+print("Hello from CPython", sys.version.split()[0], "on WJZOS")
+print("platform:", sys.platform, platform.machine())
+print("sum(1..100) =", sum(range(101)))
+print("sqrt(2) =", round(math.sqrt(2), 12))
+print("json:", json.dumps({"os": "WJZOS", "python": sys.version.split()[0], "ok": True}))
+print("sha256('wjzos') =", hashlib.sha256(b"wjzos").hexdigest())
+print("中文输出正常：你好，WJZOS！")
 PY
 
 # 设置页 (settings 命令) 的默认配置。键名与桌面端 desktop/crates/wjz-settings 一致,
@@ -98,6 +115,27 @@ layout=0
 touch_abs=1
 CONF
 
+
+# 7-Zip 25.01 (7zz, static PIE; IRELATIVE→RELATIVE 重打) + 样本与许可文本
+mkdir -p "$ROOT/bin" "$ROOT/etc/sample" "$ROOT/licenses"
+cp -f assets/7zip/7zz "$ROOT/bin/7zz"
+# QuickJS 单线程脚本引擎（2026-06-04, musl static-pie, 已关 os.Worker；不是 Node.js）
+if [ -f /e/wjzos/worklines/node/engines/quickjs/out/quickjs ]; then
+  cp -f /e/wjzos/worklines/node/engines/quickjs/out/quickjs "$ROOT/bin/quickjs"
+  echo "initrd: 已放入 /bin/quickjs ($(stat -c %s "$ROOT/bin/quickjs") bytes)"
+fi
+if [ -f assets/quickjs/hello.js ]; then cp -f assets/quickjs/hello.js "$ROOT/etc/hello.js"; fi
+cp -f assets/7zip/a.txt assets/7zip/b.txt assets/7zip/blob.bin "$ROOT/etc/sample/"
+cp -f assets/7zip/cmp7z.py "$ROOT/etc/cmp7z.py"
+cp -f licenses/*.txt "$ROOT/licenses/" 2>/dev/null || true
+cp -f licenses/README.md "$ROOT/licenses/" 2>/dev/null || true
+
+# 独立用户态 GUI 应用：设置 / 应用商店是系统内置，其余全部由应用商店服务器分发
+bash build_uiapps.sh
+cp -f ui-build/settings.elf ui-build/store.elf "$ROOT/pkg/ui/"
+mkdir -p wwwroot/store
+cp -f ui-build/files.elf ui-build/notes.elf ui-build/calc.elf ui-build/browser.elf ui-build/monitor.elf ui-build/keyboard.elf wwwroot/store/
+cp -f "$ROOT/pkg/sysinfo.elf" "$ROOT/pkg/hello.elf" "$ROOT/pkg/vm.elf" wwwroot/store/
 echo "===== 2/3 打包 cpio newc (不压缩) ====="
 python mkinitrd_cpio.py "$ROOT" initrd.cpio
 

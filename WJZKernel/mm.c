@@ -11,7 +11,7 @@
  *  页分配器 (Buddy System)
  * ═══════════════════════════════════════════════════════════════ */
 
-#define MAX_ORDER 8   /* 内存优化: 最大 2^8 = 256 页 = 1MB */
+#define MAX_ORDER 13  /* 最大 2^13 = 8192 页 = 32MB (完整 CPython 二进制/标准库 zip 需要) */
 
 static struct {
     /* 空闲链表: free_list[order] → 该 order 的空闲块链表 */
@@ -319,7 +319,7 @@ WJZKernel_vmm_t *WJZKernel_vmm_create(void) {
      * 三重故障。用户空间从 PML4[1] (512GB) 开始, 不与它冲突。 */
     vmm->pml4[0] = WJZKernel_kernel_pml4_entry0();
 
-    vmm->brk = 0;
+    vmm->brk = 0x8500000000ULL;   /* 匿名 mmap 区: 远离 ELF (0x8000400000) 与栈 (0x8800000000) */
     vmm->stack_top = 0;
     return vmm;
 }
@@ -437,11 +437,12 @@ static void free_virt_range(WJZKernel_vmm_t *vmm, uint64_t virt, uint64_t size) 
 
 void *WJZKernel_mmap(WJZKernel_vmm_t *vmm, void *addr, WJZKernel_size_t len,
                 int prot, int flags, int fd, WJZKernel_off_t offset) {
-    /* 骨架阶段只支持匿名映射; 有后备文件的映射需接 VFS 页缓存 */
+    /* 目前只支持匿名映射; 有后备文件的映射需接 VFS 页缓存 */
     (void)fd;
     (void)offset;
 
     if (!vmm || len == 0 || !vmm->pml4) return NULL;
+    if (!(flags & WJZKERNEL_MAP_ANONYMOUS)) return NULL;
 
     uint64_t size = (len + WJZKERNEL_PAGE_SIZE - 1)
                   & ~(uint64_t)(WJZKERNEL_PAGE_SIZE - 1);
@@ -451,9 +452,12 @@ void *WJZKernel_mmap(WJZKernel_vmm_t *vmm, void *addr, WJZKernel_size_t len,
         va = (uint64_t)(uintptr_t)addr;
     } else {
         va = vmm->brk;
-        if (va == 0) va = 0x40000000;                 /* 用户态默认堆起点 */
-        va = (va + WJZKERNEL_PAGE_SIZE - 1) & ~(uint64_t)(WJZKERNEL_PAGE_SIZE - 1);
+        if (va < 0x8000000000ULL) va = 0x8500000000ULL;
     }
+    va &= ~(uint64_t)(WJZKERNEL_PAGE_SIZE - 1);
+
+    /* 不许碰内核 4GB 直映射区, 也不许撞到用户栈顶 */
+    if (va < 0x8000000000ULL || va + size > 0x87F0000000ULL) return NULL;
 
     /* vmm_map 的 flags 约定: WJZKERNEL_PROT_WRITE 表示可写, 0x100 表示用户态 */
     uint32_t f = (uint32_t)prot | 0x100;
@@ -470,8 +474,14 @@ void *WJZKernel_mmap(WJZKernel_vmm_t *vmm, void *addr, WJZKernel_size_t len,
         }
     }
 
-    /* 一个都没映射成功才算失败; 部分成功则返回已建立的区间 */
-    if (mapped == 0) return NULL;
+    /* 部分成功不算成功: 回滚已映射部分, 免得调用方拿到半截内存 */
+    if (mapped != size) {
+        if (mapped) {
+            free_virt_range(vmm, va, mapped);
+            WJZKernel_vmm_unmap(vmm, va, mapped);
+        }
+        return NULL;
+    }
 
     if (va + mapped > vmm->brk) vmm->brk = va + mapped;
     return (void *)(uintptr_t)va;

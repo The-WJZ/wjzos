@@ -12,11 +12,14 @@
  */
 
 #include "WJZKernel.h"
+#include "gui.h"
+#include "gui_proto.h"
 #include "net.h"
 #include "fb.h"
 #include "cursor.h"
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 /* 启动信息 (由 bootloader 传递) */
 typedef struct {
     uint64_t mem_base;
@@ -458,8 +461,9 @@ static WJZKernel_ssize_t devnull_read(void *f, void *buf, WJZKernel_size_t cnt,
     (void)f; (void)buf; (void)cnt; (void)off;
     return 0;
 }
-static WJZKernel_ssize_t devnull_write(void *f, const void *buf, WJZKernel_size_t cnt) {
-    (void)f; (void)buf;
+static WJZKernel_ssize_t devnull_write(void *f, const void *buf, WJZKernel_size_t cnt,
+                                       WJZKernel_off_t off) {
+    (void)f; (void)buf; (void)off;
     return cnt;
 }
 
@@ -819,12 +823,12 @@ void kernel_main(void) {
     /* 先把屏幕清干净, 否则开机日志会和 SeaBIOS/iPXE 的残留文字叠在一起 */
     WJZKernel_console_init();
 
-    /* 顶部标签栏挪到开机动画之后再画: 动画要占满整屏, 先画会被盖掉 */
+    /* 终端标签栏推迟到真正进入终端时（命令行模式或从桌面退回）才初始化，
+     * 启动阶段屏幕上只保留开机画面。 */
 
     /* ── 阶段 0: 串口调试 ── */
     serial_init();
     serial2_init();
-    /* 静默启动: 屏幕上只留这一行, 让人知道机器活着; 详细日志进串口 */
     kwarn("WJZOS " WJZ_VERSION "  正在启动...\n");
     kprint("\n");
     kprint("==========================================\n");
@@ -838,14 +842,13 @@ void kernel_main(void) {
     WJZKernel_timer_init();
 
     /* ── 开机动画: WJZOS 五个大字 + 进度条, 约 1.2 秒 ──
-     * 必须排在 timer_init 之后 (排帧靠 timer_sleep_ms), 又在标签栏
-     * 和所有上屏日志之前 (它要独占整块屏幕, 播完再清屏)。 */
+     * 必须排在 timer_init 之后 (排帧靠 timer_sleep_ms), 又在所有上屏日志
+     * 之前 (它要独占整块屏幕)。播完后这一屏保留作启动画面。 */
     WJZKernel_boot_animation();
-    WJZKernel_console_clear();
-    WJZKernel_console_puts("WJZOS " WJZ_VERSION "  正在启动...\n");
-
-    /* 顶部标签栏必须在任何开机日志之前就位, 否则头几行会被栏压住 */
-    WJZKernel_term_init();
+    /* 动画结束后把这一屏留作启动画面: 关掉控制台回显和光标,
+     * 内核初始化日志只走串口。否则桌面绘制出来之前会先闪出几秒终端。 */
+    WJZKernel_console_caret(0);
+    WJZKernel_console_screen_mute(1);
 
     /* ── 阶段 1: 内存管理 ── */
     kprint("[内核] 解析启动信息...\n");
@@ -1063,6 +1066,14 @@ void kernel_main(void) {
         }
     }
 
+    /* 启动阶段屏幕一直停留在开机画面上; 现在真要进终端了, 才恢复
+     * 控制台输出、初始化终端标签栏并清出干净的终端屏。 */
+    WJZKernel_console_screen_mute(0);
+    WJZKernel_console_caret(1);
+    WJZKernel_console_clear();
+    WJZKernel_term_init();
+    WJZKernel_cursor_show();
+
     WJZKernel_shell();
 
     /* shell 意外返回 */
@@ -1084,10 +1095,13 @@ uint64_t syscall_handler(uint64_t *regs) {
     WJZKernel_task_t *task = WJZKernel_task_current();
     if (!task) return self_rsp;
 
-    /* Linux 兼容任务: 转发到 Linux syscall 翻译层 */
+    /* Linux 兼容任务: 转发到 Linux syscall 翻译层。
+     * 处理函数返回 0 表示留在当前任务的帧; 非 0 表示已退出/让出,
+     * 返回的是调度器给的下一个任务帧指针。 */
     if (task->is_linux_elf && task->linux_syscall_handler) {
-        ((void (*)(uint64_t *))task->linux_syscall_handler)(regs);
-        return self_rsp;
+        uint64_t (*fn)(uint64_t *) = (uint64_t (*)(uint64_t *))task->linux_syscall_handler;
+        uint64_t next = fn(regs);
+        return next ? next : self_rsp;
     }
 
     /* WJZOS 原生 syscall */
@@ -1100,6 +1114,7 @@ uint64_t syscall_handler(uint64_t *regs) {
     uint64_t b = regs[10];  /* rsi */
     uint64_t c = regs[11];  /* rdx */
     uint64_t d = regs[5];   /* r10 */
+    uint64_t e = regs[7];   /* r8 */
 
     switch (n) {
     case WJZKERNEL_SYS_WRITE: {   /* 0: 写控制台 (用户演示用) */
@@ -1186,6 +1201,364 @@ uint64_t syscall_handler(uint64_t *regs) {
         regs[14] = task->pid;
         break;
 
+    /* ── 用户态 GUI 应用需要的系统调用（均由 GUI 合成服务配套） ── */
+    case WJZKERNEL_SYS_VFS_LISTDIR: {   /* 13: (path, idx, name, cap, is_dir*) */
+        char pathbuf[256];
+        if (WJZKernel_user_read_string(a, pathbuf, (int)sizeof(pathbuf)) <= 0 ||
+            c == 0 || d > 1024) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+            break;
+        }
+        char namebuf[128];
+        int is_dir = 0;
+        int want = (d < sizeof(namebuf)) ? (int)d : (int)sizeof(namebuf);
+        int rc = WJZKernel_vfs_listdir(pathbuf, (int)b, namebuf, want, &is_dir);
+        if (rc == 0) {
+            namebuf[want - 1] = 0;
+            int nlen = 0;
+            while (namebuf[nlen] && nlen < want - 1) nlen++;
+            if (WJZKernel_user_write_buf(c, namebuf, nlen + 1) < 0) {
+                regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+                break;
+            }
+            if (e && WJZKernel_user_write_buf(e, (const char *)&is_dir, (int)sizeof(is_dir)) < 0) {
+                regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+                break;
+            }
+        }
+        regs[14] = (uint64_t)rc;
+        break;
+    }
+
+    case WJZKERNEL_SYS_VFS_ISDIR: {     /* 14: (path) */
+        char pathbuf[256];
+        if (WJZKernel_user_read_string(a, pathbuf, (int)sizeof(pathbuf)) <= 0) {
+            regs[14] = 0;
+            break;
+        }
+        regs[14] = WJZKernel_vfs_is_dir(pathbuf) ? 1 : 0;
+        break;
+    }
+
+    case WJZKERNEL_SYS_LOAD_FILE: {     /* 15: (path, ubuf, cap, out_len*) */
+        char pathbuf[256];
+        if (WJZKernel_user_read_string(a, pathbuf, (int)sizeof(pathbuf)) <= 0 ||
+            c == 0 || c > 1024ULL * 1024ULL || !WJZKernel_user_range_ok(b, c)) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+            break;
+        }
+        WJZKernel_fd_t fd = WJZKernel_vfs_open(pathbuf, 0, 0);
+        if (fd < 0) { regs[14] = (uint64_t)-1; break; }
+        static uint8_t tmp[4096];
+        int total = 0;
+        int io_err = 0;
+        while ((uint64_t)total < c) {
+            uint64_t left = c - (uint64_t)total;
+            int chunk = left > sizeof(tmp) ? (int)sizeof(tmp) : (int)left;
+            WJZKernel_ssize_t got = WJZKernel_vfs_read(fd, tmp, (WJZKernel_size_t)chunk);
+            if (got <= 0) break;
+            if (WJZKernel_user_write_buf(b + (uint64_t)total, (const char *)tmp, (int)got) < 0) {
+                io_err = 1;
+                break;
+            }
+            total += (int)got;
+        }
+        WJZKernel_vfs_close(fd);
+        if (io_err) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        if (total <= 0) { regs[14] = (uint64_t)-2; break; }
+        if (d) {
+            int out_len = total;
+            if (WJZKernel_user_write_buf(d, (const char *)&out_len, (int)sizeof(out_len)) < 0) {
+                regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+                break;
+            }
+        }
+        regs[14] = 0;
+        break;
+    }
+
+    case WJZKERNEL_SYS_SAVE_FILE: {     /* 16: (path, udata, len) */
+        extern int wjz_save_file(const char *path, const void *data, int len);
+        char pathbuf[256];
+        /* 安装包最大 512KB（商店下载缓冲上限）；以前这里只有 64KB 栈外静态缓冲，
+         * 导致 240KB 左右的 GUI 应用全部「写盘失败」。按实际长度临时分配，写完释放。 */
+        if (c == 0 || c > 512 * 1024 ||
+            WJZKernel_user_read_string(a, pathbuf, (int)sizeof(pathbuf)) <= 0 ||
+            !WJZKernel_user_range_ok(b, c)) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+            break;
+        }
+        uint8_t *savebuf = (uint8_t *)malloc((size_t)c);
+        if (!savebuf) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_NOMEM;
+            break;
+        }
+        if (WJZKernel_user_read_buf_strict(b, (char *)savebuf, (int)c) < 0) {
+            free(savebuf);
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+            break;
+        }
+        int save_rc = wjz_save_file(pathbuf, savebuf, (int)c);
+        free(savebuf);
+        regs[14] = (uint64_t)save_rc;
+        break;
+    }
+
+    case WJZKERNEL_SYS_EXT2_READY:      /* 17 */
+        regs[14] = WJZKernel_ext2_ready() ? 1 : 0;
+        break;
+
+    case WJZKERNEL_SYS_SETTINGS_GET: {  /* 18: (key, def) */
+        char key[64];
+        if (WJZKernel_user_read_string(a, key, (int)sizeof(key)) <= 0) {
+            regs[14] = (uint64_t)b;
+            break;
+        }
+        regs[14] = (uint64_t)WJZKernel_settings_live(key, (int)b);
+        break;
+    }
+
+    case WJZKERNEL_SYS_SETTINGS_SET: {  /* 19: (key, val) */
+        char key[64];
+        if (WJZKernel_user_read_string(a, key, (int)sizeof(key)) <= 0) {
+            regs[14] = (uint64_t)-1;
+            break;
+        }
+        regs[14] = (uint64_t)WJZKernel_settings_set(key, (int)b);
+        break;
+    }
+
+    case WJZKERNEL_SYS_ACCOUNT_GET: {   /* 20: (kind, ubuf, cap) */
+        const char *s = "";
+        int is_int = 0, iv = 0;
+        if (a == 0) s = WJZKernel_account_device();
+        else if (a == 1) { is_int = 1; iv = WJZKernel_account_registered() ? 1 : 0; }
+        else if (a == 2) s = WJZKernel_account_endpoint();
+        char numbuf[16];
+        if (is_int) {
+            numbuf[0] = iv ? '1' : '0'; numbuf[1] = 0; s = numbuf;
+        }
+        if (!s) s = "";
+        int len = 0;
+        while (s[len] && len < 255) len++;
+        int cap = (int)c;
+        int n = len < cap - 1 ? len : cap - 1;
+        if (n > 0 && WJZKernel_user_write_buf(b, s, n + 1) < 0) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+            break;
+        }
+        regs[14] = (uint64_t)n;
+        break;
+    }
+
+    case WJZKERNEL_SYS_HTTP_GET: {      /* 29: (url, out, cap, timeout_ms, out_len*) */
+        extern int WJZKernel_http_get_timeout(const char *url, char *out, int out_max,
+                                              int *out_len, char *err, int err_max, int tmo_ms);
+        char url[384];
+        if (WJZKernel_user_read_string(a, url, (int)sizeof(url)) <= 0 ||
+            c == 0 || c > 4ULL * 1024ULL * 1024ULL || !WJZKernel_user_range_ok(b, c)) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+            break;
+        }
+        int tmo = (int)d;
+        if (tmo <= 0) tmo = 4000;
+        int out_len = 0;
+        char err[96];
+        err[0] = 0;
+        /* HTTP 等待期间必须开中断：否则 PIT tick 不前进，网络超时循环永不结束，
+         * 桌面壳也会因为拿不到 CPU 而卡在启动动画里。定时器抢占会切回桌面，
+         * 网络轮询结束再恢复系统调用入口的关中断状态。 */
+        uint64_t rflags;
+        __asm__ volatile("pushfq; popq %0" : "=r"(rflags) :: "memory");
+        if (!(rflags & 0x200ULL)) __asm__ volatile("sti");
+        int rc = WJZKernel_http_get_timeout(url, (char *)(uintptr_t)b, (int)c,
+                                            &out_len, err, (int)sizeof(err), tmo);
+        if (!(rflags & 0x200ULL)) __asm__ volatile("cli");
+        if (rc == 0 && e) {
+            if (WJZKernel_user_write_buf(e, (const char *)&out_len, (int)sizeof(out_len)) < 0) {
+                regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+                break;
+            }
+        }
+        regs[14] = (uint64_t)rc;
+        break;
+    }
+
+    case WJZKERNEL_SYS_HTTP_LAST_INFO: { /* 33: (err_buf, cap, redirect_out*) -> 最近状态码 */
+        extern int WJZKernel_http_last_status(void);
+        extern int WJZKernel_http_last_redirect(void);
+        extern void WJZKernel_http_last_err(char *dst, int max);
+        int cap = (int)b;
+        if (a != 0 && cap > 0 && cap <= 256 && WJZKernel_user_range_ok(a, cap)) {
+            char ebuf[96];
+            WJZKernel_http_last_err(ebuf, (int)sizeof(ebuf));
+            int cpy = (int)strlen(ebuf);
+            if (cpy >= cap) cpy = cap - 1;
+            if (WJZKernel_user_write_buf(a, ebuf, cpy + 1) < 0) {
+                regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+                break;
+            }
+        }
+        if (c != 0 && WJZKernel_user_range_ok(c, (int)sizeof(int))) {
+            int rv = WJZKernel_http_last_redirect();
+            if (WJZKernel_user_write_buf(c, (const char *)&rv, (int)sizeof(int)) < 0) {
+                regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+                break;
+            }
+        }
+        regs[14] = (uint64_t)WJZKernel_http_last_status();
+        break;
+    }
+
+    case WJZKERNEL_SYS_NOW_MS:          /* 30 */
+        regs[14] = WJZKernel_timer_monotonic_ns() / 1000000ULL;
+        break;
+
+    case WJZKERNEL_SYS_NET_READY:       /* 31 */
+        regs[14] = WJZKernel_net_ready() ? 1 : 0;
+        break;
+
+    case WJZKERNEL_SYS_SERVER: {        /* 32: (ubuf, cap) */
+        const char *s = WJZKernel_account_endpoint();
+        if (!s) s = "";
+        int len = 0;
+        while (s[len] && len < 255) len++;
+        int cap = (int)b;
+        if (cap <= 0) { regs[14] = 0; break; }
+        int n = len < cap - 1 ? len : cap - 1;
+        if (WJZKernel_user_write_buf(a, s, n + 1) < 0) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+            break;
+        }
+        regs[14] = (uint64_t)n;
+        break;
+    }
+
+    case WJZKERNEL_SYS_GUI_ATTACH:      /* 40: (app, w, h) */
+        regs[14] = (uint64_t)wjz_gui_sys_attach((int)a, (int)b, (int)c);
+        break;
+
+    case WJZKERNEL_SYS_GUI_SUBMIT:      /* 41: (sid, user_cmds, len) */
+        regs[14] = (uint64_t)wjz_gui_sys_submit((int)a, b, (uint32_t)c);
+        break;
+
+    case WJZKERNEL_SYS_GUI_EVENT:       /* 42: (sid, user_ev*, timeout_ms) */
+        regs[14] = (uint64_t)wjz_gui_sys_event((int)a, b, (int)c);
+        break;
+
+    case WJZKERNEL_SYS_GUI_CLOSE:       /* 43: (sid) */
+        regs[14] = (uint64_t)wjz_gui_sys_close((int)a);
+        break;
+
+    case WJZKERNEL_SYS_GUI_ARG: {       /* 44: (ubuf, cap) */
+        extern int wjz_gui_arg_by_pid(WJZKernel_pid_t pid, char *buf, int cap);
+        char argbuf[192];
+        int n = wjz_gui_arg_by_pid(task->pid, argbuf, (int)sizeof(argbuf));
+        if (n < 0) { regs[14] = (uint64_t)-1; break; }
+        int cap = (int)b;
+        if (cap <= 0) { regs[14] = 0; break; }
+        int cpy = n < cap - 1 ? n : cap - 1;
+        if (WJZKernel_user_write_buf(a, argbuf, cpy + 1) < 0) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL;
+            break;
+        }
+        regs[14] = (uint64_t)cpy;
+        break;
+    }
+
+    case WJZKERNEL_SYS_GUI_NOTE_OPEN: { /* 45: (path) 文件应用请求用备忘录打开文本 */
+        char npath[128];
+        if (WJZKernel_user_read_string(a, npath, (int)sizeof(npath)) <= 0) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        wjz_gui_request_note(npath);
+        regs[14] = 0;
+        break;
+    }
+
+    case WJZKERNEL_SYS_GUI_NOTE_TAKE: { /* 46: (ubuf, cap) 备忘录取走待打开路径 */
+        int cap = (int)b;
+        char nbuf[192];
+        if (cap <= 0 || cap > (int)sizeof(nbuf)) cap = (int)sizeof(nbuf);
+        int n = wjz_gui_take_note(nbuf, cap);
+        if (n < 0) { regs[14] = 0; break; }
+        if (WJZKernel_user_write_buf(a, nbuf, n + 1) < 0) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        regs[14] = (uint64_t)n;
+        break;
+    }
+
+    case WJZKERNEL_SYS_GUI_REQUEST: {   /* 47: (app) 应用商店请求桌面切到已安装应用 */
+        if (!task || !task->is_user) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        int app = (int)a;
+        if (app < 0 || app >= 5) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        wjz_gui_request_app(app);
+        regs[14] = 0;
+        break;
+    }
+
+    case WJZKERNEL_SYS_MON_INFO: {   /* 48: (ubuf, cap) 只读任务/内存快照 */
+        if (c < sizeof(wjz_mon_header_t) || !WJZKernel_user_range_ok(a, c)) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break;
+        }
+        wjz_mon_header_t h;
+        memset(&h, 0, sizeof(h));
+        h.task_count   = (uint32_t)WJZKernel_task_count();
+        h.total_pages  = (uint32_t)WJZKernel_mm_total_pages();
+        h.free_pages   = (uint32_t)WJZKernel_mm_free_pages_count();
+        size_t hu = 0, ht = 0;
+        WJZKernel_heap_stats(&hu, &ht);
+        h.heap_used   = (uint32_t)hu;
+        h.heap_total  = (uint32_t)ht;
+        if (WJZKernel_user_write_buf(a, (const char *)&h, sizeof(h)) < 0) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break;
+        }
+        uint64_t off = sizeof(h);
+        int n = WJZKernel_task_count();
+        for (int i = 0; i < n; i++) {
+            WJZKernel_task_t *t = WJZKernel_task_at(i);
+            if (!t) continue;
+            if (off + sizeof(wjz_mon_task_t) > c) break;
+            wjz_mon_task_t e;
+            memset(&e, 0, sizeof(e));
+            e.pid    = t->pid;
+            e.ppid   = t->ppid;
+            e.state  = (uint32_t)t->state;
+            e.cpu_ms = (uint32_t)(t->cpu_time_ns / 1000000ULL);
+            if (t->vm_rss_kb > 0) {
+                e.rss_kb = (uint32_t)t->vm_rss_kb;
+            } else {
+                uint64_t bytes = t->stack_size;
+                if (t->brk > t->heap_base) bytes += t->brk - t->heap_base;
+                e.rss_kb = (uint32_t)(bytes / 1024);
+            }
+            strncpy(e.name, t->name, WJZ_MON_TASK_NAME_LEN - 1);
+            if (WJZKernel_user_write_buf(a + off, (const char *)&e, sizeof(e)) < 0) break;
+            off += sizeof(e);
+        }
+        regs[14] = off;
+        break;
+    }
+
+    case WJZKERNEL_SYS_GUI_RUN_PKG: {  /* 49: (app, id) 拉起已安装独立 GUI 包 */
+        char idbuf[24];
+        if (WJZKernel_user_read_string(b, idbuf, sizeof(idbuf)) <= 0) {
+            regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break;
+        }
+        regs[14] = (uint64_t)wjz_gui_run_standalone_pkg((int)a, idbuf, NULL);
+        break;
+    }
+    case WJZKERNEL_SYS_GUI_COMMIT: {  /* 50: (target_app, ubuf, len) 投递 UTF-8 整串 */
+        if (!task || !task->is_user) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        regs[14] = (uint64_t)wjz_gui_sys_commit((int)a, b, (int)c);
+        break;
+    }
+    case WJZKERNEL_SYS_GUI_FOCUS_GET:  /* 51: () -> 当前焦点 app id */
+        if (!task || !task->is_user) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        regs[14] = (uint64_t)wjz_gui_focus_get();
+        break;
+    case WJZKERNEL_SYS_GUI_FOCUS_SET:  /* 52: (app) 桌面登记前台焦点 */
+        if (!task || !task->is_user) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
+        wjz_gui_focus_set((int)a);
+        regs[14] = 0;
+        break;
     default:
         regs[14] = WJZKERNEL_ERR_NOSYS;
         break;

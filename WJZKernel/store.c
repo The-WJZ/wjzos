@@ -15,15 +15,17 @@
 #include <stdlib.h>
 
 /* http.c / net.c 里的实现没写进 WJZKernel.h，这里补声明 */
-extern int WJZKernel_http_get(const char *url, char *out, int out_max, int *out_len,
-                              char *err, int err_max);
+extern int WJZKernel_http_get_timeout(const char *url, char *out, int out_max, int *out_len,
+                                      char *err, int err_max, int tmo_ms);
 extern int WJZKernel_net_ready(void);
 
 /* Rust 入口 */
 extern void wjz_store_run(int argc, char **argv) __attribute__((weak));
+extern void wjz_gui_request_app(int app);
+extern int  wjz_gui_run_standalone_pkg(int app, const char *id, const char *arg);
 
 #define STORE_DEST "/mnt/apps"
-#define STORE_MAX  (64 * 1024)
+#define STORE_MAX  (512 * 1024)
 
 static uint8_t s_store_chk[STORE_MAX];
 
@@ -40,7 +42,8 @@ const char *wjz_server(void) { return WJZKernel_account_endpoint(); }
 int wjz_http_get(const char *url, char *out, int cap, int *out_len) {
     static char err[128];
     err[0] = 0;
-    int rc = WJZKernel_http_get(url, out, cap, out_len, err, (int)sizeof(err));
+    /* 商店走短超时: 服务器不在线时 2 秒内回退内置清单, 别把界面卡二十多秒 */
+    int rc = WJZKernel_http_get_timeout(url, out, cap, out_len, err, (int)sizeof(err), 2000);
     if (rc != 0 && err[0]) WJZKernel_console_printf("  http: %s\n", err);
     return rc;
 }
@@ -416,11 +419,327 @@ int wjz_ui_read(int *type, unsigned *key, int *ch, int *x, int *y, int *buttons,
     return ui_emit_event(&ev, type, key, ch, x, y, buttons, wheel);
 }
 
+/* ── 开发者模式: 每帧截图 ─────────────────────────────────────
+ * 开关: settings.conf 的 frame_capture=1 (设置 → 开发者 → 每帧截图)。
+ * UI 画完准备等输入时调用 WJZKernel_frame_tick():
+ *   - 画面没变 (fb generation 没动) 直接返回, 不重复写盘
+ *   - 画面变了就存一张 16 位 BMP (RGB565, 1024x768 约 1.5 MB)
+ * 有 ext2 盘存 /mnt/frames/frame_0000001.bmp；没磁盘退到内存盘
+ * /tmp/frames (重启会丢)。 */
+#define FRAME_DIR_MNT  "/mnt/frames"
+#define FRAME_DIR_TMP  "/tmp/frames"
+#define FRAME_BMP_OFF  (14 + 40 + 12)   /* 54 字节头 + 3 个 16 位色掩码 */
+#define FRAME_CHUNK    (8 * 4096)
+
+static uint32_t g_frame_no;
+static int      g_frame_scan_done;
+static uint32_t g_frame_seen_gen;
+static int      g_frame_gen_valid;
+static uint32_t g_frame_last_hash;
+static int      g_frame_last_valid;
+static uint8_t g_frame_hdr[FRAME_BMP_OFF];
+static uint8_t g_frame_chunk[FRAME_CHUNK];
+
+static void frame_le16(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+static void frame_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+static uint32_t frame_unpack_ch(uint32_t v, uint8_t size, uint8_t pos) {
+    uint32_t mask;
+    if (size == 0) return 0;
+    mask = (size >= 32) ? 0xFFFFFFFFu : ((1u << size) - 1u);
+    v = (v >> pos) & mask;
+    if (size < 8)       v <<= (8 - size);
+    else if (size < 32) v >>= (size - 8);
+    return v & 0xFF;
+}
+
+/* 16 位 BMP (RGB565, BI_BITFIELDS): 颜色比 8 位调色板准得多, 文件约 1.5MB。
+ * 不分配整帧索引缓冲: 哈希和写盘都按 32KB 块流式生成像素, 避免堆耗尽。 */
+static void frame_build_header(uint32_t w, uint32_t h, uint32_t stride) {
+    uint8_t *p = g_frame_hdr;
+    uint32_t dsize = stride * h;
+    memset(p, 0, FRAME_BMP_OFF);
+
+    p[0] = 'B'; p[1] = 'M';
+    frame_le32(p + 2,  FRAME_BMP_OFF + dsize);
+    frame_le32(p + 10, FRAME_BMP_OFF);
+    frame_le32(p + 14, 40);
+    frame_le32(p + 18, w);
+    frame_le32(p + 22, h);
+    frame_le16(p + 26, 1);
+    frame_le16(p + 28, 16);
+    frame_le32(p + 30, 3);              /* BI_BITFIELDS */
+    frame_le32(p + 34, dsize);
+    frame_le32(p + 38, 2835);
+    frame_le32(p + 42, 2835);
+    frame_le32(p + 46, 0);              /* clrused */
+    frame_le32(p + 50, 0);
+    frame_le32(p + 54, 0xF800);         /* R: 高 5 位 */
+    frame_le32(p + 58, 0x07E0);         /* G: 中间 6 位 */
+    frame_le32(p + 62, 0x001F);         /* B: 低 5 位 */
+}
+
+static int frame_fb_ok(WJZKernel_FB *fb) {
+    if (!fb || !fb->valid) return 0;
+    if (!fb->width || !fb->height || fb->width > 8192 || fb->height > 8192)
+        return 0;
+    return fb->bpp == 32 || fb->bpp == 24;
+}
+
+static uint16_t frame_pixel565(WJZKernel_FB *fb, uint32_t x, uint32_t y) {
+    volatile uint8_t *row = (volatile uint8_t *)(uintptr_t)
+        (fb->addr + (uint64_t)y * fb->pitch);
+    uint32_t pix;
+    if (fb->bpp == 32) {
+        volatile uint32_t *p32 = (volatile uint32_t *)(uintptr_t)row;
+        pix = p32[x];
+    } else {
+        volatile uint8_t *p = row + (uint64_t)x * 3;
+        pix = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+              ((uint32_t)p[2] << 16);
+    }
+    uint32_t r = frame_unpack_ch(pix, fb->red_size,   fb->red_pos);
+    uint32_t g = frame_unpack_ch(pix, fb->green_size, fb->green_pos);
+    uint32_t b = frame_unpack_ch(pix, fb->blue_size,  fb->blue_pos);
+    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+static uint32_t frame_hash_fb(WJZKernel_FB *fb) {
+    uint32_t w = fb->width, h = fb->height;
+    uint32_t hash = 2166136261u;
+    hash = (hash ^ w) * 16777619u;
+    hash = (hash ^ h) * 16777619u;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            uint16_t v = frame_pixel565(fb, x, y);
+            hash = (hash ^ v) * 16777619u;
+        }
+    }
+    return hash;
+}
+
+/* 生成 BMP 像素区 [pixoff, pixoff+len) 的字节。行序按 BMP 自底向上。 */
+static int frame_fill_pixels(WJZKernel_FB *fb, uint32_t stride,
+                             uint32_t pixoff, uint8_t *dst, uint32_t len) {
+    uint32_t w = fb->width, h = fb->height;
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t pos = pixoff + done;
+        uint32_t brow = pos / stride;
+        uint32_t col = pos % stride;
+        if (brow >= h) return -1;
+        uint32_t sy = h - 1u - brow;
+        uint32_t avail = stride - col;
+        uint32_t left = len - done;
+        if (avail > left) avail = left;
+        while (avail > 0) {
+            if (col >= w * 2u) {
+                dst[done++] = 0;
+                col++; avail--;
+                continue;
+            }
+            uint32_t x = col >> 1;
+            uint16_t v = frame_pixel565(fb, x, sy);
+            if (col & 1u) {
+                dst[done++] = (uint8_t)(v >> 8);
+                col++; avail--;
+            } else if (avail >= 2) {
+                dst[done++] = (uint8_t)(v & 0xFF);
+                dst[done++] = (uint8_t)(v >> 8);
+                col += 2; avail -= 2;
+            } else {
+                dst[done++] = (uint8_t)(v & 0xFF);
+                col++; avail--;
+            }
+        }
+    }
+    return 0;
+}
+
+static uint32_t frame_name_no(const char *nm) {
+    if (!nm || strncmp(nm, "frame_", 6) != 0) return 0;
+    const char *p = nm + 6;
+    uint32_t v = 0;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10u + (uint32_t)(*p - '0');
+        p++;
+        digits++;
+        if (v > 9999999u) return 0;
+    }
+    if (!digits || strcmp(p, ".bmp") != 0) return 0;
+    return v;
+}
+
+static void frame_scan_dir(const char *dir, int mnt) {
+    uint32_t maxno = 0;
+    for (int i = 0; i < 4096; i++) {
+        char nm[64];
+        int isdir = 0;
+        int rc = mnt ? WJZKernel_ext2_listdir(dir, i, nm, (int)sizeof(nm), &isdir)
+                     : WJZKernel_vfs_listdir(dir, i, nm, (int)sizeof(nm), &isdir);
+        if (rc != 0) break;
+        if (isdir) continue;
+        uint32_t n = frame_name_no(nm);
+        if (n > maxno) maxno = n;
+    }
+    g_frame_no = (maxno < 9999999u) ? maxno + 1u : 1u;
+    g_frame_scan_done = 1;
+}
+
+static const char *frame_prepare_dir(int *out_mnt) {
+    int mnt = WJZKernel_ext2_ready() ? 1 : 0;
+    const char *dir = mnt ? FRAME_DIR_MNT : FRAME_DIR_TMP;
+
+    if (mnt) {
+        if (!WJZKernel_ext2_isdir(dir)) WJZKernel_ext2_mkdir(dir);
+        if (!WJZKernel_ext2_isdir(dir)) return NULL;
+    } else {
+        if (!WJZKernel_vfs_is_dir(dir)) WJZKernel_vfs_mkdir(dir, 0755);
+        if (!WJZKernel_vfs_is_dir(dir)) return NULL;
+    }
+    if (out_mnt) *out_mnt = mnt;
+    return dir;
+}
+
+static int frame_fd_write(WJZKernel_fd_t fd, const void *buf, uint32_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    uint32_t off = 0;
+    while (off < len) {
+        WJZKernel_ssize_t n = WJZKernel_vfs_write(fd, p + off,
+                                                  (WJZKernel_size_t)(len - off));
+        if (n <= 0) return -1;
+        off += (uint32_t)n;
+    }
+    return 0;
+}
+
+static int frame_write_ramfs(WJZKernel_FB *fb, const char *path,
+                             uint32_t w, uint32_t h, uint32_t stride) {
+    uint32_t dsize = stride * h;
+    WJZKernel_fd_t fd = WJZKernel_vfs_open(path, 0x100 | 0x200, 0644);
+    if (fd < 0) return -1;
+
+    int ok = (frame_fd_write(fd, g_frame_hdr, FRAME_BMP_OFF) == 0);
+    uint32_t off = 0;
+    while (ok && off < dsize) {
+        uint32_t n = dsize - off;
+        if (n > FRAME_CHUNK) n = FRAME_CHUNK;
+        if (frame_fill_pixels(fb, stride, off, g_frame_chunk, n) != 0 ||
+            frame_fd_write(fd, g_frame_chunk, n) != 0) ok = 0;
+        else off += n;
+    }
+    WJZKernel_vfs_close(fd);
+    return ok ? 0 : -1;
+}
+
+static int frame_write_ext2(WJZKernel_FB *fb, const char *path,
+                            uint32_t w, uint32_t h, uint32_t stride) {
+    uint32_t dsize = stride * h;
+    uint32_t total = FRAME_BMP_OFF + dsize;
+    if (total <= FRAME_BMP_OFF) return -1;
+
+    WJZKernel_ext2_unlink(path);     /* 已存在就先删, 允许覆盖 */
+    int brc = WJZKernel_ext2_write_begin(path, total, 0x81A4);
+    if (brc != 0) {
+        WJZKernel_console_printf("[frame] begin fail %d\n", brc);
+        return -1;
+    }
+
+    /* 按块对齐的 32KB 大块依次填 BMP 流, 让 ext2 连续分配并一次写多块 */
+    uint32_t off = 0;
+    while (off < total) {
+        uint32_t n = total - off;
+        if (n > FRAME_CHUNK) n = FRAME_CHUNK;
+
+        uint32_t done = 0;
+        while (done < n) {
+            uint32_t at = off + done;
+            if (at < FRAME_BMP_OFF) {
+                uint32_t k = FRAME_BMP_OFF - at;
+                if (k > n - done) k = n - done;
+                memcpy(g_frame_chunk + done, g_frame_hdr + at, k);
+                done += k;
+            } else {
+                uint32_t pixoff = at - FRAME_BMP_OFF;
+                uint32_t k = n - done;
+                if (frame_fill_pixels(fb, stride, pixoff,
+                                      g_frame_chunk + done, k) != 0) {
+                    WJZKernel_ext2_write_abort(path);
+                    return -1;
+                }
+                done += k;
+            }
+        }
+
+        int rc = WJZKernel_ext2_write_chunk(off, g_frame_chunk, n);
+        if (rc != 0) {
+            WJZKernel_console_printf("[frame] chunk fail off=%u rc=%d\n",
+                                     (unsigned)off, rc);
+            WJZKernel_ext2_write_abort(path);
+            return -1;
+        }
+        off += n;
+    }
+    if (WJZKernel_ext2_write_end() != 0) {
+        WJZKernel_console_printf("[frame] end fail\n");
+        WJZKernel_ext2_unlink(path);
+        return -1;
+    }
+    return 0;
+}
+
+void WJZKernel_frame_tick(void) {
+    if (!WJZKernel_settings_live("frame_capture", 0)) return;
+    WJZKernel_FB *fb = WJZKernel_fb_get();
+    if (!frame_fb_ok(fb)) return;
+
+    uint32_t gen = WJZKernel_fb_generation();
+    if (g_frame_gen_valid && gen == g_frame_seen_gen) return;
+    g_frame_seen_gen = gen;
+    g_frame_gen_valid = 1;
+
+    uint32_t w = fb->width, h = fb->height;
+    uint32_t stride = (w * 2u + 3u) & ~3u;
+    uint32_t hash = frame_hash_fb(fb);
+    if (g_frame_last_valid && hash == g_frame_last_hash) return;
+
+    int mnt = 0;
+    const char *dir = frame_prepare_dir(&mnt);
+    if (!dir) return;
+    if (!g_frame_scan_done) frame_scan_dir(dir, mnt);
+
+    frame_build_header(w, h, stride);
+
+    char path[96];
+    if (g_frame_no == 0 || g_frame_no > 9999999u) g_frame_no = 1;
+    snprintf(path, (int)sizeof(path), "%s/frame_%07u.bmp", dir,
+             (unsigned)g_frame_no);
+
+    int rc = mnt ? frame_write_ext2(fb, path, w, h, stride)
+                 : frame_write_ramfs(fb, path, w, h, stride);
+    if (rc == 0) {
+        g_frame_last_hash = hash;
+        g_frame_last_valid = 1;
+        g_frame_no++;
+    }
+}
+
 /* 非阻塞/限时等待事件: 给桌面动画和前台调度用。
  * 返回 0=读到事件, 1=超时没事件, -1=没有输入设备。 */
 extern void WJZKernel_browser_tick(void);
 int wjz_ui_poll(int timeout_ms, int *type, unsigned *key, int *ch, int *x, int *y,
                 int *buttons, int *wheel) {
+    WJZKernel_frame_tick();     /* 桌面每帧画完后在这里落盘 */
     WJZKernel_input_event_t ev;
     uint64_t t0 = WJZKernel_timer_monotonic_ns();
     uint64_t limit = (timeout_ms > 0) ? (uint64_t)timeout_ms * 1000000ULL : 0ULL;
@@ -469,3 +788,11 @@ int wjz_ui_vfs_is_dir(const char *path) {
     return WJZKernel_vfs_is_dir(path) ? 1 : 0;
 }
 
+/* 非 GUI 构建（内核静态库）里的同名入口 */
+int wjz_user_gui_request(int app) { wjz_gui_request_app(app); return 0; }
+
+/* syscall 49 通路: 拉起已安装到本地的独立 GUI 包（monitor） */
+int wjz_gui_run_pkg(int app, const char *id) { return wjz_gui_run_standalone_pkg(app, id, NULL); }
+
+/* 内核静态库不使用监视器快照；该符号仅为满足 Rust extern 声明，用户态 ELF 侧由 wjz_gui_client.c 提供真实封装 */
+int wjz_mon_info(char *buf, int cap) { (void)buf; (void)cap; return -1; }

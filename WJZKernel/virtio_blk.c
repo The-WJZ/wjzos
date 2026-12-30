@@ -114,7 +114,10 @@ static int g_data = -1;       /* ext2 数据盘 */
 static int g_boot = -1;       /* ISO9660 启动盘 */
 
 #define VIO_DATA_OFF 512
-#define VIO_MAX_SECTORS 6
+#define VIO_MAX_SECTORS 64   /* 单次最多 32KB, 一页放不下, 用静态 bounce 缓冲 */
+
+static uint8_t g_vio_bounce[VIO_DATA_OFF + VIO_MAX_SECTORS * 512 + 1]
+    __attribute__((aligned(4096)));
 
 int WJZKernel_blk_count(void) { return g_vio_count; }
 int WJZKernel_blk_present(void) { return g_vio_count > 0 && g_cur >= 0; }
@@ -139,9 +142,10 @@ static int vio_request(int dev, uint32_t type, uint64_t lba, void *data, uint32_
     vio_dev_t *v = &g_vio[dev];
     if (!v->present) return -1;
 
-    uint8_t *page = WJZKernel_mm_alloc_pages(0);
-    if (!page) return -1;
-    memset(page, 0, WJZKERNEL_PAGE_SIZE);
+    if (bytes > VIO_MAX_SECTORS * 512) return -1;
+
+    uint8_t *page = g_vio_bounce;
+    memset(page, 0, sizeof(virtio_blk_req_t));
 
     virtio_blk_req_t *hdr = (virtio_blk_req_t *)page;
     hdr->type     = type;
@@ -151,7 +155,7 @@ static int vio_request(int dev, uint32_t type, uint64_t lba, void *data, uint32_
     if (type == VIRTIO_BLK_T_OUT && data)
         memcpy(page + VIO_DATA_OFF, data, bytes);
 
-    uint8_t *status = page + WJZKERNEL_PAGE_SIZE - 1;
+    uint8_t *status = page + VIO_DATA_OFF + bytes;
     *status = 0xFF;
 
     v->desc[0].addr  = (uint64_t)(uintptr_t)page;
@@ -185,7 +189,6 @@ static int vio_request(int dev, uint32_t type, uint64_t lba, void *data, uint32_
         __asm__ volatile("pause");
         if (++spin > 20000000ULL) {
             v->io_errors++;
-            WJZKernel_mm_free_pages(page, 0);
             return -1;
         }
     }
@@ -197,7 +200,6 @@ static int vio_request(int dev, uint32_t type, uint64_t lba, void *data, uint32_
     if (type == VIRTIO_BLK_T_IN && rc == 0 && data)
         memcpy(data, page + VIO_DATA_OFF, bytes);
 
-    WJZKernel_mm_free_pages(page, 0);
     return rc;
 }
 

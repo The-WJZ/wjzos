@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0B0E14">
+  <meta name="description" content="在线体验 WJZOS 0.1.22：无需下载，在浏览器里直接操作运行在 QEMU 虚拟机中的 WJZOS 桌面。">
+  <title>在线体验 WJZOS — 在浏览器里启动自研操作系统</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="main.js" defer></script>
+  <style>
+    .demo-main { padding-block: 38px 64px; }
+    .demo-head { display: flex; align-items: end; justify-content: space-between; gap: 28px; margin-bottom: 22px; }
+    .demo-head h1 { margin-bottom: 10px; font-size: clamp(30px, 4vw, 44px); }
+    .demo-sub { max-width: 690px; margin: 0; color: var(--muted); font-size: 14px; }
+    .demo-actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
+    .demo-actions .button { min-height: 38px; padding: 7px 13px; font-size: 12px; white-space: nowrap; }
+    .demo-actions .button[disabled] { opacity: .55; cursor: wait; }
+    .demo-stage { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); background: #05070B; }
+    .demo-bar { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 14px; border-bottom: 1px solid #252D3A; background: #0D1119; color: #8592A6; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .demo-dot { width: 8px; height: 8px; border-radius: 50%; background: #F0B429; box-shadow: 0 0 0 3px rgba(240, 180, 41, .12); flex: 0 0 auto; }
+    .demo-dot.online { background: #35D0A5; box-shadow: 0 0 0 3px rgba(53, 208, 165, .14); }
+    .demo-dot.offline { background: #D66C63; box-shadow: 0 0 0 3px rgba(214, 108, 99, .14); }
+    .demo-spacer { flex: 1; }
+    .demo-hint { color: #59677C; }
+    .screen-shell { position: relative; width: 100%; aspect-ratio: 4 / 3; overflow: hidden; background: #000; }
+    #screen { width: 100%; height: 100%; outline: none; touch-action: none; }
+    #screen > canvas { display: block; margin: 0 auto; outline: none; }
+    .screen-overlay { position: absolute; inset: 0; display: grid; place-items: center; padding: 20px; background: rgba(5, 7, 11, .82); color: #E6E9EF; text-align: center; z-index: 3; }
+    .screen-overlay[hidden] { display: none; }
+    .overlay-title { margin: 0 0 8px; font-size: 17px; font-weight: 700; }
+    .overlay-sub { margin: 0; color: #A1AABD; font-size: 12px; }
+    .demo-foot { display: grid; grid-template-columns: 1.1fr .9fr; gap: 24px; margin-top: 16px; color: var(--muted); font-size: 12px; }
+    .demo-foot p { margin: 0; }
+    .demo-foot a { color: var(--accent); }
+    .screen-shell:fullscreen { width: 100vw !important; height: 100vh !important; max-width: none !important; aspect-ratio: auto !important; border: 0; border-radius: 0; background: #000; }
+    .screen-shell.pseudo-fullscreen { position: fixed; inset: 0; z-index: 9999; width: 100vw !important; height: 100vh !important; aspect-ratio: auto !important; border: 0; border-radius: 0; background: #000; }
+    @media (max-width: 780px) {
+      .demo-main { padding-top: 24px; }
+      .demo-head { display: block; }
+      .demo-actions { justify-content: flex-start; margin-top: 16px; }
+      .demo-foot { grid-template-columns: 1fr; gap: 10px; }
+      .demo-hint { display: none; }
+      .screen-shell { aspect-ratio: 4 / 3; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="index.html" aria-label="WJZOS 首页"><span class="brand-mark">W</span><span>WJZOS</span><span class="version-tag">0.1.22</span></a>
+      <nav class="main-nav" aria-label="主导航">
+        <a href="index.html">官网</a>
+        <a href="demo.html" aria-current="page">在线体验</a>
+        <a href="register.html">注册帐号</a>
+        <a href="account.html">我的账号</a>
+        <a href="admin.html">管理</a>
+      </nav>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="切换浅色或深色主题"><span aria-hidden="true">◐</span> <span class="theme-label">切换主题</span></button>
+    </div>
+  </header>
+
+  <main id="main" class="container demo-main">
+    <div class="demo-head">
+      <div>
+        <p class="eyebrow">LIVE DEMO / WJZOS 0.1.22</p>
+        <h1>在线体验 <span class="accent">WJZOS</span></h1>
+        <p class="demo-sub">真实的 WJZOS 0.1.22 正在服务器上的 QEMU 虚拟机里运行，画面和输入通过 VNC 实时传到这里。不用下载 ISO，点击下方画面就能开始操作。</p>
+      </div>
+      <div class="demo-actions">
+        <button class="button button-secondary" id="fullscreen-btn" type="button">全屏</button>
+        <button class="button button-secondary" id="reset-btn" type="button">重启系统</button>
+        <button class="button button-primary" id="reconnect-btn" type="button">重新连接</button>
+      </div>
+    </div>
+
+    <section class="demo-stage" aria-label="WJZOS 在线体验窗口">
+      <div class="demo-bar">
+        <span class="demo-dot" id="status-dot"></span>
+        <span id="status-text">正在连接…</span>
+        <span class="demo-spacer"></span>
+        <span class="demo-hint">共享演示环境 · 1024 × 768</span>
+      </div>
+      <div class="screen-shell" id="screen-shell">
+        <div id="screen" class="screen-target" tabindex="0" aria-label="WJZOS 在线桌面画面"></div>
+        <div class="screen-overlay" id="overlay">
+          <div>
+            <p class="overlay-title" id="overlay-title">正在连接 WJZOS…</p>
+            <p class="overlay-sub" id="overlay-sub">首次加载需要几秒，请稍候</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="demo-foot">
+      <p>操作提示：点击画面获取键盘焦点，之后可直接使用键盘和鼠标；iPad 上可以用手指点按、拖动。若画面卡住，点「重启系统」等待约 10 秒。</p>
+      <p>这是所有访客共享的演示虚拟机，重启会影响当前正在体验的人。想独占运行请<a href="download.html">下载 ISO</a>。</p>
+    </div>
+  </main>
+
+  <footer class="site-footer"><div class="container footer-inner"><a class="brand" href="index.html"><span class="brand-mark">W</span><span>WJZOS</span></a><p>Independent x86_64 microkernel project.</p><div class="footer-links"><a href="docs.html">文档</a><a href="download.html">下载</a><a href="https://afdian.com/a/Thewjz" target="_blank" rel="noopener">爱发电支持</a></div><span class="license">MIT License · © 2026 WJZOS</span></div></footer>
+
+  <script type="module">
+    import RFB from './vnc/core/rfb.js';
+
+    const screenEl = document.getElementById('screen');
+    const shellEl = document.getElementById('screen-shell');
+    const overlay = document.getElementById('overlay');
+    const overlayTitle = document.getElementById('overlay-title');
+    const overlaySub = document.getElementById('overlay-sub');
+    const statusText = document.getElementById('status-text');
+    const statusDot = document.getElementById('status-dot');
+    const resetBtn = document.getElementById('reset-btn');
+    const reconnectBtn = document.getElementById('reconnect-btn');
+    const fullscreenBtn = document.getElementById('fullscreen-btn');
+    let rfb = null;
+
+    function setStatus(text, state) {
+      statusText.textContent = text;
+      statusDot.className = 'demo-dot' + (state ? ' ' + state : '');
+    }
+
+    function showOverlay(title, sub) {
+      overlayTitle.textContent = title;
+      overlaySub.textContent = sub || '';
+      overlay.hidden = false;
+    }
+
+    function hideOverlay() {
+      overlay.hidden = true;
+    }
+
+    function connect() {
+      if (rfb) {
+        try { rfb.disconnect(); } catch (_) {}
+        rfb = null;
+      }
+      setStatus('正在连接…', '');
+      showOverlay('正在连接 WJZOS…', '首次加载需要几秒，请稍候');
+      const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
+      const url = protocol + location.host + '/api/demo/ws';
+      try {
+        rfb = new RFB(screenEl, url, { shared: true });
+      } catch (err) {
+        setStatus('连接失败', 'offline');
+        showOverlay('无法连接在线体验', String(err && err.message ? err.message : err));
+        return;
+      }
+      rfb.scaleViewport = true;
+      rfb.clipViewport = false;
+      rfb.dragViewport = false;
+      rfb.showDotCursor = true;
+      rfb.background = '#000000';
+      rfb.qualityLevel = 4;
+      rfb.compressionLevel = 6;
+
+      rfb.addEventListener('connect', () => {
+        setStatus('已连接 · 点击画面操作', 'online');
+        hideOverlay();
+        setTimeout(() => {
+          try { rfb.focus({ preventScroll: true }); } catch (_) {}
+        }, 120);
+      });
+
+      rfb.addEventListener('disconnect', (ev) => {
+        setStatus('连接已断开', 'offline');
+        const clean = ev && ev.detail && ev.detail.clean;
+        showOverlay('连接已断开', clean ? '点击「重新连接」继续体验' : '虚拟机可能正在重启，点击「重新连接」');
+      });
+
+      rfb.addEventListener('securityfailure', (ev) => {
+        setStatus('安全校验失败', 'offline');
+        showOverlay('无法建立安全连接', String(ev && ev.detail && ev.detail.status || ''));
+      });
+    }
+
+    resetBtn.addEventListener('click', async () => {
+      if (resetBtn.disabled) return;
+      resetBtn.disabled = true;
+      try {
+        const res = await fetch('/api/demo/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) throw new Error(data.error || '重启失败');
+        setStatus('正在重启…', '');
+        showOverlay('正在重启 WJZOS…', '大约 10 秒后回到桌面');
+        setTimeout(() => {
+          if (rfb) {
+            hideOverlay();
+            setStatus('已连接 · 点击画面操作', 'online');
+          }
+        }, 4500);
+      } catch (err) {
+        setStatus('重启失败', 'offline');
+        showOverlay('重启失败', String(err && err.message ? err.message : err));
+      } finally {
+        setTimeout(() => { resetBtn.disabled = false; }, 1500);
+      }
+    });
+
+    reconnectBtn.addEventListener('click', () => connect());
+
+    function updateFullscreenLabel() {
+      const active = document.fullscreenElement === shellEl || shellEl.classList.contains('pseudo-fullscreen');
+      fullscreenBtn.textContent = active ? '退出全屏' : '全屏';
+      if (active) fullscreenBtn.classList.add('button-primary');
+      else fullscreenBtn.classList.remove('button-primary');
+    }
+
+    fullscreenBtn.addEventListener('click', async () => {
+      const active = document.fullscreenElement === shellEl || shellEl.classList.contains('pseudo-fullscreen');
+      if (active) {
+        if (document.fullscreenElement) {
+          try { await document.exitFullscreen(); } catch (_) {}
+        }
+        shellEl.classList.remove('pseudo-fullscreen');
+      } else if (shellEl.requestFullscreen) {
+        try {
+          await shellEl.requestFullscreen();
+        } catch (_) {
+          shellEl.classList.add('pseudo-fullscreen');
+        }
+      } else {
+        shellEl.classList.add('pseudo-fullscreen');
+      }
+      updateFullscreenLabel();
+      setTimeout(() => window.dispatchEvent(new Event('resize')), 180);
+    });
+
+    document.addEventListener('fullscreenchange', updateFullscreenLabel);
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && shellEl.classList.contains('pseudo-fullscreen')) {
+        shellEl.classList.remove('pseudo-fullscreen');
+        updateFullscreenLabel();
+      }
+    });
+
+    connect();
+  </script>
+</body>
+</html>

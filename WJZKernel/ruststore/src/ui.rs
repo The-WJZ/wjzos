@@ -1,639 +1,429 @@
-//! ui.rs —— 应用商店的图形界面（no_std，不分配）
+//! ui.rs —— 所有图形应用共用的 UI 工具包（no_std，不分配）。
 //!
-//! 只做三件事: 把清单画成能点、能键控的列表; 调 store 的安装接口;
-//! 用弹窗把结果告诉用户。绘制全部落到 store.c 暴露的 wjz_ui_* 上,
-//! 这里不认识 framebuffer / vfs。
-//!
-//! 注意: Rust 的 b"..." 只接受 ASCII, 中文文本统一放在下面的 ZS* 常量里。
+//! 只包含与具体业务无关的绘制原语、几何结构、时钟与通用应用顶栏。
+//! 桌面壳、原生应用、应用商店 GUI 都只依赖这里和 ffi.rs。
 
-use core::cmp::min;
+use crate::apps::APPS;
+use crate::ffi::*;
 
-extern "C" {
-    fn wjz_ui_size(w: *mut i32, h: *mut i32);
-    fn wjz_ui_fill(x: i32, y: i32, w: i32, h: i32, rgb: u32);
-    fn wjz_ui_text(x: i32, y: i32, s: *const u8, scale: i32, fg: u32, bg: u32);
-    fn wjz_ui_text_w(s: *const u8, scale: i32) -> i32;
-    fn wjz_ui_enter();
-    fn wjz_ui_leave();
-    fn wjz_ui_cursor(mode: i32, x: i32, y: i32);
-    fn wjz_ui_read(t: *mut i32, key: *mut u32, ch: *mut i32,
-                   x: *mut i32, y: *mut i32,
-                   buttons: *mut i32, wheel: *mut i32) -> i32;
+/* ── 屏幕尺寸（进入桌面时设置，剪裁用） ───────────────────── */
+pub(crate) static mut SW: i32 = 1024;
+pub(crate) static mut SH: i32 = 768;
 
-    fn wjz_net_ready() -> i32;
-    fn wjz_path_exists(p: *const u8) -> i32;
-    fn wjz_run_file(p: *const u8) -> i32;
+/* ── 配色 ─────────────────────────────────────────────────── */
+pub(crate) const WHITE: u32 = 0xFFFFFF;
+pub(crate) const INK: u32 = 0x1B1D24;
+pub(crate) const SUBINK: u32 = 0x676C7A;
+pub(crate) const VALINK: u32 = 0x252831;
+pub(crate) const ACCENT: u32 = 0x1E6BFF;
+
+/* ── 共享文案（NUL 结尾，直接喂 C） ───────────────────────── */
+pub(crate) const T_HOME: &[u8] = "桌面\0".as_bytes();
+pub(crate) const T_SAVE: &[u8] = "保存\0".as_bytes();
+pub(crate) const T_CC: &[u8] = "控制中心\0".as_bytes();
+
+pub(crate) const WDAY: [&[u8]; 7] = [
+    "周四".as_bytes(), "周五".as_bytes(), "周六".as_bytes(),
+    "周日".as_bytes(), "周一".as_bytes(), "周二".as_bytes(), "周三".as_bytes(),
+];
+
+/* ── 小数学 ───────────────────────────────────────────────── */
+pub(crate) fn imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+pub(crate) fn imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+pub(crate) fn isqrt(v: i32) -> i32 {
+    if v <= 0 { return 0; }
+    let mut bit = 1i32 << 20;
+    while bit > v { bit >>= 2; }
+    let mut n = v;
+    let mut r = 0i32;
+    while bit != 0 {
+        if n >= r + bit {
+            n -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    r
 }
 
-/* 配色跟设置页的浅色主题一致 */
-const BASE: u32 = 0xF3F3F3;
-const CARD: u32 = 0xFFFFFF;
-const PANE: u32 = 0xEDEDF2;
-const STROKE: u32 = 0xE2E2E8;
-const TEXT: u32 = 0x1A1A1A;
-const SUB: u32 = 0x66666C;
-const ACCENT: u32 = 0x0078D4;
-const WHITE: u32 = 0xFFFFFF;
-const SHADOW: u32 = 0xC8C8CE;
-
-const ICON_COLORS: [u32; 4] = [0x0078D4, 0x00A67E, 0x8A4FD8, 0xD97706];
-
-const MAX_ROWS: usize = 24;
-const K_UP: u32 = 0x81;
-const K_DOWN: u32 = 0x82;
-const K_HOME: u32 = 0x87;
-const K_END: u32 = 0x88;
-
-/* ── 文案（NUL 结尾，直接喂 C） ───────────────────────────── */
-const ZS_TITLE: &[u8] = "应用商店\0".as_bytes();
-const ZS_ALL: &[u8] = "全部\0".as_bytes();
-const ZS_INST: &[u8] = "已安装\0".as_bytes();
-const ZS_SRC_REMOTE: &[u8] = "清单: 服务器\0".as_bytes();
-const ZS_SRC_LOCAL: &[u8] = "清单: 内置\0".as_bytes();
-const ZS_EMPTY1: &[u8] = "还没装任何应用\0".as_bytes();
-const ZS_EMPTY0: &[u8] = "清单是空的\0".as_bytes();
-const ZS_HINT: &[u8] = "↑↓ 选择   Enter 安装/运行   Tab 切页   滚轮滚动   右键返回   R 刷新   Esc 退出\0".as_bytes();
-const ZS_INSTALL: &[u8] = "安装\0".as_bytes();
-const ZS_RUN: &[u8] = "运行\0".as_bytes();
-const ZS_OK: &[u8] = "好的\0".as_bytes();
-const ZS_WAIT: &[u8] = "正在从服务器取包，请稍等…\0".as_bytes();
-const ZS_INSTALLING: &[u8] = "正在安装 \0".as_bytes();
-const ZS_DONE: &[u8] = "安装完成\0".as_bytes();
-const ZS_WROTE: &[u8] = "已写入 \0".as_bytes();
-const ZS_DISK_OK: &[u8] = "写盘后逐字节校验通过，重启还在。\0".as_bytes();
-const ZS_RAM_OK: &[u8] = "没挂 ext2，装进了内存盘，重启会丢。\0".as_bytes();
-const ZS_RUN_END: &[u8] = "运行结束\0".as_bytes();
-const ZS_RUN_END2: &[u8] = "进程已退出，界面已恢复。\0".as_bytes();
-/* 空行：不能直接用 b"" —— 零长切片在链接脚本里可能落到地址 0，
- * Rust 会把它当成空指针而 ud2。用只含一个 NUL 的常量最稳。 */
-const ZS_NONE: &[u8] = "\0".as_bytes();
-const ZS_LOADING: &[u8] = "正在取清单\0".as_bytes();
-
-#[derive(Clone, Copy)]
-struct Row {
-    id: [u8; 24],
-    name: [u8; 48],
-    ver: [u8; 12],
-    size: [u8; 16],
-    desc: [u8; 80],
-    inst: bool,
+pub(crate) fn mix(a: u32, b: u32, t: i32, total: i32) -> u32 {
+    if total <= 0 { return a; }
+    let tt = if t < 0 { 0 } else if t > total { total } else { t };
+    let ar = ((a >> 16) & 0xFF) as i32;
+    let ag = ((a >> 8) & 0xFF) as i32;
+    let ab = (a & 0xFF) as i32;
+    let br = ((b >> 16) & 0xFF) as i32;
+    let bg = ((b >> 8) & 0xFF) as i32;
+    let bb = (b & 0xFF) as i32;
+    let r = ar + (br - ar) * tt / total;
+    let g = ag + (bg - ag) * tt / total;
+    let bl = ab + (bb - ab) * tt / total;
+    ((r as u32) << 16) | ((g as u32) << 8) | (bl as u32)
 }
 
-impl Row {
-    const EMPTY: Row = Row {
-        id: [0; 24], name: [0; 48], ver: [0; 12],
-        size: [0; 16], desc: [0; 80], inst: false,
-    };
+/* 正弦表 0..180° 共 33 点 (步长 5.625°)，返回值 -1024..1024 */
+const SIN33: [i32; 33] = [
+    0, 98, 200, 297, 392, 483, 569, 650, 724, 791, 851, 903, 946, 980, 1005, 1020, 1024,
+    1020, 1005, 980, 946, 903, 851, 791, 724, 650, 569, 483, 392, 297, 200, 98, 0,
+];
+
+pub(crate) fn sin_deg(d: i32) -> i32 {
+    let mut a = d % 360;
+    if a < 0 { a += 360; }
+    let neg = a >= 180;
+    let dd = if neg { a - 180 } else { a };
+    let pos = dd * 32 * 256 / 180;
+    let idx = (pos >> 8) as usize;
+    let frac = pos & 255;
+    let a0 = SIN33[idx];
+    let a1 = SIN33[idx + 1];
+    let v = a0 + (a1 - a0) * frac / 256;
+    if neg { -v } else { v }
 }
 
-static mut ROWS: [Row; MAX_ROWS] = [Row::EMPTY; MAX_ROWS];
-static mut NROWS: usize = 0;
-static mut VIEW: [usize; MAX_ROWS] = [0; MAX_ROWS];
-static mut NVIEW: usize = 0;
-static mut SEL: usize = 0;
-static mut OFF: usize = 0;
-static mut TAB: i32 = 0;          /* 0 = 全部, 1 = 已安装 */
-static mut REMOTE: bool = false;
-static mut EXIT: bool = false;
+/* ── 小字符串缓冲（NUL 结尾，不分配） ─────────────────────── */
+pub(crate) struct SBuf {
+    pub(crate) b: [u8; 80],
+    pub(crate) n: usize,
+}
+impl SBuf {
+    pub(crate) fn new() -> SBuf { SBuf { b: [0u8; 80], n: 0 } }
+    pub(crate) fn ch(&mut self, c: u8) {
+        if self.n + 1 < self.b.len() {
+            self.b[self.n] = c;
+            self.n += 1;
+            self.b[self.n] = 0;
+        }
+    }
+    pub(crate) fn s(&mut self, s: &[u8]) {
+        for &c in s { self.ch(c); }
+    }
+    pub(crate) fn i(&mut self, v: i32, minw: usize) {
+        let mut tmp = [0u8; 12];
+        let mut k = 0usize;
+        let neg = v < 0;
+        let mut u = if neg { -(v as i64) } else { v as i64 };
+        if u == 0 { tmp[0] = b'0'; k = 1; }
+        while u > 0 && k < 10 {
+            tmp[k] = b'0' + (u % 10) as u8;
+            u /= 10;
+            k += 1;
+        }
+        if neg { self.ch(b'-'); }
+        let mut pad = if minw > k { minw - k } else { 0 };
+        while pad > 0 { self.ch(b'0'); pad -= 1; }
+        while k > 0 {
+            k -= 1;
+            self.ch(tmp[k]);
+        }
+    }
+    pub(crate) fn p(&self) -> *const u8 { self.b.as_ptr() }
+    pub(crate) fn tw(&self) -> i32 {
+        unsafe { wjz_ui_text_w(self.b.as_ptr(), 1) }
+    }
+}
 
-/* ── 字符串小工具 ─────────────────────────────────────────── */
-fn put(dst: &mut [u8], s: &[u8]) {
+pub(crate) fn zlen_buf(b: &[u8]) -> usize {
+    let mut n = 0usize;
+    while n < b.len() && b[n] != 0 { n += 1; }
+    n
+}
+
+pub(crate) fn put_msg(dst: &mut [u8], s: &[u8]) {
     if dst.is_empty() { return; }
-    let n = min(s.len(), dst.len() - 1);
+    let n = if s.len() >= dst.len() { dst.len() - 1 } else { s.len() };
     dst[..n].copy_from_slice(&s[..n]);
     dst[n] = 0;
 }
 
-fn end_of(dst: &[u8]) -> usize {
-    let mut n = 0;
-    while n < dst.len() && dst[n] != 0 { n += 1; }
-    n
+pub(crate) unsafe fn cstr_bytes<'a>(p: *const u8) -> &'a [u8] {
+    if p.is_null() { return b""; }
+    let mut n = 0usize;
+    while n < 128 && *p.add(n) != 0 { n += 1; }
+    core::slice::from_raw_parts(p, n)
 }
 
-fn push(dst: &mut [u8], s: &[u8]) {
-    let n = end_of(dst);
-    if n + 1 >= dst.len() { return; }
-    let k = min(s.len(), dst.len() - 1 - n);
-    dst[n..n + k].copy_from_slice(&s[..k]);
-    dst[n + k] = 0;
+/* ── 时钟 ─────────────────────────────────────────────────── */
+#[derive(Clone, Copy)]
+pub(crate) struct Clock {
+    pub(crate) y: i32,
+    pub(crate) mo: i32,
+    pub(crate) d: i32,
+    pub(crate) wd: i32,
+    pub(crate) hh: i32,
+    pub(crate) mi: i32,
+    pub(crate) tz: i32,
 }
 
-fn dec_str(v: usize) -> [u8; 12] {
-    let mut out = [0u8; 12];
-    let mut tmp = [0u8; 8];
-    let mut k = 0;
-    let mut v = v;
-    if v == 0 { out[0] = b'0'; out[1] = 0; return out; }
-    while v > 0 && k < 8 { tmp[k] = b'0' + (v % 10) as u8; v /= 10; k += 1; }
-    for i in 0..k { out[i] = tmp[k - 1 - i]; }
-    out[k] = 0;
-    out
+pub(crate) fn read_clock() -> Clock {
+    let (mut y, mut mo, mut d, mut wd, mut hh, mut mm, mut tz) = (0, 0, 0, 0, 0, 0, 0);
+    unsafe { wjz_desk_time(&mut y, &mut mo, &mut d, &mut wd, &mut hh, &mut mm, &mut tz); }
+    Clock { y, mo, d, wd, hh, mi: mm, tz }
 }
 
-/// /mnt/apps/<id>.elf 或 /tmp/<id>.elf
-fn path_of(id: &[u8], out: &mut [u8]) {
-    put(out, crate::dest());
-    push(out, b"/");
-    push(out, id);
-    push(out, b".elf");
+pub(crate) fn minute_id(c: &Clock) -> i64 {
+    (c.y as i64) * 100_000_000 + (c.mo as i64) * 1_000_000 + (c.d as i64) * 10_000
+        + (c.hh as i64) * 100 + (c.mi as i64)
 }
 
-/* ── 清单 ─────────────────────────────────────────────────── */
-fn fill_rows(buf: &[u8]) {
-    unsafe {
-        NROWS = 0;
-        let mut start = 0usize;
-        let mut i = 0usize;
-        while i <= buf.len() && NROWS < MAX_ROWS {
-            if i == buf.len() || buf[i] == b'\n' || buf[i] == b'\r' {
-                if i > start {
-                    let line = &buf[start..i];
-                    let mut parts: [&[u8]; 5] = [&[]; 5];
-                    crate::split5(line, &mut parts);
-                    let id = crate::field(&parts, 0);
-                    if !id.is_empty() {
-                        let mut r = Row::EMPTY;
-                        put(&mut r.id, id);
-                        put(&mut r.name, crate::field(&parts, 1));
-                        put(&mut r.ver, crate::field(&parts, 2));
-                        put(&mut r.size, crate::field(&parts, 3));
-                        put(&mut r.desc, crate::field(&parts, 4));
-                        let mut p = [0u8; 96];
-                        path_of(id, &mut p);
-                        r.inst = wjz_path_exists(p.as_ptr()) == 1;
-                        ROWS[NROWS] = r;
-                        NROWS += 1;
-                    }
-                }
-                start = i + 1;
-            }
-            i += 1;
+pub(crate) fn clock_buf(c: &Clock) -> SBuf {
+    let mut b = SBuf::new();
+    b.i(c.mo, 0);
+    b.s("月".as_bytes());
+    b.i(c.d, 0);
+    b.s("日 ".as_bytes());
+    if c.wd >= 0 && c.wd < 7 {
+        b.s(WDAY[c.wd as usize]);
+        b.s(b" ");
+    }
+    b.i(c.hh, 2);
+    b.s(b":");
+    b.i(c.mi, 2);
+    b
+}
+
+pub(crate) unsafe fn clock_hm(c: &Clock, out: &mut [u8; 16]) {
+    out[0] = b'0' + ((c.hh / 10) % 10) as u8;
+    out[1] = b'0' + (c.hh % 10) as u8;
+    out[2] = b':';
+    out[3] = b'0' + ((c.mi / 10) % 10) as u8;
+    out[4] = b'0' + (c.mi % 10) as u8;
+    out[5] = 0;
+}
+
+/* ── 几何 ─────────────────────────────────────────────────── */
+pub(crate) const APPBAR_H: i32 = 46;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Geo {
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+    pub(crate) mb: i32,       /* 菜单栏高度 */
+    pub(crate) horizon: i32,  /* 地平线 y */
+    pub(crate) dock_x: i32,
+    pub(crate) dock_y: i32,
+    pub(crate) dock_w: i32,
+    pub(crate) dock_h: i32,
+}
+
+pub(crate) fn geo(w: i32, h: i32) -> Geo {
+    let big = h >= 600;
+    let mb = if big { 28 } else { 24 };
+    let dock_w = crate::apps::DOCK_SLOTS * crate::apps::SLOT + 2 * crate::apps::DOCK_PAD;
+    let dock_h = if big { crate::apps::DOCK_H } else { 60 };
+    let dock_x = (w - dock_w) / 2;
+    let dock_y = h - if big { 14 } else { 8 } - dock_h;
+    let horizon = h * 62 / 100;
+    Geo { w, h, mb, horizon, dock_x, dock_y, dock_w, dock_h }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CardRect { pub(crate) x: i32, pub(crate) y: i32, pub(crate) w: i32, pub(crate) h: i32 }
+
+pub(crate) fn in_rect(r: &CardRect, x: i32, y: i32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+pub(crate) fn rects_overlap(ax: i32, ay: i32, aw: i32, ah: i32,
+                            bx: i32, by: i32, bw: i32, bh: i32) -> bool {
+    ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+}
+
+/* ── 绘制原语（都带屏幕剪裁） ─────────────────────────────── */
+pub(crate) unsafe fn fill(x: i32, y: i32, w: i32, h: i32, c: u32) {
+    if w <= 0 || h <= 0 { return; }
+    let sw = SW; let sh = SH;
+    let mut x0 = x; let mut y0 = y;
+    let mut x1 = x + w; let mut y1 = y + h;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > sw { x1 = sw; }
+    if y1 > sh { y1 = sh; }
+    if x1 <= x0 || y1 <= y0 { return; }
+    wjz_ui_fill(x0, y0, x1 - x0, y1 - y0, c);
+}
+
+pub(crate) unsafe fn blend(x: i32, y: i32, w: i32, h: i32, c: u32, a: i32) {
+    if w <= 0 || h <= 0 || a <= 0 { return; }
+    let sw = SW; let sh = SH;
+    let mut x0 = x; let mut y0 = y;
+    let mut x1 = x + w; let mut y1 = y + h;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > sw { x1 = sw; }
+    if y1 > sh { y1 = sh; }
+    if x1 <= x0 || y1 <= y0 { return; }
+    wjz_ui_blend(x0, y0, x1 - x0, y1 - y0, c, a);
+}
+
+pub(crate) unsafe fn blend_clip(x: i32, y: i32, w: i32, h: i32, c: u32, a: i32, cx0: i32, cx1: i32) {
+    let mut a0 = x;
+    let mut b0 = x + w;
+    if a0 < cx0 { a0 = cx0; }
+    if b0 > cx1 { b0 = cx1; }
+    if b0 > a0 { blend(a0, y, b0 - a0, h, c, a); }
+}
+
+fn rr_dx(i: i32, h: i32, r: i32) -> i32 {
+    if r <= 0 { return 0; }
+    let mut dy = -1i32;
+    if i < r { dy = r - 1 - i; }
+    else if i >= h - r { dy = i - (h - r); }
+    if dy < 0 { return 0; }
+    let v = r * r - dy * dy;
+    if v <= 0 { r } else { r - isqrt(v) }
+}
+
+pub(crate) unsafe fn rrect_grad(x: i32, y: i32, w: i32, h: i32, r: i32, ct: u32, cb: u32) {
+    let rr = if r * 2 > h { h / 2 } else if r * 2 > w { w / 2 } else { r };
+    let mut i = 0i32;
+    while i < h {
+        let dx = rr_dx(i, h, rr);
+        if w - 2 * dx > 0 {
+            fill(x + dx, y + i, w - 2 * dx, 1, mix(ct, cb, i, if h > 1 { h - 1 } else { 1 }));
         }
-    }
-}
-
-unsafe fn load_rows(force_remote: bool) {
-    if force_remote || crate::INDEX_LEN == 0 {
-        if force_remote {
-            crate::INDEX_LEN = 0;
-            crate::INDEX_REMOTE = 0;
-        }
-        REMOTE = false;
-        if wjz_net_ready() == 1 && crate::fetch_index() == 0 {
-            REMOTE = true;
-        } else if crate::INDEX_LEN == 0 {
-            /* 内置兜底，和 lib.rs 里那份同一个来源 */
-            let b = crate::BUILTIN.as_bytes();
-            let body = &b[1..];
-            crate::INDEX_LEN = body.len();
-            let p = &raw mut crate::INDEX as *mut u8;
-            core::ptr::copy_nonoverlapping(body.as_ptr(), p, body.len());
-            p.add(body.len()).write(0);
-            REMOTE = false;
-        }
-    }
-    let buf = crate::index_bytes();
-    fill_rows(buf);
-    build_view();
-}
-
-unsafe fn build_view() {
-    NVIEW = 0;
-    for i in 0..NROWS {
-        if TAB == 1 && !ROWS[i].inst { continue; }
-        VIEW[NVIEW] = i;
-        NVIEW += 1;
-    }
-    if NVIEW == 0 { SEL = 0; OFF = 0; return; }
-    if SEL >= NVIEW { SEL = NVIEW - 1; }
-    if OFF > SEL { OFF = SEL; }
-}
-
-fn installed_count() -> usize {
-    let mut n = 0;
-    unsafe { for i in 0..NROWS { if ROWS[i].inst { n += 1 } } }
-    n
-}
-
-/* ── 布局 ─────────────────────────────────────────────────── */
-struct Lay { w: i32, h: i32, x: i32, cw: i32, y0: i32, bottom: i32, rh: i32 }
-
-fn layout() -> Lay {
-    let mut w = 1024i32;
-    let mut h = 768i32;
-    unsafe { wjz_ui_size(&mut w, &mut h) };
-    if w <= 0 || h <= 0 { w = 1024; h = 768; }
-    let x = 24;
-    Lay { w, h, x, cw: w - 48, y0: 124, bottom: h - 48, rh: 76 }
-}
-
-fn per_page(l: &Lay) -> usize {
-    (((l.bottom - l.y0) / l.rh).max(1)) as usize
-}
-
-/* ── 绘制 ─────────────────────────────────────────────────── */
-unsafe fn draw() {
-    let l = layout();
-    let (w, h) = (l.w, l.h);
-
-    /* 整屏重画前先把指针收起来: 它存的底图马上被盖掉, 不先收起来,
-     * 下一次移动指针时会把旧像素(桌面上的蓝色图标)糊回新画面。 */
-    wjz_ui_cursor(0, 0, 0);
-
-    wjz_ui_fill(0, 0, w, h, BASE);
-    wjz_ui_fill(0, 0, w, 72, CARD);
-    wjz_ui_fill(0, 71, w, 1, STROKE);
-    wjz_ui_text(28, 24, ZS_TITLE.as_ptr(), 2, TEXT, CARD);
-
-    let src: &[u8] = if REMOTE { ZS_SRC_REMOTE } else { ZS_SRC_LOCAL };
-    let sw = wjz_ui_text_w(src.as_ptr(), 1);
-    wjz_ui_text(w - 84 - sw, 28, src.as_ptr(), 1, SUB, CARD);
-    /* 关闭 ×: 字体里没有合适的符号, 用两笔粗线凑 */
-    wjz_ui_fill(w - 40, 30, 12, 2, SUB);
-    wjz_ui_fill(w - 40, 36, 12, 2, SUB);
-
-    let mut tx = 28;
-    for (label, id) in [(ZS_ALL, 0i32), (ZS_INST, 1i32)] {
-        let tw = wjz_ui_text_w(label.as_ptr(), 1) + 32;
-        let on = TAB == id;
-        wjz_ui_fill(tx, 86, tw, 28, if on { ACCENT } else { CARD });
-        if !on {
-            wjz_ui_fill(tx, 86, tw, 1, STROKE);
-            wjz_ui_fill(tx, 113, tw, 1, STROKE);
-        }
-        wjz_ui_text(tx + 16, 92, label.as_ptr(), 1,
-                    if on { WHITE } else { SUB },
-                    if on { ACCENT } else { CARD });
-        tx += tw + 10;
-    }
-
-    let per = per_page(&l);
-    let mut drawn = 0usize;
-    for k in OFF..NVIEW {
-        if drawn >= per { break; }
-        let y = l.y0 + drawn as i32 * l.rh;
-        draw_row(&l, VIEW[k], k == SEL, y);
-        drawn += 1;
-    }
-
-    if NVIEW == 0 {
-        let msg: &[u8] = if TAB == 1 { ZS_EMPTY1 } else { ZS_EMPTY0 };
-        let mw = wjz_ui_text_w(msg.as_ptr(), 1);
-        wjz_ui_text((w - mw) / 2, (l.y0 + l.bottom) / 2, msg.as_ptr(), 1, SUB, BASE);
-    }
-
-    wjz_ui_fill(0, h - 44, w, 44, CARD);
-    wjz_ui_fill(0, h - 44, w, 1, STROKE);
-    wjz_ui_text(28, h - 28, ZS_HINT.as_ptr(), 1, SUB, CARD);
-
-    let mut tail = [0u8; 96];
-    put(&mut tail, "共 \0".as_bytes());
-    let n1 = dec_str(NROWS);
-    push(&mut tail, &n1);
-    push(&mut tail, " 个   已装 \0".as_bytes());
-    let n2 = dec_str(installed_count());
-    push(&mut tail, &n2);
-    let tw = wjz_ui_text_w(tail.as_ptr(), 1);
-    wjz_ui_text(w - 28 - tw, h - 28, tail.as_ptr(), 1, SUB, CARD);
-
-    /* 画完了再把指针按新底图放回来 (mode 1 = 重采背景, 不贴旧像素) */
-    wjz_ui_cursor(1, 0, 0);
-}
-
-unsafe fn text_clip(x: i32, y: i32, s: *const u8, scale: i32, fg: u32, bg: u32, maxw: i32) {
-    let full = wjz_ui_text_w(s, scale);
-    if full <= maxw { wjz_ui_text(x, y, s, scale, fg, bg); return; }
-
-    let mut buf = [0u8; 96];
-    let mut wpx = 0i32;
-    let mut i = 0usize;
-    while i < 95 {
-        let c = *s.add(i);
-        if c == 0 { break; }
-        let adv = if c < 0x80 { 8 } else { 16 } * scale;
-        if wpx + adv > maxw - 8 * scale { break; }
-        buf[i] = c;
-        wpx += adv;
         i += 1;
     }
-    buf[i] = 0;
-    if i > 0 { wjz_ui_text(x, y, buf.as_ptr(), scale, fg, bg); }
-    wjz_ui_text(x + wpx, y, b"...\0".as_ptr(), scale, fg, bg);
 }
 
-unsafe fn draw_row(l: &Lay, i: usize, sel: bool, y: i32) {
-    let r = ROWS[i];
-    let card = CARD;
-    let rh = l.rh - 6;
+pub(crate) unsafe fn blend_rrect(x: i32, y: i32, w: i32, h: i32, r: i32, c: u32, a: i32) {
+    if w <= 0 || h <= 0 { return; }
+    let rr = if r * 2 > h { h / 2 } else if r * 2 > w { w / 2 } else { r };
+    let mut i = 0i32;
+    while i < h {
+        let dx = rr_dx(i, h, rr);
+        if w - 2 * dx > 0 { blend(x + dx, y + i, w - 2 * dx, 1, c, a); }
+        i += 1;
+    }
+}
 
-    wjz_ui_fill(l.x, y, l.cw, rh, card);
-    let line = if sel { ACCENT } else { STROKE };
-    wjz_ui_fill(l.x, y, l.cw, 1, line);
-    wjz_ui_fill(l.x, y + rh - 1, l.cw, 1, line);
-    wjz_ui_fill(l.x, y, 1, rh, line);
-    wjz_ui_fill(l.x + l.cw - 1, y, 1, rh, line);
-    if sel { wjz_ui_fill(l.x, y, 5, rh, ACCENT); }
+pub(crate) unsafe fn disc(cx: i32, cy: i32, r: i32, c: u32) {
+    if r <= 0 { return; }
+    let mut dy = -r;
+    while dy <= r {
+        let half = isqrt(r * r - dy * dy);
+        fill(cx - half, cy + dy, 2 * half + 1, 1, c);
+        dy += 1;
+    }
+}
 
-    let icon = ICON_COLORS[i % ICON_COLORS.len()];
-    wjz_ui_fill(l.x + 18, y + 14, 40, 40, icon);
-    let mut letter = [0u8; 2];
-    let c = r.id[0];
-    letter[0] = if c >= b'a' && c <= b'z' { c - 32 } else { c };
-    wjz_ui_text(l.x + 30, y + 26, letter.as_ptr(), 2, WHITE, icon);
+pub(crate) unsafe fn circle_blend(g: &Geo, cx: i32, cy: i32, r: i32, c: u32, a: i32,
+                                  x0: i32, y0: i32, x1: i32, y1: i32) {
+    if r <= 0 { return; }
+    let mut dy = -r;
+    while dy <= r {
+        let yy = cy + dy;
+        if yy >= y0 && yy < y1 && yy >= 0 && yy < g.h {
+            let half = isqrt(r * r - dy * dy);
+            blend_clip(cx - half, yy, 2 * half + 1, 1, c, a, x0, x1);
+        }
+        dy += 1;
+    }
+}
 
-    wjz_ui_text(l.x + 72, y + 12, r.name.as_ptr(), 1, TEXT, card);
-    text_clip(l.x + 72, y + 36, r.desc.as_ptr(), 1, SUB, card, l.cw - 72 - 190);
+pub(crate) unsafe fn txt(x: i32, y: i32, s: &[u8], scale: i32, col: u32) {
+    if x < 0 || y < 0 { return; }
+    wjz_ui_text_tr(x, y, s.as_ptr(), scale, col);
+}
 
-    let mut meta = [0u8; 44];
-    put(&mut meta, b"v");
-    push(&mut meta, &r.ver);
-    push(&mut meta, b"  \xc2\xb7  ");
-    push(&mut meta, &r.size);
-    let mw = wjz_ui_text_w(meta.as_ptr(), 1);
-    wjz_ui_text(l.x + l.cw - 16 - mw, y + 12, meta.as_ptr(), 1, SUB, card);
+pub(crate) unsafe fn txt_p(x: i32, y: i32, p: *const u8, scale: i32, col: u32) {
+    if x < 0 || y < 0 || p.is_null() { return; }
+    wjz_ui_text_tr(x, y, p, scale, col);
+}
 
-    let bw = 96;
-    let bh = 30;
-    let bx = l.x + l.cw - 16 - bw;
-    let by = y + 32;
-    if r.inst {
-        wjz_ui_fill(bx, by, bw, bh, card);
-        wjz_ui_fill(bx, by, bw, 1, ACCENT);
-        wjz_ui_fill(bx, by + bh - 1, bw, 1, ACCENT);
-        wjz_ui_fill(bx, by, 1, bh, ACCENT);
-        wjz_ui_fill(bx + bw - 1, by, 1, bh, ACCENT);
-        let tw = wjz_ui_text_w(ZS_RUN.as_ptr(), 1);
-        wjz_ui_text(bx + (bw - tw) / 2, by + 7, ZS_RUN.as_ptr(), 1, ACCENT, card);
+pub(crate) unsafe fn txt_w(s: &[u8], scale: i32) -> i32 {
+    wjz_ui_text_w(s.as_ptr(), scale)
+}
+
+pub(crate) unsafe fn txt_sh(x: i32, y: i32, s: &[u8], scale: i32, fg: u32, sh: u32) {
+    txt(x + 1, y + 1, s, scale, sh);
+    txt(x, y, s, scale, fg);
+}
+
+pub(crate) unsafe fn txt_b(x: i32, y: i32, s: &[u8], scale: i32, fg: u32) {
+    txt(x, y, s, scale, fg);
+    txt(x + 1, y, s, scale, fg);
+}
+
+pub(crate) unsafe fn cur_hide() { wjz_ui_cursor(0, 0, 0); }
+pub(crate) unsafe fn cur_show() { wjz_ui_cursor(1, 0, 0); }
+
+pub(crate) unsafe fn draw_home_indicator(g: &Geo, dark: bool) {
+    let w = 134;
+    let x = (g.w - w) / 2;
+    let y = g.h - 9;
+    if dark {
+        blend_rrect(x, y, w, 5, 2, WHITE, 215);
     } else {
-        wjz_ui_fill(bx, by, bw, bh, ACCENT);
-        let tw = wjz_ui_text_w(ZS_INSTALL.as_ptr(), 1);
-        wjz_ui_text(bx + (bw - tw) / 2, by + 7, ZS_INSTALL.as_ptr(), 1, WHITE, ACCENT);
+        blend_rrect(x, y, w, 5, 2, 0x1A1D26, 105);
     }
 }
 
-/* ── 弹窗 ─────────────────────────────────────────────────── */
-unsafe fn dialog(title: &[u8], line1: &[u8], line2: &[u8]) {
-    let l = layout();
-    let dw = min(460, l.w - 80);
-    let dh = 190;
-    let dx = (l.w - dw) / 2;
-    let dy = (l.h - dh) / 2;
-
-    wjz_ui_cursor(0, 0, 0);          /* 弹窗会盖住指针脚下, 先收起来 */
-    wjz_ui_fill(dx + 4, dy + 4, dw, dh, SHADOW);
-    wjz_ui_fill(dx, dy, dw, dh, CARD);
-    wjz_ui_fill(dx, dy, dw, 1, STROKE);
-    wjz_ui_fill(dx, dy + dh - 1, dw, 1, STROKE);
-    wjz_ui_fill(dx, dy, 1, dh, STROKE);
-    wjz_ui_fill(dx + dw - 1, dy, 1, dh, STROKE);
-
-    wjz_ui_text(dx + 24, dy + 18, title.as_ptr(), 2, TEXT, CARD);
-    wjz_ui_text(dx + 24, dy + 62, line1.as_ptr(), 1, SUB, CARD);
-    if line2[0] != 0 { wjz_ui_text(dx + 24, dy + 86, line2.as_ptr(), 1, SUB, CARD); }
-
-    let bw = 96;
-    let bh = 32;
-    let bx = dx + dw - 24 - bw;
-    let by = dy + dh - 24 - bh;
-    wjz_ui_fill(bx, by, bw, bh, ACCENT);
-    let tw = wjz_ui_text_w(ZS_OK.as_ptr(), 1);
-    wjz_ui_text(bx + (bw - tw) / 2, by + 8, ZS_OK.as_ptr(), 1, WHITE, ACCENT);
-    wjz_ui_cursor(1, 0, 0);
-
-    loop {
-        let (mut ty, mut key, mut ch, mut x, mut y, mut buttons, mut wheel) =
-            (0i32, 0u32, 0i32, 0i32, 0i32, 0i32, 0i32);
-        if wjz_ui_read(&mut ty, &mut key, &mut ch, &mut x, &mut y,
-                       &mut buttons, &mut wheel) != 0 { continue; }
-        if ty == 0 {
-            if ch >= K_UP as i32 && ch <= K_END as i32 { continue; }
-            if ch == 27 || ch == 3 { return; }
-            if ch == b'\n' as i32 || ch == b'\r' as i32 || ch == b' ' as i32 { return; }
-        } else {
-            if (buttons & 1) != 0 {
-                if x >= bx && x < bx + bw && y >= by && y < by + bh { return; }
-            } else if (buttons & 2) != 0 {
-                return;      /* 右键 = 关闭弹窗 (同 Esc) */
-            }
-        }
-    }
+/* ── 应用顶栏与通用按钮 ───────────────────────────────────── */
+pub(crate) fn appbar_cc_rect(g: &Geo) -> CardRect {
+    CardRect { x: g.w - 146, y: 9, w: 82, h: 28 }
 }
 
-unsafe fn progress(title: &[u8]) {
-    let l = layout();
-    let dw = min(420, l.w - 80);
-    let dh = 150;
-    let dx = (l.w - dw) / 2;
-    let dy = (l.h - dh) / 2;
-    wjz_ui_cursor(0, 0, 0);
-    wjz_ui_fill(dx + 4, dy + 4, dw, dh, SHADOW);
-    wjz_ui_fill(dx, dy, dw, dh, CARD);
-    wjz_ui_fill(dx, dy, dw, 1, STROKE);
-    wjz_ui_fill(dx, dy + dh - 1, dw, 1, STROKE);
-    wjz_ui_fill(dx, dy, 1, dh, STROKE);
-    wjz_ui_fill(dx + dw - 1, dy, 1, dh, STROKE);
-    wjz_ui_text(dx + 24, dy + 20, title.as_ptr(), 2, TEXT, CARD);
-    wjz_ui_text(dx + 24, dy + 66, ZS_WAIT.as_ptr(), 1, SUB, CARD);
-    wjz_ui_fill(dx + 24, dy + 104, dw - 48, 8, PANE);
-    wjz_ui_fill(dx + 24, dy + 104, (dw - 48) / 3, 8, ACCENT);
-    wjz_ui_cursor(1, 0, 0);
+pub(crate) fn appbar_save_rect(g: &Geo) -> CardRect {
+    CardRect { x: g.w - 224, y: 9, w: 68, h: 28 }
 }
 
-/* ── 动作 ─────────────────────────────────────────────────── */
-unsafe fn do_install(k: usize) {
-    if k >= NVIEW { return; }
-    let i = VIEW[k];
-    let id = ROWS[i].id;
-    let name = ROWS[i].name;
+pub(crate) unsafe fn draw_appbar(g: &Geo, title: &[u8], dark: bool, clock: &Clock, save_btn: bool) {
+    let bar = if dark { 0x191C24 } else { 0xF7F8FC };
+    let fg = if dark { WHITE } else { INK };
+    let sub = if dark { 0xAEB7CB } else { 0x5B6070 };
+    fill(0, 0, g.w, APPBAR_H, bar);
+    fill(0, APPBAR_H - 1, g.w, 1, if dark { 0x2B3040 } else { 0xD9DEE9 });
 
-    /* 不再要求先联网: 服务器连不上时 install_pkg 会退到镜像自带的 /pkg */
+    /* 返回桌面 */
+    let pill = if dark { 0x262B38 } else { 0xE5E9F2 };
+    rrect_grad(12, 9, 82, 28, 9, pill, pill);
+    txt(22, 15, b"< \0", 1, sub);
+    txt(39, 15, T_HOME, 1, fg);
 
-    let mut title = [0u8; 96];
-    put(&mut title, ZS_INSTALLING);
-    push(&mut title, &name);
-    progress(&title);
+    /* 标题 */
+    txt(108, 7, title, 2, fg);
 
-    let rc = crate::install_pkg(&id);
-    match rc {
-        0 => {
-            ROWS[i].inst = true;
-            build_view();
-            draw();                      /* 先把列表刷成「运行」，弹窗压在干净底上 */
-            let mut l1 = [0u8; 96];
-            put(&mut l1, ZS_WROTE);
-            push(&mut l1, crate::dest());
-            push(&mut l1, b"/");
-            push(&mut l1, &id);
-            push(&mut l1, b".elf");
-            let l2: &[u8] = if crate::on_disk() { ZS_DISK_OK } else { ZS_RAM_OK };
-            dialog(ZS_DONE, &l1, l2);
-        }
-        -1 => dialog("装不了\0".as_bytes(), "网络没就绪，先 net dhcp。\0".as_bytes(), ZS_NONE),
-        -2 => dialog("下载失败\0".as_bytes(),
-                     "服务器没给这个包，或 HTTP 出错。\0".as_bytes(), ZS_NONE),
-        -5 => dialog("装不了\0".as_bytes(),
-                     "服务器连不上，镜像里也没带这个包。\0".as_bytes(), ZS_NONE),
-        -3 => dialog("文件不对\0".as_bytes(),
-                     "下回来的不是 ELF，没写盘。\0".as_bytes(), ZS_NONE),
-        _  => dialog("写盘失败\0".as_bytes(),
-                     "ext2 盘可能只读，或者空间不够。\0".as_bytes(), ZS_NONE),
-    }
-}
+    /* 台前调度入口已停用：应用顶栏不再绘制中间的「···」按钮 */
 
-unsafe fn do_run(k: usize) {
-    if k >= NVIEW { return; }
-    let i = VIEW[k];
-    if !ROWS[i].inst { return; }
-    let mut p = [0u8; 96];
-    path_of(&ROWS[i].id, &mut p);
-    wjz_ui_cursor(0, 0, 0);
-    let _rc = wjz_run_file(p.as_ptr());
-    /* 用户程序会往控制台打字，回来整屏重画就干净了 */
-    draw();
-    dialog(ZS_RUN_END, ZS_RUN_END2, ZS_NONE);
-}
-
-unsafe fn activate(k: usize) {
-    if k >= NVIEW { return; }
-    let i = VIEW[k];
-    if ROWS[i].inst { do_run(k) } else { do_install(k) }
-}
-
-unsafe fn click(x: i32, y: i32) {
-    let l = layout();
-
-    if y < 72 && x > l.w - 60 { EXIT = true; return; }
-
-    let mut tx = 28;
-    for (label, id) in [(ZS_ALL, 0i32), (ZS_INST, 1i32)] {
-        let tw = wjz_ui_text_w(label.as_ptr(), 1) + 32;
-        if y >= 86 && y < 114 && x >= tx && x < tx + tw {
-            TAB = id;
-            SEL = 0;
-            OFF = 0;
-            build_view();
-            return;
-        }
-        tx += tw + 10;
+    /* 保存按钮（备忘录） */
+    if save_btn {
+        let sr = appbar_save_rect(g);
+        rrect_grad(sr.x, sr.y, sr.w, sr.h, 9, 0xFFB63C, 0xE88E08);
+        let tw = txt_w(T_SAVE, 1);
+        txt(sr.x + (sr.w - tw) / 2, sr.y + 6, T_SAVE, 1, WHITE);
     }
 
-    if y < l.y0 || y >= l.bottom { return; }
-    let row = ((y - l.y0) / l.rh) as usize;
-    if row >= per_page(&l) { return; }
-    let k = OFF + row;
-    if k >= NVIEW { return; }
+    /* 控制中心按钮：打开软件后出现，管理当前/后台软件 */
+    let cr = appbar_cc_rect(g);
+    rrect_grad(cr.x, cr.y, cr.w, cr.h, 9, 0x5E6FF0, 0x4450CC);
+    let cw = txt_w(T_CC, 1);
+    txt(cr.x + (cr.w - cw) / 2, cr.y + 6, T_CC, 1, WHITE);
 
-    let bw = 96;
-    let bx = l.x + l.cw - 16 - bw;
-    SEL = k;
-    if x >= bx && x < bx + bw { activate(k); }
+    /* 时间 */
+    let mut hm = [0u8; 16];
+    clock_hm(clock, &mut hm);
+    let hw = txt_w(&hm, 1);
+    txt(g.w - 18 - hw, 15, &hm, 1, sub);
 }
 
-/* ── 入口 ─────────────────────────────────────────────────── */
-pub unsafe fn run() {
-    wjz_ui_enter();
-    /* 先画一张「正在取清单」的卡：连不上的时候内核 HTTP 要等很久，
-     * 不能让人对着黑屏以为卡死了。 */
-    progress(ZS_LOADING);
-    /* 进店先拉一次清单: 内核里 INDEX 是 static, 上一次 store 留下的缓存会让
-     * 改了服务器地址也还是旧画面。 */
-    load_rows(true);
-    EXIT = false;
-    SEL = 0;
-    OFF = 0;
-    TAB = 0;
-
-    /* 只在状态真变了才整屏重画。以前每个输入事件都重画一遍列表,
-     * 在 UTM 的触摸屏上就是"手指一动整页闪一下"。 */
-    let mut dirty = true;
-    let mut pressed = 0;           /* 左键按下的沿: 按住不放不该连点好几次 */
-    let mut right_pressed = 0;     /* 右键按下的沿 */
-
-    loop {
-        if dirty {
-            build_view();
-            draw();
-            dirty = false;
-        }
-
-        let (mut t, mut key, mut ch, mut x, mut y, mut buttons, mut wheel) =
-            (0i32, 0u32, 0i32, 0i32, 0i32, 0i32, 0i32);
-        if wjz_ui_read(&mut t, &mut key, &mut ch, &mut x, &mut y,
-                       &mut buttons, &mut wheel) != 0 { continue; }
-
-        if t != 0 {
-            let left = (buttons & 1) != 0;
-            let right = (buttons & 2) != 0;
-            if left && pressed == 0 {
-                pressed = 1;
-                click(x, y);
-                if EXIT { break; }
-                dirty = true;          /* 可能开了弹窗或换了页, 整屏补一遍 */
-            } else if !left {
-                pressed = 0;
-            }
-            if right && right_pressed == 0 {
-                right_pressed = 1;
-                break;                 /* 右键 = 返回桌面 */
-            } else if !right {
-                right_pressed = 0;
-            }
-            if wheel != 0 && NVIEW > 0 {
-                let mut k = SEL as i32;
-                k += if wheel > 0 { -1 } else { 1 };
-                if k < 0 { k = 0; }
-                if k >= NVIEW as i32 { k = NVIEW as i32 - 1; }
-                SEL = k as usize;
-                let per = per_page(&layout());
-                if SEL < OFF { OFF = SEL; }
-                if SEL >= OFF + per { OFF = SEL + 1 - per; }
-                dirty = true;
-            }
-            continue;
-        }
-
-        /* 方向键在 ch 里是哨兵值(0x81..0x88), keycode 则是 PS/2 扫描码;
-         * 两种都认，键盘走哪条路都能用 */
-        let up = ch == K_UP as i32 || key == 0x48;
-        let down = ch == K_DOWN as i32 || key == 0x50;
-        let home = ch == K_HOME as i32 || key == 0x47;
-        let end = ch == K_END as i32 || key == 0x4F;
-
-        if up {
-            if NVIEW > 0 && SEL > 0 { SEL -= 1; }
-            if SEL < OFF { OFF = SEL; }
-            dirty = true;
-        } else if down {
-            if NVIEW > 0 && SEL + 1 < NVIEW { SEL += 1; }
-            let per = per_page(&layout());
-            if SEL >= OFF + per { OFF = SEL + 1 - per; }
-            dirty = true;
-        } else if home {
-            SEL = 0; OFF = 0;
-            dirty = true;
-        } else if end {
-            if NVIEW > 0 { SEL = NVIEW - 1; }
-            let per = per_page(&layout());
-            OFF = if NVIEW > per { NVIEW - per } else { 0 };
-            dirty = true;
-        } else if ch == 27 || ch == 3 {
-            break;
-        } else if ch == b'\n' as i32 || ch == b'\r' as i32 {
-            activate(SEL);
-            dirty = true;
-        } else if ch == b'r' as i32 || ch == b'R' as i32 {
-            progress(ZS_LOADING);      /* 刷新要等 HTTP, 先给张卡 */
-            load_rows(true);
-            SEL = 0;
-            OFF = 0;
-            dirty = true;
-        } else if ch == b'\t' as i32 {
-            TAB = 1 - TAB;
-            SEL = 0;
-            OFF = 0;
-            dirty = true;
-        }
-    }
-
-    wjz_ui_leave();
+/* 应用图标绘制（Dock / 桌面 / 控制中心 / 台前调度共用） */
+pub(crate) unsafe fn draw_tile(cx: i32, bottom: i32, size: i32, i: usize) {
+    let app = &APPS[i];
+    let x = cx - size / 2;
+    let y = bottom - size;
+    let r = size * 13 / 52;
+    blend_rrect(x + size / 18, y + size / 10, size, size, r, 0x050818, 75);
+    rrect_grad(x, y, size, size, r, app.top, app.bot);
+    blend_rrect(x + size / 10, y + 1, size - size / 5, size / 6, r / 2, WHITE, 36);
+    let glyph_h = 16 * app.gscale;
+    let gw = txt_w(app.glyph, app.gscale);
+    let gx = x + (size - gw) / 2;
+    let gy = y + (size - glyph_h) / 2;
+    let sh = mix(app.bot, 0x000000, 55, 100);
+    txt(gx + 1, gy + 2, app.glyph, app.gscale, sh);
+    txt(gx, gy, app.glyph, app.gscale, WHITE);
 }

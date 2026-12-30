@@ -28,7 +28,7 @@ fail() {
   exit 1
 }
 
-VER=$(grep -o 'WJZOS 0\.[0-9][0-9.]*' ../WJZKernel/settings.c | head -1 | awk '{print $2}')
+VER=$(grep -o 'WJZ_VERSION "[0-9][0-9.]*"' ../WJZKernel/WJZKernel.h | head -1 | sed 's/.*"\(.*\)"/\1/')
 [ -n "$VER" ] || VER=unknown
 echo "WJZOS 版本: $VER"
 

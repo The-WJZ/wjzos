@@ -43,8 +43,18 @@ static void hash_remove(WJZKernel_task_t *t) {
 
 WJZKernel_task_t *WJZKernel_task_find(WJZKernel_pid_t pid) {
     WJZKernel_task_t *t = g_hash[pid % TASK_HASH_SIZE];
-    while (t && t->pid != pid) t = t->hash_next;
+    while (t && (t->pid != pid || t->state == WJZKERNEL_TASK_DEAD))
+        t = t->hash_next;
     return t;
+}
+
+/* 把任务从父进程的子进程链表里摘掉（可重复调用）。 */
+static void task_unlink(WJZKernel_task_t *task) {
+    if (!task || !task->parent) return;
+    WJZKernel_task_t **pp = &task->parent->first_child;
+    while (*pp && *pp != task) pp = &(*pp)->next_sibling;
+    if (*pp == task) *pp = task->next_sibling;
+    task->next_sibling = NULL;
 }
 
 WJZKernel_task_t *WJZKernel_task_current(void) {
@@ -339,6 +349,7 @@ static int load_elf(WJZKernel_task_t *task, const char *path) {
     uint64_t entry = bias + ehdr.e_entry;
 
     int loaded_seg = 0, has_interp = 0, entry_ok = 0;
+    uint64_t phdr_va = 0, max_end = 0;
 
     /* ── 逐段装载 ── */
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
@@ -376,7 +387,13 @@ static int load_elf(WJZKernel_task_t *task, const char *path) {
         if (ph.p_flags & PF_X) prot |= WJZKERNEL_PROT_EXEC;
 
         uint64_t seg_end  = seg_va + ph.p_memsz;
+        if (seg_end > max_end) max_end = seg_end;
         uint64_t file_end = seg_va + ph.p_filesz;       /* 有文件数据的那部分 */
+
+        if (!phdr_va && ehdr.e_phoff >= ph.p_offset &&
+            ehdr.e_phoff < ph.p_offset + ph.p_filesz) {
+            phdr_va = bias + ph.p_vaddr + (ehdr.e_phoff - ph.p_offset);
+        }
 
         if (entry >= seg_va && entry < seg_end) entry_ok = 1;
 
@@ -417,6 +434,15 @@ static int load_elf(WJZKernel_task_t *task, const char *path) {
     if (loaded_seg == 0) { elf_err("没有可装载的 PT_LOAD 段", path); goto done; }
     if (!entry_ok)       { elf_err("入口地址不在任何可装载段里", path); goto done; }
 
+    /* 堆必须从 ELF 镜像结束之后开始: 完整 CPython 的 BSS 远大于旧版固定的
+     * 4MB 偏移, 还从 0x8000800000 起 brk 会直接和镜像数据打架。 */
+    uint64_t heap_min = (max_end + 0xFFFFFULL) & ~0xFFFFFULL;
+    if (heap_min < WJZKERNEL_USER_CODE_BASE + 0x400000)
+        heap_min = WJZKERNEL_USER_CODE_BASE + 0x400000;
+    task->heap_base = heap_min;
+    task->heap_size = 0;
+    task->brk = task->heap_base;
+
     /* ── PIE 的重定位 (ET_EXEC 不需要) ── */
     if (ehdr.e_type == ET_DYN) {
         if (elf_relocate(task, fd, &ehdr, bias) != 0) {
@@ -431,11 +457,15 @@ static int load_elf(WJZKernel_task_t *task, const char *path) {
     /* 判断依据是 EI_OSABI (目标 OS ABI), 或者带 PT_INTERP (要动态链接器)。
      * 以前用的是 e_machine == x86_64 —— 那判的是"目标架构", 我们自己编的
      * 程序全会被标成 Linux ELF; 反过来 AArch64 的在这儿根本跑不起来。 */
-    task->is_linux_elf = (ehdr.e_ident[EI_OSABI] == ELFOSABI_LINUX) || has_interp;
+    task->is_linux_elf = (ehdr.e_ident[EI_OSABI] == ELFOSABI_LINUX) ||
+                           has_interp || (ehdr.e_type == ET_DYN);
+    task->elf_phdr = phdr_va;
+    task->elf_phent = ehdr.e_phentsize;
+    task->elf_phnum = ehdr.e_phnum;
 
-    if (task->is_linux_elf && !task->linux_syscall_handler) {
-        WJZKernel_console_puts("[ELF] 提示: Linux ABI 程序, 但内核没编入 "
-                               "linux-compat 翻译层, 系统调用会落到 WJZOS 原生表\n");
+    if (task->is_linux_elf) {
+        extern uint64_t wjz_linux_syscall_handler(uint64_t *regs);
+        task->linux_syscall_handler = (void *)(uintptr_t)wjz_linux_syscall_handler;
     }
 
     rc = 0;
@@ -465,15 +495,171 @@ static void elf_build_frame(WJZKernel_task_t *task) {
     task->kstack_rsp = (uint64_t)(uintptr_t)sp;
 }
 
+/* 把一段数据写到用户虚拟地址 (通过该任务的页表找到物理页, 用直映射写) */
+static int task_write_va(WJZKernel_task_t *task, uint64_t va, const void *src, uint64_t len) {
+    const uint8_t *s = (const uint8_t *)src;
+    while (len > 0) {
+        uint64_t *pte = elf_pte(task, va);
+        if (!pte || !(*pte & ELF_PTE_PRESENT)) return -1;
+        uint64_t off = va & 0xFFF;
+        uint64_t n = WJZKERNEL_PAGE_SIZE - off;
+        if (n > len) n = len;
+        memcpy((void *)(uintptr_t)((*pte & ~0xFFFULL) + off), s, n);
+        s += n; va += n; len -= n;
+    }
+    return 0;
+}
+
+/* 给任务用户栈留出空间并逐页映射; 失败时返回 -1 */
+static int task_alloc_user_stack(WJZKernel_task_t *task, uint64_t size) {
+    task->stack_base = WJZKERNEL_USER_STACK_TOP;
+    task->stack_size = size;
+    uint64_t mapped = 0;
+    for (uint64_t off = 0; off < size; off += WJZKERNEL_PAGE_SIZE) {
+        void *page = WJZKernel_mm_alloc_pages(0);
+        if (!page) return -1;
+        memset(page, 0, WJZKERNEL_PAGE_SIZE);
+        if (WJZKernel_vmm_map(task->vmm,
+                              task->stack_base - size + off,
+                              (uint64_t)(uintptr_t)page,
+                              WJZKERNEL_PAGE_SIZE,
+                              WJZKERNEL_PROT_READ | WJZKERNEL_PROT_WRITE | 0x100) != 0) {
+            WJZKernel_mm_free_pages(page, 0);
+            return -1;
+        }
+        mapped += WJZKERNEL_PAGE_SIZE;
+    }
+    (void)mapped;
+    task->user_stack_top = task->stack_base;
+    task->regs.rsp = task->user_stack_top;
+    return 0;
+}
+
+/* 按 Linux 进程启动栈格式写: argc, argv[], NULL, envp[], NULL, auxv[]。
+ * 这是 musl static-pie 的 _start / _dlstart 能拿到 AT_PHDR、AT_RANDOM 与
+ * sys.argv 的前提。返回初始用户 RSP, 0 表示失败。 */
+static uint64_t task_build_startup_stack(WJZKernel_task_t *task, const char *path,
+                                         char *const argv[], char *const envp[]) {
+    int argc = 0;
+    while (argv && argv[argc] && argc < 32) argc++;
+    int envc = 0;
+    while (envp && envp[envc] && envc < 32) envc++;
+
+    uint64_t sp = task->user_stack_top;
+    uint64_t arg_va[32], env_va[32];
+
+    /* 先放 16 字节随机数 (AT_RANDOM), 再放字符串; 都在栈顶附近 */
+    uint8_t rnd[16];
+    uint64_t seed = WJZKernel_timer_monotonic_ns() ^ ((uint64_t)task->pid << 32);
+    for (int i = 0; i < 16; i++) {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        rnd[i] = (uint8_t)(seed >> 33);
+    }
+    sp -= 16;
+    uint64_t rnd_va = sp;
+    if (task_write_va(task, sp, rnd, 16) != 0) return 0;
+
+#define PUSH_CSTR(dst_va, str) do { \
+        const char *_s = (str); \
+        size_t _n = strlen(_s) + 1; \
+        sp -= (uint64_t)_n; \
+        if (task_write_va(task, sp, _s, _n) != 0) return 0; \
+        (dst_va) = sp; \
+    } while (0)
+
+    uint64_t execfn_va = 0, platform_va = 0;
+    PUSH_CSTR(execfn_va, path ? path : "/python/python");
+    PUSH_CSTR(platform_va, "x86_64");
+
+    for (int i = envc - 1; i >= 0; i--) PUSH_CSTR(env_va[i], envp[i]);
+    for (int i = argc - 1; i >= 0; i--) PUSH_CSTR(arg_va[i], argv[i]);
+#undef PUSH_CSTR
+
+    sp &= ~0xFULL;
+
+    typedef struct { uint64_t key, val; } aux_t;
+    aux_t aux[20];
+    int na = 0;
+#define ADD_AUX(_k, _v) do { aux[na].key = (_k); aux[na].val = (_v); na++; } while (0)
+    ADD_AUX(3, task->elf_phdr);          /* AT_PHDR */
+    ADD_AUX(4, task->elf_phent);         /* AT_PHENT */
+    ADD_AUX(5, task->elf_phnum);         /* AT_PHNUM */
+    ADD_AUX(6, WJZKERNEL_PAGE_SIZE);     /* AT_PAGESZ */
+    ADD_AUX(7, 0);                       /* AT_BASE */
+    ADD_AUX(8, 0);                       /* AT_FLAGS */
+    ADD_AUX(9, task->user_entry);        /* AT_ENTRY */
+    ADD_AUX(11, 0); ADD_AUX(12, 0);      /* UID / EUID */
+    ADD_AUX(13, 0); ADD_AUX(14, 0);      /* GID / EGID */
+    ADD_AUX(15, platform_va);            /* AT_PLATFORM */
+    ADD_AUX(16, 0); ADD_AUX(26, 0);      /* HWCAP / HWCAP2 */
+    ADD_AUX(17, 100);                    /* AT_CLKTCK */
+    ADD_AUX(23, 0);                      /* AT_SECURE */
+    ADD_AUX(25, rnd_va);                 /* AT_RANDOM */
+    ADD_AUX(31, execfn_va);              /* AT_EXECFN */
+    ADD_AUX(0, 0);                       /* AT_NULL */
+#undef ADD_AUX
+
+    /* 整个启动表 (auxv/envp/argv/argc) 的总字节数按 16 对齐补齐:
+     * 入口处 %rsp 必须 16 字节对齐, 但 argc 为奇数时表长是 8 mod 16。
+     * 以前直接在压完 argc 后 `sp &= ~0xF`, 会把 sp 往下挪 8 字节,
+     * 导致 _start 从 argc 前面读值 —— argc=2 时刚好对齐才没暴露,
+     * `python -c ...` (argc=3) 和交互式 `python` (argc=1) 一启动就在
+     * musl __init_libc 里把 argv[0] 读成 1/3 然后崩溃。 */
+    uint64_t tail = (uint64_t)na * 16 + 8 + (uint64_t)envc * 8 + 8
+                  + (uint64_t)argc * 8 + 8;
+    sp -= (16 - (tail & 15)) & 15;
+
+    /* 从高地址往低地址压下 auxv, envp NULL, envp[], argv NULL, argv[], argc */
+    for (int i = na - 1; i >= 0; i--) {
+        sp -= 16;
+        if (task_write_va(task, sp, &aux[i], 16) != 0) return 0;
+    }
+    uint64_t zero = 0;
+    sp -= 8; if (task_write_va(task, sp, &zero, 8) != 0) return 0;       /* envp NULL */
+    for (int i = envc - 1; i >= 0; i--) {
+        sp -= 8; if (task_write_va(task, sp, &env_va[i], 8) != 0) return 0;
+    }
+    sp -= 8; if (task_write_va(task, sp, &zero, 8) != 0) return 0;       /* argv NULL */
+    for (int i = argc - 1; i >= 0; i--) {
+        sp -= 8; if (task_write_va(task, sp, &arg_va[i], 8) != 0) return 0;
+    }
+    uint64_t argc64 = (uint64_t)argc;
+    sp -= 8; if (task_write_va(task, sp, &argc64, 8) != 0) return 0;
+
+    return sp;
+}
+
+/* 默认 x87/SSE 状态: FCW=0x037F, MXCSR=0x1F80, 其余清零 */
+static void task_fpu_reset(WJZKernel_task_t *task) {
+    memset(task->fpu_state, 0, sizeof(task->fpu_state));
+    task->fpu_state[0] = 0x7F;
+    task->fpu_state[1] = 0x03;
+    task->fpu_state[24] = 0x80;
+    task->fpu_state[25] = 0x1F;
+}
+
 /* ═══════════════════════════════════════════════════════════════
  *  创建进程 (替代 fork + exec)
  * ═══════════════════════════════════════════════════════════════ */
 
 WJZKernel_task_t *WJZKernel_task_create(const char *path, char *const argv[],
                              char *const envp[]) {
-    if (g_task_count >= MAX_TASKS) return NULL;
-
-    WJZKernel_task_t *task = &g_tasks[g_task_count++];
+    /* 复用已经回收的槽位：反复开关 GUI 应用不能把 128 个任务槽用光 */
+    WJZKernel_task_t *task = NULL;
+    int appended = 0;
+    for (int i = 1; i < g_task_count; i++) {
+        if (g_tasks[i].state == WJZKERNEL_TASK_DEAD && !g_tasks[i].vmm &&
+            !g_tasks[i].kstack_top) {
+            task = &g_tasks[i];
+            task_unlink(task);
+            break;
+        }
+    }
+    if (!task) {
+        if (g_task_count >= MAX_TASKS) return NULL;
+        task = &g_tasks[g_task_count++];
+        appended = 1;
+    }
     memset(task, 0, sizeof(*task));
 
     task->pid = g_next_pid++;
@@ -493,7 +679,11 @@ WJZKernel_task_t *WJZKernel_task_create(const char *path, char *const argv[],
 
     /* 创建地址空间 */
     task->vmm = WJZKernel_vmm_create();
-    if (!task->vmm) { g_task_count--; return NULL; }
+    if (!task->vmm) {
+        if (appended) g_task_count--;
+        else task->state = WJZKERNEL_TASK_DEAD;
+        return NULL;
+    }
 
     /* 内核栈: 从环 3 进来时的落脚点 (16 页 = 64KB)。
      * 16KB 不够: 用户程序走系统调用时可能深到 libchewing 的栈帧。
@@ -506,52 +696,83 @@ WJZKernel_task_t *WJZKernel_task_create(const char *path, char *const argv[],
         task->kstack_rsp = 0;
     }
 
-    /* 用户栈 (256KB)。以前只分配 1 页却按 2MB 去映射, 后面的 511 个
-     * 页表项都把相邻物理地址当自己的页 —— 一旦用户栈用深一点就踩坏
-     * 别人的内存。现在逐页分配、逐页映射。 */
-    task->stack_base = WJZKERNEL_USER_STACK_TOP;
-    task->stack_size = 256 * 1024;
-    for (uint64_t off = 0; off < task->stack_size; off += WJZKERNEL_PAGE_SIZE) {
-        void *page = WJZKernel_mm_alloc_pages(0);
-        if (!page) break;
-        memset(page, 0, WJZKERNEL_PAGE_SIZE);
-        if (WJZKernel_vmm_map(task->vmm,
-                              task->stack_base - task->stack_size + off,
-                              (uint64_t)(uintptr_t)page,
-                              WJZKERNEL_PAGE_SIZE,
-                              WJZKERNEL_PROT_READ | WJZKERNEL_PROT_WRITE | 0x100) != 0)
-            break;
+    task->fs_base = 0;
+    {
+        WJZKernel_task_t *cur = WJZKernel_task_current();
+        if (cur && cur->cwd[0]) {
+            strncpy(task->cwd, cur->cwd, sizeof(task->cwd) - 1);
+            task->cwd[sizeof(task->cwd) - 1] = '\0';
+        } else {
+            task->cwd[0] = '/';
+            task->cwd[1] = '\0';
+        }
     }
-    task->regs.rsp = task->stack_base;
-    task->user_stack_top = task->stack_base;
+    task_fpu_reset(task);
 
-    /* 分配堆: 必须落在用户空间里。以前写的是 0x400000 —— 那是内核
-     * 4GB 直映射的低端物理地址, 真拿它去 brk 等于把内核内存分给用户。 */
+    /* 默认堆 (加载 ELF 后会被抬到镜像末尾之后) */
     task->heap_base = WJZKERNEL_USER_CODE_BASE + 0x400000;
     task->heap_size = 0;
     task->brk = task->heap_base;
 
-    /* 加载 ELF */
     if (path) {
         if (load_elf(task, path) != 0) {
-            /* 段页、页表、用户栈、内核栈都已经分配出去了, 统一交给 reap 收。
-             * 原来只 free 了 pml4 和 vmm 本身 —— 已映射的段页和两个栈全
-             * 漏着, 反复装载失败能把物理内存吃干净。 */
+            /* 段页、页表、用户栈、内核栈都已经分配出去了, 统一交给 reap 收。 */
             WJZKernel_task_reap(task);
-            g_task_count--;
+            if (appended) g_task_count--;
             return NULL;
         }
         /* 装载成功: 变成一个真能跑起来的环 3 任务 */
         task->is_user = true;
-        task->user_stack_top = task->stack_base;
+
+        /* Linux 程序 (尤其 CPython) 需要大得多的用户栈; 原生小应用保持 256KB */
+        uint64_t stksz = task->is_linux_elf ? (4ULL * 1024 * 1024) : (256ULL * 1024);
+        if (task_alloc_user_stack(task, stksz) != 0) {
+            WJZKernel_task_reap(task);
+            if (appended) g_task_count--;
+            return NULL;
+        }
+
+        uint64_t sp = task->user_stack_top;
+        if (task->is_linux_elf) {
+            char *defargv[2];
+            char *defenv[12];
+            if (!argv) { defargv[0] = (char *)path; defargv[1] = NULL; argv = defargv; }
+            if (!envp) {
+                defenv[0] = "PYTHONHOME=/python";
+                defenv[1] = "PYTHONPATH=/python/lib/python315.zip";
+                defenv[2] = "PYTHONUTF8=1";
+                defenv[3] = "PYTHONIOENCODING=utf-8";
+                defenv[4] = "PYTHON_BASIC_REPL=1";
+                defenv[5] = "PYTHONBASIC_REPL=1";
+                defenv[6] = "PYTHONUNBUFFERED=1";
+                defenv[7] = "PYTHONDONTWRITEBYTECODE=1";
+                defenv[8] = "HOME=/";
+                defenv[9] = "TERM=dumb";
+                defenv[10] = "PATH=/bin:/python/bin";
+                defenv[11] = NULL;
+                envp = defenv;
+            }
+            sp = task_build_startup_stack(task, path, argv, envp);
+            if (!sp) {
+                WJZKernel_task_reap(task);
+                if (appended) g_task_count--;
+                return NULL;
+            }
+        }
+        task->user_stack_top = sp;
         task->regs.rsp    = task->user_stack_top;
         task->regs.cs     = 0x1B;
         task->regs.ss     = 0x23;
         task->regs.rflags = 0x202;
         elf_build_frame(task);
+    } else {
+        /* fork 占位: 给一个普通大小的用户栈, 避免旧逻辑空指针 */
+        if (task_alloc_user_stack(task, 256ULL * 1024) != 0) {
+            WJZKernel_task_reap(task);
+            if (appended) g_task_count--;
+            return NULL;
+        }
     }
-    (void)argv;  /* TODO: 传递参数到用户栈 */
-    (void)envp;  /* TODO: 传递环境变量到用户栈 */
 
     /* 复制父进程的文件描述符 */
     if (g_current) {
@@ -624,6 +845,10 @@ void WJZKernel_task_reap(WJZKernel_task_t *task) {
 
     task->state = WJZKERNEL_TASK_DEAD;
     task->sched_state = WJZKERNEL_TASK_DEAD;
+    /* 已回收的任务不再可查找，也不再挂在父进程的子进程链表里；
+     * 槽位可以在下一次 task_create 时安全复用。 */
+    hash_remove(task);
+    task_unlink(task);
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -693,6 +918,8 @@ WJZKernel_task_t *WJZKernel_task_register_kernel(const char *name) {
     task->sched_state = WJZKERNEL_TASK_RUNNING;
     task->priority = 16;
     task->is_user = false;
+    task->fs_base = 0;
+    task_fpu_reset(task);
     if (name) strncpy(task->name, name, sizeof(task->name) - 1);
 
     void *kstk = WJZKernel_mm_alloc_pages(KSTACK_ORDER);
@@ -763,6 +990,8 @@ retry:
                     /* 页表已在 WJZKernel_task_exit 中释放 */
                 }
                 /* 标记任务槽为可用 */
+                task_unlink(child);
+                hash_remove(child);
                 memset(child, 0, sizeof(WJZKernel_task_t));
                 child->state = WJZKERNEL_TASK_DEAD;
 

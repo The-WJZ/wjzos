@@ -122,9 +122,28 @@ void WJZKernel_timer_sleep_ns(uint64_t ns) {
         return;
     }
 
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(flags) :: "memory");
     uint64_t deadline = WJZKernel_timer_monotonic_ns() + ns;
-    while (WJZKernel_timer_monotonic_ns() < deadline)
-        __asm__ volatile("sti; hlt; cli");
+    if (flags & (1ULL << 9)) {
+        /* 原中断是开的: 用 sti; hlt 等下一拍, 绝不能加 cli 返回,
+         * 否则中断永久关闭 -> g_ticks 不再前进 -> 后续所有网络超时死循环。 */
+        while (WJZKernel_timer_monotonic_ns() < deadline)
+            __asm__ volatile("sti; hlt");
+    } else if (!WJZKernel_in_interrupt()) {
+        /* 系统调用入口会关中断: 用户进程在 HTTP / 网络等待里调用本函数时,
+         * 若也做忙等会因 g_ticks 不前进而死循环，且桌面壳无法获得 CPU。
+         * 这里临时开中断 + hlt，让时钟推进并允许定时器抢占让桌面继续合成；
+         * 退出时恢复调用方的关中断状态。 */
+        while (WJZKernel_timer_monotonic_ns() < deadline)
+            __asm__ volatile("sti; hlt; cli");
+    } else {
+        /* 真在中断上下文里: 不能开中断, 退化有界忙等 */
+        uint64_t spins = ns / 1000 + 1;
+        if (spins > 100000000ULL) spins = 100000000ULL;
+        while (spins-- && WJZKernel_timer_monotonic_ns() < deadline)
+            __asm__ volatile("pause");
+    }
 }
 
 void WJZKernel_timer_sleep_ms(uint64_t ms) {

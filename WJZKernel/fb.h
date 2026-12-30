@@ -35,6 +35,8 @@ WJZKernel_FB *WJZKernel_fb_get(void);
 
 void WJZKernel_fb_putpixel(uint32_t x, uint32_t y, uint32_t rgb);
 uint32_t WJZKernel_fb_getpixel(uint32_t x, uint32_t y);
+/* 每次往帧缓冲画东西都会自增 (每帧截图用来判断画面有没有变) */
+uint32_t WJZKernel_fb_generation(void);
 void WJZKernel_fb_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
 
 /* 1bpp MSB-first 位图, 行跨距 = (gw + 7) / 8 字节 */

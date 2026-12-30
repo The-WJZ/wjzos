@@ -1,0 +1,1252 @@
+/* browser_app.c —— WJZOS 内置浏览器 v3（独立用户态 ring-3 进程，槽位 5）
+ *
+ * v3 相对 v2 的能力：
+ *   - HTTP 状态码透传到用户态（内核 syscall 33）：200/204/3xx/404/500… 与
+ *     网络错误（DNS/连接/TLS 握手失败）在状态栏和页面顶部分开显示。
+ *   - 跳转链路：内核自动跟随 3xx，浏览器同时展示原始跳转码与最终状态。
+ *   - 基础 HTML 语义：h1-h6 换行、ul/li 列表符号、br/hr、粗体/斜体标签保留文本；
+ *     <style>/<script>/<head> 内容不进正文；内联 style="display:none" 隐藏元素；
+ *     <img src alt> 给出文本占位 [图片: alt]（不做真实位图解码）。
+ *   - 既有 v2 能力：URL 输入补全、历史后退/前进、刷新、主页、滚动、链接点击跳转。
+ *
+ * v4 增补（2026-12-29）：
+ *   - 基础 CSS：<style> 规则与内联 style 的 color / font-weight / font-size(px) /
+ *     text-align:center，选择器支持 tag、.class、tag.class、body、*；
+ *   - 排版：h1/h2 大号粗体、h3-h6/strong 加粗、hr 画分隔线、code/pre 等宽色块、
+ *     居中行按宽度居中、状态栏文字截断避免与右侧提示重叠；
+ *   - 图片：<img src alt> 输出独立占位框，抓取 PNG IHDR 显示真实宽高（不解码像素）；
+ *     仍无 JS、无完整 CSS 级联/盒模型/浮动布局、无表单提交。
+ *
+ * 明确不做：无 JS、无完整 CSS 级联/盒模型/布局、无图片像素解码、无表单提交。
+ * 所有绘制通过显示列表交给内核合成服务，应用进程不直接访问 framebuffer。
+ */
+#include "wjz_gui_client.h"
+#include <stdint.h>
+
+extern int snprintf(char *buf, unsigned long n, const char *fmt, ...);
+extern int strlen(const char *s);
+extern int strcmp(const char *a, const char *b);
+extern int strncmp(const char *a, const char *b, unsigned long n);
+extern char *strcpy(char *d, const char *s);
+extern char *strncpy(char *d, const char *s, unsigned long n);
+extern char *strstr(const char *h, const char *n);
+extern char *strchr(const char *s, int c);
+extern void *memcpy(void *d, const void *s, unsigned long n);
+extern void *memset(void *d, int c, unsigned long n);
+extern int wjz_net_ready(void);
+
+#define W 1024
+#define H 768
+#define TOP 46
+#define ADDR_Y 8
+#define ADDR_H 30
+#define PAGE_Y (TOP + 10)
+#define BANNER_Y (PAGE_Y + 8)
+#define BODY_Y (PAGE_Y + 36)
+#define LINE_H 24
+#define MAX_VISIBLE 26
+#define MAX_URL 192
+#define RAW_CAP 32768
+#define TXT_CAP 16384
+#define MAX_LINES 512
+#define MAX_LINKS 20
+#define HIST_CAP 64
+
+/* ?????0x1F ????????? id ????0x1E ?????
+ * 0x1D ????????? id ????0x1C ??????????? */
+#define MK_LINK_START 0x1F
+#define MK_LINK_END   0x1E
+#define MK_IMG        0x1D
+#define MK_HR         0x1C
+
+/* ?? CSS / ?????????????? g_txt ??? */
+#define STY_BOLD   1
+#define STY_BIG    2
+#define STY_CENTER 4
+#define STY_CODE   8
+static unsigned char g_tsty[TXT_CAP];
+static unsigned int  g_tcol[TXT_CAP];
+static unsigned char g_cur_sty;
+static unsigned int  g_cur_col;
+
+static char g_url[MAX_URL];          /* 地址栏当前内容 */
+static int g_url_len;
+static int g_editing = 1;
+static int g_clear_on_type = 1;
+
+static char g_raw[RAW_CAP];
+static char g_txt[TXT_CAP];
+static int g_txt_len;
+static int g_scroll;
+static int g_loading;
+static int g_http_fail;               /* 网络/协议层失败（rc!=0 或无内容） */
+static int g_home;                    /* 内置主页（不联网） */
+static int g_dirty = 1;
+static char g_status_msg[160];
+static void draw(void);
+
+/* 最近一次 HTTP 请求的结果 */
+static int  g_status;                 /* 最终状态码（0 = 无响应） */
+static int  g_redirect;               /* 链路里的 3xx 跳转码（0 = 无跳转） */
+static char g_fail[96];               /* 内核带回的失败原因 */
+static char g_status_label[96];       /* 页面顶部横幅文字 */
+static int  g_is_tls;                 /* 本次 URL 是否 https:// */
+
+static char g_cur_url[MAX_URL];      /* 当前页面 URL */
+static char g_hist[HIST_CAP][MAX_URL];
+static int g_hist_len;
+static int g_hist_cur = -1;
+
+typedef struct { int off; int len; } Line;
+static Line g_lines[MAX_LINES];
+static int g_nlines;
+static int g_line_link[MAX_LINES];   /* 该行命中的链接 id，-1 = 无 */
+static int g_line_lx0[MAX_LINES];
+static int g_line_lx1[MAX_LINES];
+static int g_line_img[MAX_LINES];    /* >=0: ???????????? id */
+static int g_line_hr[MAX_LINES];     /* 1: ???????? */
+static unsigned char g_line_sty[MAX_LINES]; /* ???????? */
+static unsigned int g_line_col[MAX_LINES];  /* ??????0=?? */
+
+/* ?????v4: ?? src/alt?????? PNG IHDR ?????? */
+typedef struct { char src[128]; char alt[48]; int w; int h; } ImgRef;
+static ImgRef g_img[8];
+static int g_nimg;
+static char g_imgtmp[2048];
+
+static char g_link_href[MAX_LINKS][128];
+static int g_nlinks;
+
+/* 主页内置链接（兜底测试入口，不依赖命令行输入 URL） */
+static char g_home_link_href[128];
+static int g_home_link[4];   /* x,y,w,h */
+
+/* ── 小工具 ──────────────────────────────────────────────── */
+static void add_txt(char c) {
+    if (g_txt_len < TXT_CAP - 1) {
+        g_tsty[g_txt_len] = g_cur_sty;
+        g_tcol[g_txt_len] = g_cur_col;
+        g_txt[g_txt_len++] = c;
+    }
+}
+static void add_str(const char *s) { while (s && *s) add_txt(*s++); }
+
+static int ci_equal_n(const char *a, const char *b, int n) {
+    for (int i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static int is_block_tag(const char *tag, int n) {
+    static const char *blocks[] = { "p", "div", "br", "li", "tr", "h1", "h2", "h3",
+        "h4", "h5", "h6", "section", "article", "header", "footer",
+        "ul", "ol", "table", "hr", "title", 0 };
+    for (int i = 0; blocks[i]; i++) {
+        int l = strlen(blocks[i]);
+        if (l == n && strncmp(tag, blocks[i], n) == 0) return 1;
+    }
+    return 0;
+}
+
+static void decode_entity(const char *s, int len, int *used) {
+    *used = 0;
+    if (len >= 4 && strncmp(s, "amp;", 4) == 0) { add_txt('&'); *used = 4; }
+    else if (len >= 3 && strncmp(s, "lt;", 3) == 0) { add_txt('<'); *used = 3; }
+    else if (len >= 3 && strncmp(s, "gt;", 3) == 0) { add_txt('>'); *used = 3; }
+    else if (len >= 5 && strncmp(s, "quot;", 5) == 0) { add_txt('"'); *used = 5; }
+    else if (len >= 5 && strncmp(s, "nbsp;", 5) == 0) { add_txt(' '); *used = 5; }
+    else if (len >= 4 && strncmp(s, "#39;", 4) == 0) { add_txt('\''); *used = 4; }
+}
+
+/* 从标签属性里提取指定属性值：返回 1 并写入 buf */
+static int extract_attr(const char *tag, int tag_len, const char *name,
+                        char *buf, int cap) {
+    buf[0] = 0;
+    const char *p = tag;
+    const char *end = tag + tag_len;
+    int nl = strlen(name);
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+        if (p + nl <= end && ci_equal_n(p, name, nl)) {
+            const char *q = p + nl;
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
+            if (q < end && *q == '=') {
+                q++;
+                while (q < end && (*q == ' ' || *q == '\t')) q++;
+                char qt = 0;
+                if (q < end && (*q == '"' || *q == '\'')) { qt = *q; q++; }
+                int n = 0;
+                while (q < end && n < cap - 1) {
+                    if (qt && *q == qt) break;
+                    if (!qt && (*q == ' ' || *q == '>' || *q == '\t')) break;
+                    buf[n++] = *q++;
+                }
+                buf[n] = 0;
+                return buf[0] != 0;
+            }
+        }
+        p++;
+    }
+    return 0;
+}
+
+/* 兼容 v2 命名：href 提取 */
+static int extract_href(const char *tag, int tag_len, char *href, int cap) {
+    return extract_attr(tag, tag_len, "href", href, cap);
+}
+
+/* 内联 style 里是否声明 display:none */
+static int style_hidden(const char *tag, int tag_len) {
+    char style[160];
+    if (!extract_attr(tag, tag_len, "style", style, sizeof(style))) return 0;
+    const char *p = style;
+    while (*p) {
+        while (*p == ';' || *p == ' ' || *p == '\t') p++;
+        const char *k = p;
+        while (*p && *p != ':' && *p != ';') p++;
+        int kn = (int)(p - k);
+        while (*p == ':' || *p == ' ' || *p == '\t') p++;
+        const char *v = p;
+        while (*v && *v != ';') v++;
+        if (kn == 7 && ci_equal_n(k, "display", 7)) {
+            const char *q = p;
+            while (q < v && (*q == ' ' || *q == '\t')) q++;
+            if (v - q >= 4 && ci_equal_n(q, "none", 4)) return 1;
+        }
+        p = v;
+    }
+    return 0;
+}
+
+/* display:none 元素栈（同名标签成对弹出） */
+static char g_hidden[8][12];
+static int g_nhidden;
+
+static void hidden_open(const char *tag, int tn) {
+    if (g_nhidden >= 8) return;
+    int k = 0;
+    for (; k < tn && k < 11; k++) g_hidden[g_nhidden][k] = tag[k];
+    g_hidden[g_nhidden][k] = 0;
+    g_nhidden++;
+}
+static void hidden_close(const char *tag, int tn) {
+    if (g_nhidden <= 0) return;
+    char *top = g_hidden[g_nhidden - 1];
+    if (strncmp(top, tag, tn) == 0) g_nhidden--;
+}
+
+/* ?? ?? CSS ?????/?/?? style??????????????????????
+ * ??: color / font-weight / font-size(px) / text-align(center) / display:none
+ * ???: tag?.class?tag.class?body?*??????/????? @??? */
+typedef struct { unsigned int color; unsigned char has_col, bold, big, center, code; } Sty;
+#define MAX_CSS 24
+static char g_css_sel[MAX_CSS][24];
+static Sty  g_css_sty[MAX_CSS];
+static int  g_ncss;
+
+static Sty g_stk[16];
+static char g_stk_tag[16][12];
+static int g_nstk;
+static Sty g_cur;
+
+static int hexv(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static unsigned int parse_color(const char *v) {
+    while (*v == ' ' || *v == '\t') v++;
+    if (*v == '#') {
+        int h[6], n = 0;
+        v++;
+        while (n < 6 && hexv(*v) >= 0) { h[n++] = hexv(*v); v++; }
+        if (n == 6) return ((((unsigned)h[0] << 4) | (unsigned)h[1]) << 16) |
+                           ((((unsigned)h[2] << 4) | (unsigned)h[3]) << 8) |
+                           (((unsigned)h[4] << 4) | (unsigned)h[5]);
+        if (n == 3) return ((((unsigned)h[0] << 4) | (unsigned)h[0]) << 16) |
+                           ((((unsigned)h[1] << 4) | (unsigned)h[1]) << 8) |
+                           (((unsigned)h[2] << 4) | (unsigned)h[2]);
+        return 0;
+    }
+    struct { const char *n; unsigned int c; } names[] = {
+        {"black",0x000000},{"white",0xFFFFFF},{"gray",0x808080},{"red",0xDC2626},
+        {"blue",0x2563EB},{"green",0x16A34A},{"orange",0xD97706},{"purple",0x7C3AED},
+        {"#000",0},{"navy",0x1E3A8A},{0,0}
+    };
+    for (int i = 0; names[i].n; i++) {
+        int l = (int)strlen(names[i].n);
+        if (strncmp(v, names[i].n, (unsigned long)l) == 0 && (v[l] == 0 || v[l] == ' ' || v[l] == ';')) return names[i].c;
+    }
+    return 0;
+}
+
+static void apply_decl(const char *d, int len, Sty *st) {
+    int i = 0;
+    while (i < len) {
+        int ks = i;
+        while (i < len && d[i] != ':') i++;
+        if (i >= len) break;
+        int ke = i++;
+        int vs = i;
+        while (i < len && d[i] != ';') i++;
+        int ve = i;
+        if (i < len) i++;
+        while (ks < ke && (d[ks] == ' ' || d[ks] == '\t')) ks++;
+        while (ke > ks && (d[ke - 1] == ' ' || d[ke - 1] == '\t')) ke--;
+        while (vs < ve && (d[vs] == ' ' || d[vs] == '\t')) vs++;
+        while (ve > vs && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
+        int kn = ke - ks, vn = ve - vs;
+        char vbuf[48];
+        if (vn >= (int)sizeof(vbuf)) vn = (int)sizeof(vbuf) - 1;
+        for (int k = 0; k < vn; k++) { char c = d[vs + k]; if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a'); vbuf[k] = c; }
+        vbuf[vn] = 0;
+        if (kn == 5 && ci_equal_n(d + ks, "color", 5)) {
+            unsigned int c = parse_color(d + vs);
+            if (c) { st->color = c; st->has_col = 1; }
+        } else if (kn == 11 && ci_equal_n(d + ks, "font-weight", 11)) {
+            if (strstr(vbuf, "bold") || strstr(vbuf, "700") || strstr(vbuf, "800") || strstr(vbuf, "900")) st->bold = 1;
+            else if (strstr(vbuf, "normal") || strstr(vbuf, "400")) st->bold = 0;
+        } else if (kn == 9 && ci_equal_n(d + ks, "font-size", 9)) {
+            int px = 0; const char *q = vbuf;
+            while (*q >= '0' && *q <= '9') px = px * 10 + (*q++ - '0');
+            if (strstr(vbuf, "px") || strstr(vbuf, "pt") || strstr(vbuf, "em")) {
+                if (px >= 26) st->big = 1;
+                else if (px > 0 && px <= 20) st->big = 0;
+            }
+        } else if (kn == 10 && ci_equal_n(d + ks, "text-align", 10)) {
+            if (strstr(vbuf, "center")) st->center = 1;
+            else if (strstr(vbuf, "left")) st->center = 0;
+        }
+    }
+}
+
+static void parse_css(const char *s, int n) {
+    int i = 0;
+    while (i < n && g_ncss < MAX_CSS) {
+        int ss = i;
+        while (i < n && s[i] != '{' && s[i] != '}') i++;
+        if (i >= n) break;
+        if (s[i] == '}') { i++; continue; }
+        int se = i++;
+        int bs = i;
+        while (i < n && s[i] != '}') i++;
+        int be = i;
+        if (i < n) i++;
+        /* ?????????? */
+        int a = ss;
+        while (a < se) {
+            int b = a;
+            while (b < se && s[b] != ',') b++;
+            int x = a, y = b;
+            while (x < y && (s[x] == ' ' || s[x] == '\t' || s[x] == '\n' || s[x] == '\r')) x++;
+            while (y > x && (s[y - 1] == ' ' || s[y - 1] == '\t' || s[y - 1] == '\n' || s[y - 1] == '\r')) y--;
+            int sl = y - x;
+            if (sl > 0 && sl < 24 && g_ncss < MAX_CSS) {
+                int ok = 1;
+                for (int k = 0; k < sl; k++) {
+                    char c = s[x + k];
+                    if (c == '>' || c == '+' || c == '~' || c == '[' || c == ':' || c == '@') ok = 0;
+                }
+                if (ok) {
+                    for (int k = 0; k < sl; k++) { char c = s[x + k]; if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a'); g_css_sel[g_ncss][k] = c; }
+                    g_css_sel[g_ncss][sl] = 0;
+                    Sty st; memset(&st, 0, sizeof(st));
+                    apply_decl(s + bs, be - bs, &st);
+                    g_css_sty[g_ncss++] = st;
+                }
+            }
+            a = b + 1;
+        }
+    }
+}
+
+/* ??? HTML ?? <style> ???????? @media/@font-face? */
+static void scan_css(const char *h, int n) {
+    g_ncss = 0;
+    int i = 0;
+    while (i + 6 < n) {
+        if (h[i] == '<' && (h[i + 1] == 's' || h[i + 1] == 'S') &&
+            ci_equal_n(h + i + 1, "style", 5)) {
+            int j = i + 6;
+            while (j < n && h[j] != '>') j++;
+            if (j >= n) break;
+            int cs = j + 1;
+            int k = cs;
+            while (k + 7 < n) {
+                if (h[k] == '<' && h[k + 1] == '/' && (h[k + 2] == 's' || h[k + 2] == 'S') &&
+                    ci_equal_n(h + k + 2, "style", 5)) break;
+                k++;
+            }
+            parse_css(h + cs, k - cs);
+            i = k + 7;
+            continue;
+        }
+        i++;
+    }
+}
+
+static int css_selector_match(const char *sel, const char *tag, const char *cls) {
+    if (sel[0] == '*') return 1;
+    if (sel[0] == '.') return cls[0] && strstr(cls, sel + 1) != 0;
+    const char *dot = strchr(sel, '.');
+    if (dot) {
+        int tl = (int)(dot - sel);
+        if ((int)strlen(tag) != tl || strncmp(sel, tag, (unsigned long)tl) != 0) return 0;
+        return cls[0] && strstr(cls, dot + 1) != 0;
+    }
+    return strcmp(sel, tag) == 0;
+}
+
+static void sty_compute(const char *tag, const char *attr_src, int attr_len, Sty *out) {
+    Sty st = g_cur;
+    /* ?????? */
+    if (strcmp(tag, "h1") == 0 || strcmp(tag, "h2") == 0) { st.bold = 1; st.big = 1; }
+    else if (strcmp(tag, "h3") == 0 || strcmp(tag, "h4") == 0 || strcmp(tag, "h5") == 0 || strcmp(tag, "h6") == 0) st.bold = 1;
+    else if (strcmp(tag, "strong") == 0 || strcmp(tag, "b") == 0) st.bold = 1;
+    else if (strcmp(tag, "center") == 0) st.center = 1;
+    else if (strcmp(tag, "code") == 0 || strcmp(tag, "pre") == 0 || strcmp(tag, "kbd") == 0) st.code = 1;
+    char cls[64]; cls[0] = 0;
+    if (attr_src) extract_attr(attr_src, attr_len, "class", cls, sizeof(cls));
+    for (int i = 0; i < g_ncss; i++) {
+        if (css_selector_match(g_css_sel[i], tag, cls)) {
+            Sty r = g_css_sty[i];
+            if (r.has_col) { st.color = r.color; st.has_col = 1; }
+            if (r.bold) st.bold = 1;
+            if (r.big) st.big = 1;
+            if (r.center) st.center = 1;
+            if (r.code) st.code = 1;
+        }
+    }
+    char inline_st[200];
+    if (attr_src && extract_attr(attr_src, attr_len, "style", inline_st, sizeof(inline_st)))
+        apply_decl(inline_st, (int)strlen(inline_st), &st);
+    *out = st;
+}
+
+static void sty_push(const char *tag, int tn, const char *attr_src, int attr_len) {
+    Sty st;
+    sty_compute(tag, attr_src, attr_len, &st);
+    if (g_nstk < 16) {
+        int k = 0;
+        for (; k < tn && k < 11; k++) g_stk_tag[g_nstk][k] = tag[k];
+        g_stk_tag[g_nstk][k] = 0;
+        g_stk[g_nstk++] = st;
+    }
+    g_cur = st;
+}
+static void sty_pop(const char *tag) {
+    if (g_nstk <= 0) return;
+    if (strcmp(g_stk_tag[g_nstk - 1], tag) == 0) {
+        g_nstk--;
+    } else {
+        int f = -1;
+        for (int i = g_nstk - 1; i >= 0; i--) if (strcmp(g_stk_tag[i], tag) == 0) { f = i; break; }
+        if (f < 0) return;
+        g_nstk = f;
+    }
+    g_cur = g_nstk > 0 ? g_stk[g_nstk - 1] : (Sty){0};
+}
+static int sty_tag_tracked(const char *tag) {
+    static const char *t[] = { "p","div","h1","h2","h3","h4","h5","h6","center","strong","b",
+        "em","i","span","code","pre","kbd","a","li","td","th","blockquote","section","article",
+        "header","footer","body","html","ul","ol","table",0 };
+    for (int i = 0; t[i]; i++) if (strcmp(tag, t[i]) == 0) return 1;
+    return 0;
+}
+static void sty_sync(void) {
+    g_cur_sty = (unsigned char)((g_cur.bold ? STY_BOLD : 0) | (g_cur.big ? STY_BIG : 0) |
+                                (g_cur.center ? STY_CENTER : 0) | (g_cur.code ? STY_CODE : 0));
+    g_cur_col = g_cur.has_col ? g_cur.color : 0;
+}
+
+/* 链接 id 编码：0..9 → '0'..'9'，10..19 → 'A'..'J' */
+static char link_id_char(int id) {
+    return id < 10 ? (char)('0' + id) : (char)('A' + id - 10);
+}
+static int link_id_from_char(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'J') return c - 'A' + 10;
+    return -1;
+}
+
+/* 把 HTML 转成纯文本；<a href> 链接登记并在文本里插入标记 */
+static void html_to_text(const char *h, int n) {
+    g_txt_len = 0;
+    g_nimg = 0;
+    g_nstk = 0;
+    memset(&g_cur, 0, sizeof(g_cur));
+    g_cur_sty = 0; g_cur_col = 0;
+    scan_css(h, n);
+    int skip = 0;          /* 1 = script, 2 = style, 3 = head */
+    int last_space = 1;
+    int i = 0;
+    while (i < n) {
+        char c = h[i];
+        if (c == '<') {
+            if (i + 4 <= n && strncmp(h + i, "<!--", 4) == 0) {
+                const char *e = strstr(h + i + 4, "-->");
+                if (!e) break;
+                i = (int)(e - h) + 3;
+                continue;
+            }
+            int j = i + 1;
+            int close = 0;
+            if (j < n && h[j] == '/') { close = 1; j++; }
+            int ts = j;
+            while (j < n && ((h[j] >= 'a' && h[j] <= 'z') || (h[j] >= 'A' && h[j] <= 'Z') ||
+                             (h[j] >= '0' && h[j] <= '9') || h[j] == '-')) j++;
+            int tn = j - ts;
+            char tag[12];
+            if (tn > 10) tn = 10;
+            for (int k = 0; k < tn; k++) {
+                char ch = h[ts + k];
+                if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+                tag[k] = ch;
+            }
+            tag[tn] = 0;
+            int selfclose = 0;
+            while (j < n && h[j] != '>') {
+                if (h[j] == '/' && j + 1 < n && h[j + 1] == '>') selfclose = 1;
+                j++;
+            }
+            int tag_len = j - ts;
+            i = (j < n) ? j + 1 : n;
+
+            if (strcmp(tag, "script") == 0 && !close && !selfclose) { skip = 1; continue; }
+            if (strcmp(tag, "style") == 0 && !close && !selfclose) { skip = 2; continue; }
+            if (strcmp(tag, "head") == 0 && !close && !selfclose)   { skip = 3; continue; }
+            if (skip) {
+                if ((skip == 1 && strcmp(tag, "script") == 0 && close) ||
+                    (skip == 2 && strcmp(tag, "style") == 0 && close) ||
+                    (skip == 3 && strcmp(tag, "head") == 0 && close)) skip = 0;
+                continue;
+            }
+
+            /* 隐藏栈：关闭标签先出栈；隐藏期间标签与文本都丢弃 */
+            if (close) hidden_close(tag, tn);
+            if (g_nhidden > 0) continue;
+
+            /* ??????????/????????????????? */
+            if (!close && !selfclose && sty_tag_tracked(tag))
+                sty_push(tag, tn, h + ts, tag_len);
+            else if (close && sty_tag_tracked(tag))
+                sty_pop(tag);
+            sty_sync();
+
+            if (strcmp(tag, "a") == 0 && !close) {
+                /* 打开链接标签：登记 href，插入开始标记 */
+                char href[128];
+                if (extract_href(h + ts, tag_len, href, sizeof(href)) && g_nlinks < MAX_LINKS) {
+                    strncpy(g_link_href[g_nlinks], href, 127);
+                    g_link_href[g_nlinks][127] = 0;
+                    add_txt(MK_LINK_START);
+                    add_txt(link_id_char(g_nlinks));
+                    g_nlinks++;
+                }
+                continue;
+            }
+            if (strcmp(tag, "a") == 0 && close) {
+                add_txt(MK_LINK_END);
+                continue;
+            }
+
+            /* ????? src/alt??????????????? PNG ?????? */
+            if (strcmp(tag, "img") == 0 && !close) {
+                char src[128], alt[48];
+                src[0] = alt[0] = 0;
+                extract_attr(h + ts, tag_len, "src", src, sizeof(src));
+                extract_attr(h + ts, tag_len, "alt", alt, sizeof(alt));
+                if (g_nimg < 8) {
+                    strncpy(g_img[g_nimg].src, src, sizeof(g_img[0].src) - 1);
+                    g_img[g_nimg].src[sizeof(g_img[0].src) - 1] = 0;
+                    strncpy(g_img[g_nimg].alt, alt, sizeof(g_img[0].alt) - 1);
+                    g_img[g_nimg].alt[sizeof(g_img[0].alt) - 1] = 0;
+                    g_img[g_nimg].w = 0; g_img[g_nimg].h = 0;
+                    if (g_txt_len > 0 && g_txt[g_txt_len - 1] != '\n') add_txt('\n');
+                    add_txt(MK_IMG);
+                    add_txt(link_id_char(g_nimg));
+                    add_txt('\n');
+                    g_nimg++;
+                    last_space = 1;
+                }
+                continue;
+            }
+
+            /* 内联 display:none：压栈隐藏整段 */
+            if (!close && !selfclose && style_hidden(h + ts, tag_len)) {
+                hidden_open(tag, tn);
+                continue;
+            }
+
+            if (strcmp(tag, "br") == 0) {
+                if (g_txt_len > 0 && g_txt[g_txt_len - 1] != '\n') add_txt('\n');
+                last_space = 1;
+                continue;
+            }
+            if (strcmp(tag, "hr") == 0) {
+                if (g_txt_len > 0 && g_txt[g_txt_len - 1] != '\n') add_txt('\n');
+                add_txt(MK_HR);
+                add_txt('\n');
+                last_space = 1;
+                continue;
+            }
+            if (is_block_tag(tag, tn)) {
+                if (g_txt_len > 0 && g_txt[g_txt_len - 1] != '\n') add_txt('\n');
+                if (strcmp(tag, "li") == 0 && !close) { add_txt('-'); add_txt(' '); }
+                last_space = 1;
+            } else if (strcmp(tag, "td") == 0 || strcmp(tag, "th") == 0) {
+                if (g_txt_len > 0 && g_txt[g_txt_len - 1] != '\n') add_txt(' ');
+                last_space = 1;
+            }
+            /* b/strong/i/em/u 等内联标签：只保留文本，不加标记 */
+            continue;
+        }
+        if (skip || g_nhidden > 0) { i++; continue; }
+        if (c == '&') {
+            int used = 0;
+            decode_entity(h + i + 1, n - i - 1, &used);
+            if (used) { i += 1 + used; last_space = 0; continue; }
+        }
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!last_space) { add_txt(' '); last_space = 1; }
+            i++;
+            continue;
+        }
+        add_txt(c);
+        last_space = 0;
+        i++;
+    }
+
+    /* ???????????????? */
+    int w = 0, nl = 0;
+    for (int r = 0; r < g_txt_len; r++) {
+        char ch = g_txt[r];
+        if (ch == '\n') {
+            while (w > 0 && g_txt[w - 1] == ' ') w--;
+            if (nl >= 2) continue;
+            nl++;
+        } else if (ch != ' ') nl = 0;
+        g_txt[w] = ch;
+        g_tsty[w] = g_tsty[r];
+        g_tcol[w] = g_tcol[r];
+        w++;
+    }
+    while (w > 0 && (g_txt[w - 1] == '\n' || g_txt[w - 1] == ' ')) w--;
+    g_txt_len = w;
+    g_txt[g_txt_len] = 0;
+}
+
+static int cp_width(const char *s, int *adv) {
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) { *adv = 1; return (c == '\t') ? 32 : 8; }
+    if ((c & 0xE0) == 0xC0) { *adv = 2; return 8; }
+    if ((c & 0xF0) == 0xE0) { *adv = 3; return 16; }
+    *adv = 4; return 16;
+}
+
+/* 相对/绝对地址合并：base 为当前页 URL，href 为链接 */
+static void url_join(const char *base, const char *href, char *out, int cap) {
+    out[0] = 0;
+    if (!href || !href[0]) { strncpy(out, base, cap - 1); out[cap - 1] = 0; return; }
+    if (strstr(href, "http://") == href || strstr(href, "https://") == href) {
+        strncpy(out, href, cap - 1); out[cap - 1] = 0; return;
+    }
+    if (href[0] == '/' && href[1] == '/') {
+        const char *sch = strstr(base, "https://") == base ? "https:" : "http:";
+        snprintf(out, cap, "%s:%s", sch, href); return;
+    }
+    char sch[8], host[128], dir[256];
+    sch[0] = host[0] = dir[0] = 0;
+    const char *bs = base;
+    const char *p = strstr(base, "://");
+    if (p) {
+        int sl = (int)(p - base);
+        if (sl < (int)sizeof(sch)) { strncpy(sch, base, sl); sch[sl] = 0; }
+        bs = p + 3;
+    }
+    const char *slash = strchr(bs, '/');
+    if (slash) {
+        int hl = (int)(slash - bs);
+        if (hl < (int)sizeof(host)) { strncpy(host, bs, hl); host[hl] = 0; }
+        const char *last = slash;
+        const char *q = slash + 1;
+        while ((q = strchr(q, '/')) != 0) { last = q; q++; }
+        int dl = (int)(last - slash);
+        if (dl < (int)sizeof(dir)) { strncpy(dir, slash, dl); dir[dl] = 0; }
+    } else {
+        strncpy(host, bs, sizeof(host) - 1); host[sizeof(host) - 1] = 0;
+    }
+    if (href[0] == '/') {
+        snprintf(out, cap, "%s://%s%s", sch[0] ? sch : "http", host, href);
+    } else {
+        snprintf(out, cap, "%s://%s%s/%s", sch[0] ? sch : "http", host, dir, href);
+    }
+}
+
+/* 把地址补全为完整 URL */
+static void normalize_url(const char *in, char *out, int cap) {
+    if (strstr(in, "://") == 0) snprintf(out, cap, "http://%s", in);
+    else strncpy(out, in, cap - 1);
+    out[cap - 1] = 0;
+}
+
+static void reflow(int width) {
+    g_nlines = 0;
+    for (int k = 0; k < MAX_LINES; k++) {
+        g_line_link[k] = -1; g_line_lx0[k] = 0; g_line_lx1[k] = 0;
+        g_line_img[k] = -1; g_line_hr[k] = 0; g_line_sty[k] = 0; g_line_col[k] = 0;
+    }
+    int i = 0;
+    int cur_link = -1;
+    while (i < g_txt_len && g_nlines < MAX_LINES) {
+        /* ????????? */
+        if (g_txt[i] == MK_IMG && i + 1 < g_txt_len) {
+            int id = link_id_from_char(g_txt[i + 1]);
+            if (id < 0 || id >= g_nimg) id = -1;
+            g_lines[g_nlines].off = i + 2;
+            g_lines[g_nlines].len = 0;
+            g_line_img[g_nlines] = id;
+            g_nlines++;
+            i += 2;
+            while (i < g_txt_len && g_txt[i] != '\n') i++;
+            if (i < g_txt_len) i++;
+            continue;
+        }
+        /* ????? */
+        if (g_txt[i] == MK_HR) {
+            g_lines[g_nlines].off = i + 1;
+            g_lines[g_nlines].len = 0;
+            g_line_hr[g_nlines] = 1;
+            g_nlines++;
+            i++;
+            if (i < g_txt_len && g_txt[i] == '\n') i++;
+            continue;
+        }
+        int start = i, x = 0;
+        int link_x0 = -1, link_x1 = -1;
+        unsigned char lsty = 0;
+        unsigned int lcol = 0;
+        int have_col = 0;
+        while (i < g_txt_len && g_txt[i] != '\n') {
+            if (g_txt[i] == MK_LINK_START) {
+                int id = link_id_from_char(g_txt[i + 1]);
+                cur_link = id;
+                i += 2;
+                continue;
+            }
+            if (g_txt[i] == MK_LINK_END) { cur_link = -1; i++; continue; }
+            if (g_txt[i] == MK_IMG || g_txt[i] == MK_HR) break;
+            int adv = 1, w = cp_width(g_txt + i, &adv);
+            if (x + w > width && i > start) break;
+            if (cur_link >= 0) {
+                if (link_x0 < 0) link_x0 = x;
+                link_x1 = x + w;
+            }
+            lsty |= g_tsty[i];
+            if (!have_col && g_tcol[i]) { lcol = g_tcol[i]; have_col = 1; }
+            i += adv;
+            if (i > g_txt_len) i = g_txt_len;
+            x += w;
+            if (cur_link >= 0) g_line_link[g_nlines] = cur_link;
+        }
+        int len = i - start;
+        while (len > 0 && (g_txt[start] == MK_LINK_START || g_txt[start] == MK_LINK_END)) { start++; len--; }
+        while (len > 0 && g_txt[start + len - 1] == ' ') len--;
+        g_lines[g_nlines].off = start;
+        g_lines[g_nlines].len = len;
+        g_line_lx0[g_nlines] = link_x0;
+        g_line_lx1[g_nlines] = link_x1;
+        g_line_sty[g_nlines] = len > 0 ? lsty : 0;
+        g_line_col[g_nlines] = have_col ? lcol : 0;
+        g_nlines++;
+        if (i < g_txt_len && g_txt[i] == '\n') i++;
+        else if (i == start && i < g_txt_len) i += 1;
+    }
+    if (g_scroll > g_nlines - 1) g_scroll = g_nlines - 1;
+    if (g_scroll < 0) g_scroll = 0;
+}
+
+/* ??????????? PNG IHDR ????????????? */
+static void fetch_img_dims(void) {
+    for (int k = 0; k < g_nimg && k < 4; k++) {
+        if (g_img[k].w > 0) continue;
+        if (strncmp(g_img[k].src, "https://", 8) == 0) continue; /* ???? http */
+        char u[200];
+        url_join(g_cur_url, g_img[k].src, u, sizeof(u));
+        if (strncmp(u, "http://", 7) != 0) continue;
+        int n = 0;
+        int rc = wjz_user_http_get(u, g_imgtmp, (int)sizeof(g_imgtmp) - 1, &n, 3500);
+        if (rc != 0 || n < 24) continue;
+        const unsigned char *b = (const unsigned char *)g_imgtmp;
+        if (b[0] != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G') continue;
+        if (b[12] != 'I' || b[13] != 'H' || b[14] != 'D' || b[15] != 'R') continue;
+        g_img[k].w = ((int)b[16] << 24) | ((int)b[17] << 16) | ((int)b[18] << 8) | b[19];
+        g_img[k].h = ((int)b[20] << 24) | ((int)b[21] << 16) | ((int)b[22] << 8) | b[23];
+    }
+}
+
+/* 状态码 → 横幅文案与颜色 */
+static void fill_status_label(void) {
+    g_status_label[0] = 0;
+    if (g_http_fail) return;
+    char buf[80];
+    switch (g_status) {
+        case 200: snprintf(buf, sizeof(buf), "200 OK"); break;
+        case 204: snprintf(buf, sizeof(buf), "204 No Content"); break;
+        case 301: case 302: case 303: case 307: case 308:
+            snprintf(buf, sizeof(buf), "%d 跳转", g_status); break;
+        case 400: snprintf(buf, sizeof(buf), "400 Bad Request"); break;
+        case 403: snprintf(buf, sizeof(buf), "403 Forbidden"); break;
+        case 404: snprintf(buf, sizeof(buf), "404 Not Found"); break;
+        case 500: snprintf(buf, sizeof(buf), "500 Internal Server Error"); break;
+        case 502: snprintf(buf, sizeof(buf), "502 Bad Gateway"); break;
+        case 503: snprintf(buf, sizeof(buf), "503 Service Unavailable"); break;
+        default:
+            if (g_status <= 0) snprintf(buf, sizeof(buf), "无响应");
+            else if (g_status >= 400) snprintf(buf, sizeof(buf), "%d 服务器错误", g_status);
+            else snprintf(buf, sizeof(buf), "%d", g_status);
+            break;
+    }
+    if (g_redirect > 0)
+        snprintf(g_status_label, sizeof(g_status_label), "HTTP %d 跳转（已跟随）→ HTTP %s",
+                 g_redirect, buf);
+    else
+        snprintf(g_status_label, sizeof(g_status_label), "HTTP %s", buf);
+    if (g_is_tls)
+        snprintf(g_status_label + strlen(g_status_label),
+                 sizeof(g_status_label) - strlen(g_status_label),
+                 "  ·  HTTPS: TLS1.2 极简套件，不校验证书");
+}
+
+static unsigned status_color(void) {
+    if (g_http_fail) return 0xDC2626u;
+    if (g_status >= 500) return 0xDC2626u;
+    if (g_status >= 400) return 0xDC2626u;
+    if (g_status >= 300) return 0xD97706u;
+    return 0x16A34Au;
+}
+
+static void show_error(const char *msg) {
+    g_http_fail = 1;
+    g_home = 0;
+    g_nlines = 0;
+    snprintf(g_status_msg, sizeof(g_status_msg), "%s", msg);
+    g_dirty = 1;
+}
+
+static void load_url(const char *url) {
+    char full[MAX_URL];
+    snprintf(full, sizeof(full), "%s", url);
+    g_cur_url[0] = 0;
+    g_loading = 1;
+    g_http_fail = 0;
+    g_home = 0;
+    g_scroll = 0;
+    g_nlines = 0;
+    g_nlinks = 0;
+    g_editing = 0;
+    g_is_tls = strncmp(full, "https://", 8) == 0;
+    g_status = 0; g_redirect = 0; g_fail[0] = 0;
+    snprintf(g_status_msg, sizeof(g_status_msg), "正在加载 %s", full);
+    g_dirty = 1;
+    draw();
+    g_dirty = 0;
+    wjz_gui_client_flush();
+
+    int out_len = 0;
+    int rc = wjz_user_http_get(full, g_raw, RAW_CAP - 1, &out_len, 6000);
+    g_loading = 0;
+    g_status = wjz_http_last_info(g_fail, sizeof(g_fail), &g_redirect);
+
+    /* 204 ??????????rc==0 ????? 204 ?????? */
+    if (rc != 0 || (out_len <= 0 && g_status != 204)) {
+        if (!wjz_net_ready()) show_error("网卡未就绪：网络不可用");
+        else if (g_fail[0]) show_error(g_fail);
+        else if (g_is_tls) show_error("HTTPS 连接失败（TLS 握手或协商未通过）");
+        else show_error("域名解析 / 连接失败（DNS 或超时）");
+        fill_status_label();
+        return;
+    }
+    if (out_len > RAW_CAP - 1) out_len = RAW_CAP - 1;
+    g_raw[out_len] = 0;
+    strncpy(g_cur_url, full, MAX_URL - 1);
+    g_cur_url[MAX_URL - 1] = 0;
+    html_to_text(g_raw, out_len);
+    reflow(W - 64);
+    fetch_img_dims();
+    fill_status_label();
+    if (g_status == 204 && out_len <= 0)
+        snprintf(g_status_msg, sizeof(g_status_msg), "%s · 服务器未返回正文（204）", g_status_label);
+    else
+        snprintf(g_status_msg, sizeof(g_status_msg), "%s · 已加载 %d 字节 · %d 行 · 链接 %d 个",
+                 g_status_label, out_len, g_nlines, g_nlinks);
+    g_dirty = 1;
+}
+
+static void navigate(const char *url, int push) {
+    char full[MAX_URL];
+    normalize_url(url, full, sizeof(full));
+    if (!full[0]) return;
+    if (push) {
+        g_hist_len = g_hist_cur + 1;
+        if (g_hist_len < HIST_CAP) {
+            strncpy(g_hist[g_hist_len], full, MAX_URL - 1);
+            g_hist[g_hist_len][MAX_URL - 1] = 0;
+            g_hist_len++;
+        }
+        g_hist_cur = g_hist_len - 1;
+    }
+    load_url(full);
+}
+
+static void go_home(void) {
+    g_home = 1;
+    g_http_fail = 0;
+    g_loading = 0;
+    g_nlines = 0;
+    g_nlinks = 0;
+    g_scroll = 0;
+    g_cur_url[0] = 0;
+    g_editing = 0;
+    g_status = 0; g_redirect = 0; g_fail[0] = 0; g_status_label[0] = 0;
+    strncpy(g_home_link_href, "http://10.0.2.2:8000/", sizeof(g_home_link_href) - 1);
+    g_home_link_href[sizeof(g_home_link_href) - 1] = 0;
+    g_home_link[0] = g_home_link[1] = g_home_link[2] = g_home_link[3] = 0;
+    snprintf(g_status_msg, sizeof(g_status_msg), "主页");
+    g_dirty = 1;
+}
+
+/* ── 绘制 ────────────────────────────────────────────────── */
+static void draw_toolbar(void) {
+    wjz_ui_fill(0, 0, W, TOP, 0xFFFFFFu);
+    wjz_ui_fill(0, TOP - 1, W, 1, 0xD6DCE6u);
+    wjz_ui_text(16, 14, "浏览器", 1, 0x111827u, 0xFFFFFFu);
+
+    struct { int x; const char *label; } btns[] = {
+        { 76, "←" }, { 120, "→" }, { 164, "R" }, { 208, "H" },
+    };
+    for (int i = 0; i < 4; i++) {
+        wjz_ui_rrect_fill(btns[i].x, ADDR_Y, 38, ADDR_H, 9, 0xEEF2F9u);
+        int tw = wjz_ui_text_w(btns[i].label, 1);
+        wjz_ui_text(btns[i].x + (38 - tw) / 2, ADDR_Y + 10, btns[i].label, 1, 0x334155u, 0xEEF2F9u);
+    }
+
+    wjz_ui_rrect_fill(256, ADDR_Y, W - 256 - 76, ADDR_H, 9, g_editing ? 0x4F7CF7u : 0xD7DEEAu);
+    wjz_ui_rrect_fill(258, ADDR_Y + 2, W - 260 - 76, ADDR_H - 4, 7, 0xFFFFFFu);
+    if (g_url_len > 0) {
+        char shown[MAX_URL];
+        snprintf(shown, sizeof(shown), "%s", g_url);
+        wjz_ui_text(274, ADDR_Y + 11, shown, 1, 0x1E293Bu, 0xFFFFFFu);
+        if (g_editing) {
+            int tw = wjz_ui_text_w(g_url, 1);
+            wjz_ui_fill(274 + (tw > 0 ? tw + 2 : 0), ADDR_Y + 9, 2, 18, 0x1E293Bu);
+        }
+    } else if (g_editing) {
+        wjz_ui_text(274, ADDR_Y + 11, "输入网址，例如 example.com 后按 Enter", 1, 0x94A3B8u, 0xFFFFFFu);
+        wjz_ui_fill(274, ADDR_Y + 9, 2, 18, 0x1E293Bu);
+    } else {
+        wjz_ui_text(274, ADDR_Y + 11, g_cur_url[0] ? g_cur_url : "about:home", 1, 0x1E293Bu, 0xFFFFFFu);
+    }
+
+    wjz_ui_text_tr(986, 10, "X", 2, 0x64748Bu);
+}
+
+static void draw_page(void) {
+    wjz_ui_fill(0, PAGE_Y, W, H - PAGE_Y - 32, 0xFFFFFFu);
+    if (g_home) {
+        const char *h1 = "WJZOS 浏览器主页";
+        const char *h2 = "在地址栏输入网址后按 Enter 打开网页";
+        const char *h3 = "← 后退   → 前进   R 刷新   页面内蓝色链接可点击跳转";
+        int tw = wjz_ui_text_w(h1, 2);
+        wjz_ui_text((W - tw) / 2, 260, h1, 2, 0x334155u, 0xFFFFFFu);
+        tw = wjz_ui_text_w(h2, 1);
+        wjz_ui_text((W - tw) / 2, 316, h2, 1, 0x94A3B8u, 0xFFFFFFu);
+        tw = wjz_ui_text_w(h3, 1);
+        wjz_ui_text((W - tw) / 2, 356, h3, 1, 0x64748Bu, 0xFFFFFFu);
+        const char *lk = "打开本地测试页：10.0.2.2:8000/";
+        int lw = wjz_ui_text_w(lk, 1);
+        int lx = (W - lw) / 2, ly = 404;
+        wjz_ui_text(lx, ly, lk, 1, 0x2563EBu, 0xFFFFFFu);
+        g_home_link[0] = lx - 4; g_home_link[1] = ly - 4;
+        g_home_link[2] = lw + 8; g_home_link[3] = 24;
+        return;
+    }
+    if (g_loading) {
+        const char *s = "正在加载…";
+        int tw = wjz_ui_text_w(s, 2);
+        wjz_ui_text((W - tw) / 2, 300, s, 2, 0x475569u, 0xFFFFFFu);
+        return;
+    }
+    if (g_http_fail) {
+        const char *s = "网页打不开";
+        int tw = wjz_ui_text_w(s, 2);
+        wjz_ui_text((W - tw) / 2, 280, s, 2, 0xDC2626u, 0xFFFFFFu);
+        tw = wjz_ui_text_w(g_status_msg, 1);
+        wjz_ui_text((W - tw) / 2, 334, g_status_msg, 1, 0x64748Bu, 0xFFFFFFu);
+        return;
+    }
+
+    /* 状态横幅：区分 2xx/3xx/4xx/5xx 与网络错误 */
+    if (g_status_label[0]) {
+        wjz_ui_text(32, BANNER_Y, g_status_label, 1, status_color(), 0xFFFFFFu);
+    }
+
+    if (g_nlines == 0) {
+        const char *h1 = (g_status == 204) ? "HTTP 204：服务器没有返回正文"
+                                            : "输入网址后按 Enter 打开网页";
+        int tw = wjz_ui_text_w(h1, 2);
+        wjz_ui_text((W - tw) / 2, 300, h1, 2, 0x334155u, 0xFFFFFFu);
+        return;
+    }
+
+    char linebuf[512];
+    int y = BODY_Y;
+    for (int r = 0; r < MAX_VISIBLE; r++) {
+        int li = g_scroll + r;
+        if (li >= g_nlines) break;
+        /* ?????: ? PNG ???? 2? ????????? 200?72 */
+        if (g_line_img[li] >= 0) {
+            ImgRef *im = g_line_img[li] < g_nimg ? &g_img[g_line_img[li]] : 0;
+            int bw = 200, bh = 72;
+            if (im && im->w > 0) {
+                bw = im->w * 2; if (bw > 360) bw = 360; if (bw < 80) bw = 80;
+                bh = im->h * 2; if (bh > 160) bh = 160; if (bh < 48) bh = 48;
+            }
+            if (y + bh > H - 48) break;
+            wjz_ui_rrect_fill(32, y, bw, bh, 8, 0xF1F5F9u);
+            wjz_ui_fill(32, y, bw, 1, 0xCBD5E1u);
+            wjz_ui_fill(32, y + bh - 1, bw, 1, 0xCBD5E1u);
+            wjz_ui_fill(32, y, 1, bh, 0xCBD5E1u);
+            wjz_ui_fill(32 + bw - 1, y, 1, bh, 0xCBD5E1u);
+            char lab[96];
+            if (im && im->w > 0)
+                snprintf(lab, sizeof(lab), "图片 %d×%d%s%s", im->w, im->h, im->alt[0] ? "：" : "", im->alt);
+            else
+                snprintf(lab, sizeof(lab), "图片%s%s", (im && im->alt[0]) ? "：" : "", im ? im->alt : "");
+            int lw = wjz_ui_text_w(lab, 1);
+            int lx = 32 + (bw - lw) / 2;
+            if (lx < 40) lx = 40;
+            wjz_ui_text(lx, y + bh / 2 - 8, lab, 1, 0x64748Bu, 0xF1F5F9u);
+            y += bh + 12;
+            continue;
+        }
+        /* ????? */
+        if (g_line_hr[li]) {
+            wjz_ui_fill(32, y + 10, W - 78, 1, 0xCBD5E1u);
+            y += 18;
+            continue;
+        }
+        int len = g_lines[li].len;
+        int bi = 0;
+        int skip_id = 0;
+        for (int k = 0; k < len && bi < (int)sizeof(linebuf) - 1; k++) {
+            char ch = g_txt[g_lines[li].off + k];
+            if (ch == MK_LINK_START) { skip_id = 1; continue; }
+            if (skip_id) { skip_id = 0; continue; }
+            if (ch == MK_LINK_END) continue;
+            if (ch == MK_IMG || ch == MK_HR) continue;
+            linebuf[bi++] = ch;
+        }
+        linebuf[bi] = 0;
+        unsigned char st = g_line_sty[li];
+        int scale = (st & STY_BIG) ? 2 : 1;
+        unsigned fg;
+        if (g_line_link[li] >= 0) fg = 0x2563EBu;
+        else if (g_line_col[li]) fg = g_line_col[li];
+        else if (st & STY_CODE) fg = 0x0F766Eu;
+        else if (st & STY_BOLD) fg = 0x0B1220u;
+        else fg = 0x1E293Bu;
+        if (st & STY_CODE) wjz_ui_fill(24, y - 1, W - 72, LINE_H, 0xF8FAFCu);
+        int tx = 32;
+        if (st & STY_CENTER) {
+            int tw = wjz_ui_text_w(linebuf, scale);
+            tx = (W - tw) / 2;
+            if (tx < 16) tx = 16;
+        }
+        if (y + LINE_H > H - 40) break;
+        wjz_ui_text(tx, y, linebuf, scale, fg, (st & STY_CODE) ? 0xF8FAFCu : 0xFFFFFFu);
+        y += (scale == 2) ? LINE_H + 12 : LINE_H;
+    }
+    if (g_nlines > MAX_VISIBLE) {
+        int track_h = H - BODY_Y - 32 - 20;
+        int bar_h = track_h * MAX_VISIBLE / g_nlines;
+        if (bar_h < 30) bar_h = 30;
+        int bar_y = BODY_Y + 10 + (track_h - bar_h) * g_scroll / (g_nlines - MAX_VISIBLE);
+        wjz_ui_rrect_fill(W - 14, BODY_Y + 10, 5, track_h, 2, 0xE2E8F0u);
+        wjz_ui_rrect_fill(W - 14, bar_y, 5, bar_h, 2, 0x94A3B8u);
+    }
+}
+
+static void draw(void) {
+    wjz_ui_fill(0, 0, W, H, 0xF4F6FAu);
+    draw_toolbar();
+    draw_page();
+    wjz_ui_fill(0, H - 32, W, 32, 0xFFFFFFu);
+    wjz_ui_fill(0, H - 32, W, 1, 0xDDE3EDu);
+    const char *hint = "Enter 打开   ←/→ 历史   链接可点";
+    int hw = wjz_ui_text_w(hint, 1);
+    wjz_ui_text_tr(W - hw - 20, H - 24, hint, 1, 0x94A3B8u);
+    /* ????????????????????????HTTPS ????? */
+    const char *sl = g_status_msg[0] ? g_status_msg : "就绪";
+    char stbuf[160];
+    int maxc = (W - 20 - hw - 28) / 8;
+    if (maxc > (int)sizeof(stbuf) - 4) maxc = (int)sizeof(stbuf) - 4;
+    int sn = (int)strlen(sl);
+    if (sn > maxc) {
+        sn = maxc;
+        while (sn > 0 && ((unsigned char)sl[sn] & 0xC0) == 0x80) sn--;
+        memcpy(stbuf, sl, (unsigned long)sn);
+        stbuf[sn] = 0;
+        strcpy(stbuf + sn, "…");
+    } else {
+        strcpy(stbuf, sl);
+    }
+    wjz_ui_text_tr(20, H - 24, stbuf, 1, 0x64748Bu);
+}
+
+/* ── 交互 ───────────────────────────────────────────────── */
+static void refresh_current(void) {
+    if (g_cur_url[0]) load_url(g_cur_url);
+}
+
+static void go_back(void) {
+    if (g_hist_cur > 0) {
+        g_hist_cur--;
+        load_url(g_hist[g_hist_cur]);
+    }
+}
+static void go_forward(void) {
+    if (g_hist_cur < g_hist_len - 1) {
+        g_hist_cur++;
+        load_url(g_hist[g_hist_cur]);
+    }
+}
+
+static void addr_backspace(void) {
+    if (g_clear_on_type) {
+        g_url_len = 0; g_url[0] = 0; g_clear_on_type = 0;
+    } else if (g_url_len > 0) {
+        g_url_len--;
+        while (g_url_len > 0 && ((unsigned char)g_url[g_url_len] & 0xC0) == 0x80) g_url_len--;
+        g_url[g_url_len] = 0;
+    }
+    g_dirty = 1;
+}
+
+static void addr_append(const char *s, int n) {
+    if (g_clear_on_type) { g_url_len = 0; g_url[0] = 0; g_clear_on_type = 0; }
+    for (int k = 0; k < n && g_url_len < MAX_URL - 1; k++) {
+        g_url[g_url_len++] = s[k];
+        g_url[g_url_len] = 0;
+    }
+    g_dirty = 1;
+}
+
+static void handle_key(int ch) {
+    if (g_editing) {
+        if (ch == '\r' || ch == '\n') { navigate(g_url, 1); return; }
+        if (ch == 8 || ch == 127) { addr_backspace(); return; }
+        if (ch >= 32 && ch < 127) {
+            char c = (char)ch;
+            addr_append(&c, 1);
+            return;
+        }
+    }
+    if (ch == 0x83 || ch == 'k' || ch == 'K') { if (g_scroll > 0) { g_scroll--; g_dirty = 1; } return; }
+    if (ch == 0x84 || ch == 'j' || ch == 'J') {
+        if (g_scroll + MAX_VISIBLE < g_nlines) { g_scroll++; g_dirty = 1; }
+        return;
+    }
+    if (ch == 27) { g_editing = 0; g_dirty = 1; }
+}
+
+/* EV_COMMIT：整串 UTF-8 文本投递；text_len==0 时 ch 为控制码 */
+static void handle_commit(const char *text, int tlen, int ctrl) {
+    if (ctrl == 0x0D) { navigate(g_url, 1); return; }
+    if (ctrl == 0x08) { addr_backspace(); return; }
+    if (g_editing && text && tlen > 0) addr_append(text, tlen);
+}
+
+static int in_button(int x, int y, int bx, int bw) {
+    return y >= ADDR_Y && y <= ADDR_Y + ADDR_H && x >= bx && x <= bx + bw;
+}
+
+static void handle_mouse(int x, int y, int buttons, int prev, int wheel) {
+    if ((buttons & 1) != 0 && (prev & 1) == 0) {
+        int li = (y - BODY_Y) / LINE_H;
+        if (y < TOP) {
+            if (x >= 960) { wjz_user_exit(0); return; }
+            if (in_button(x, y, 76, 38)) { go_back(); return; }
+            if (in_button(x, y, 120, 38)) { go_forward(); return; }
+            if (in_button(x, y, 164, 38)) { refresh_current(); return; }
+            if (in_button(x, y, 208, 38)) { go_home(); return; }
+            if (x >= 256) { g_editing = 1; g_clear_on_type = 1; g_dirty = 1; return; }
+            return;
+        }
+        if (g_home) {
+            if (x >= g_home_link[0] && x <= g_home_link[0] + g_home_link[2] &&
+                y >= g_home_link[1] && y <= g_home_link[1] + g_home_link[3]) {
+                navigate(g_home_link_href, 1);
+                return;
+            }
+            g_editing = 0;
+            return;
+        }
+        int lid = -1;
+        if (!g_home && !g_http_fail && g_nlines > 0 && li >= 0 && li < g_nlines) {
+            lid = g_line_link[li];
+        }
+        if (lid >= 0 && lid < g_nlinks && g_link_href[lid][0]) {
+            char target[MAX_URL];
+            url_join(g_cur_url, g_link_href[lid], target, sizeof(target));
+            navigate(target, 1);
+            return;
+        }
+        g_editing = 0;
+        g_dirty = 1;
+        return;
+    }
+    if (wheel != 0) {
+        if (wheel > 0) { if (g_scroll > 0) g_scroll--; }
+        else { if (g_scroll + MAX_VISIBLE < g_nlines) g_scroll++; }
+        g_dirty = 1;
+    }
+}
+
+int wjz_c_main(void) {
+    const char *arg = wjz_gui_client_arg();
+    if (arg && arg[0]) {
+        snprintf(g_url, sizeof(g_url), "%s", arg);
+        g_url_len = strlen(g_url);
+        g_editing = 0;
+        g_clear_on_type = 1;
+        navigate(arg, 1);
+    } else {
+        go_home();
+    }
+    for (;;) {
+        if (g_dirty) {
+            draw();
+            g_dirty = 0;
+        }
+        wjz_gui_client_flush();
+        wjz_gui_event_t ev;
+        int rc = wjz_user_wait_event(&ev);
+        if (rc < 0) break;
+        if (ev.type == WJZ_GUI_EV_KEY) {
+            handle_key(ev.ch);
+        } else if (ev.type == WJZ_GUI_EV_MOUSE) {
+            handle_mouse(ev.x, ev.y, ev.buttons, ev.prev_buttons, ev.wheel);
+        } else if (ev.type == WJZ_GUI_EV_COMMIT) {
+            handle_commit(ev.text, ev.text_len, ev.ch);
+        }
+    }
+    wjz_user_exit(0);
+    return 0;
+}

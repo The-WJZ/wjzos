@@ -79,3 +79,32 @@ build-test/accounts-config.json
 build-test/accounts-store.json
 build-test/accounts-store.json.tmp
 build-test/_test_account_portal.py
+
+# ── 工作线 / 发布产物 / 大型二进制 / 演示站（2026-12-30 加，避免仓库膨胀） ──
+worklines/
+release/
+site/web-demo/
+site-public/demo-dist/
+site/download/
+build-test/assets/
+build-test/pyassets/
+build-test/engines/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.wasm
+*.iso
+*.cpio
+*.zip
+
+# ── 本地临时/演示缓存/密钥/配音素材 (2026-12-30 加) ──
+build-test/_*
+build-test/qw*
+build-test/chrome-demo-profile/
+build-test/frames-out/
+build-test/backup_before_ui_split/
+build-test/.ssh_srv*
+promo/vo/
+promo/vo_fix/
+build-test/webserve/

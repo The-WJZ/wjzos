@@ -315,8 +315,9 @@ static WJZKernel_ssize_t ext2_read(void *file, void *buf, WJZKernel_size_t count
     return (WJZKernel_ssize_t)count;
 }
 
-static WJZKernel_ssize_t ext2_write(void *file, const void *buf, WJZKernel_size_t count) {
-    (void)file; (void)buf; (void)count;
+static WJZKernel_ssize_t ext2_write(void *file, const void *buf, WJZKernel_size_t count,
+                                    WJZKernel_off_t offset) {
+    (void)file; (void)buf; (void)count; (void)offset;
     return -1;      /* 通过 WJZKernel_ext2_write_file() 整文件写; 追加写后面再说 */
 }
 
@@ -549,7 +550,10 @@ static int e2_bitmap_free(uint32_t bm_blk, uint32_t bit) {
 
 /* 在已缓存的块位图里清一位; 返回真的清掉了几个 (没清返回 0) */
 static uint32_t e2_bm_clr(uint8_t *bm, uint32_t blk) {
-    if (blk < g_e2.first_data_block) return 0;
+    /* 0 是 i_block 里"没有块"的哨兵。4KB 块时 first_data_block=0,
+     * 不特判就会把块 0 (超级块所在块) 的位图位清掉, 下一次分配直接
+     * 拿到块 0 然后失败。 */
+    if (blk == 0 || blk < g_e2.first_data_block) return 0;
     uint32_t bit = blk - g_e2.first_data_block;
     if (bit >= g_e2.blocks_per_group) return 0;
     if (!(bm[bit >> 3] & (uint8_t)(1u << (bit & 7)))) return 0;
@@ -585,7 +589,9 @@ static int e2_alloc_block(uint32_t *blk_out) {
     if (e2_read_gd(0, &gd) != 0 || e2_sb_get(&sb) != 0) return -1;
 
     uint32_t bit;
-    if (e2_bitmap_alloc(gd.bg_block_bitmap, g_e2.blocks_per_group, 0, &bit) != 0)
+    /* 4KB 块时 first_data_block=0, 块 0 装着超级块, 不能分配给文件 */
+    uint32_t start = g_e2.first_data_block ? 0 : 1;
+    if (e2_bitmap_alloc(gd.bg_block_bitmap, g_e2.blocks_per_group, start, &bit) != 0)
         return -1;
 
     uint32_t blk = g_e2.first_data_block + bit;
@@ -791,8 +797,10 @@ static int e2_al_alloc(uint32_t *out) {
     uint32_t per = g_e2.blocks_per_group;
     while (g_al.cursor < per) {
         uint32_t bit = g_al.cursor++;
+        uint32_t blkno = g_e2.first_data_block + bit;
         /* 最后一组可能不满: 超了 s_blocks_count 的位不能发出去 */
-        if (g_e2.first_data_block + bit >= g_al.sb.s_blocks_count) break;
+        if (blkno >= g_al.sb.s_blocks_count) break;
+        if (blkno == 0) continue;      /* 4KB 块时块 0 是超级块 */
         if (!(g_al.bm[bit >> 3] & (uint8_t)(1u << (bit & 7)))) {
             g_al.bm[bit >> 3] |= (uint8_t)(1u << (bit & 7));
             if (g_al.gd.bg_free_blocks_count) g_al.gd.bg_free_blocks_count--;

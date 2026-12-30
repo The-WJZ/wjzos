@@ -148,22 +148,24 @@ static WJZKernel_ssize_t ramfs_read(void *file, void *buf, WJZKernel_size_t coun
     return (WJZKernel_ssize_t)count;
 }
 
-static WJZKernel_ssize_t ramfs_write(void *file, const void *buf, WJZKernel_size_t count) {
+static WJZKernel_ssize_t ramfs_write(void *file, const void *buf, WJZKernel_size_t count,
+                                     WJZKernel_off_t offset) {
     ramfs_node_t *n = file;
     if (n->is_dir) return -1;
+    if (offset < 0) return -1;
 
-    /* 扩容。
-     * 以前这里算了 new_cap 却没按它分配: 永远 alloc_pages(0) 拿 1 页,
-     * 然后把 capacity 记成 4096 —— 写超过 4KB 的文件, memcpy 直接写到
-     * 后面别人的页里 (直映射下不报错, 只是把别的内存改了)。
-     * 现在按需要的页数取 order, 一次给足, 并把真实容量记下来。 */
-    if (n->size + count > n->capacity) {
-        uint64_t need = n->size + count;
+    /* 支持带偏移覆盖写: 7-Zip 会先顺序写再 pwrite/lseek 回填归档头尾。
+     * 以前忽略 offset 一律追加, 回填会把文件越写越长, 归档因此损坏。 */
+    uint64_t off = (uint64_t)offset;
+    uint64_t end = off + count;
+    if (end < off || end > (32ULL * 1024 * 1024)) return -1;
 
+    uint64_t need = end > n->size ? end : n->size;
+    if (need > n->capacity) {
         uint32_t order = 0;
-        while (((uint64_t)WJZKERNEL_PAGE_SIZE << order) < need && order < 12) order++;
+        while (((uint64_t)WJZKERNEL_PAGE_SIZE << order) < need && order < 13) order++;
         uint64_t cap = (uint64_t)WJZKERNEL_PAGE_SIZE << order;
-        if (need > cap) return -1;   /* 超过 ramfs 单文件上限 (16 MB), 拒绝而不是写穿 */
+        if (need > cap) return -1;
 
         void *new_data = WJZKernel_mm_alloc_pages((int)order);
         if (!new_data) return -1;
@@ -171,19 +173,21 @@ static WJZKernel_ssize_t ramfs_write(void *file, const void *buf, WJZKernel_size
 
         if (n->data) {
             memcpy(new_data, n->data, n->size);
-
             uint64_t old_cap = n->capacity ? n->capacity : WJZKERNEL_PAGE_SIZE;
             uint32_t oorder = 0;
-            while (((uint64_t)WJZKERNEL_PAGE_SIZE << oorder) < old_cap && oorder < 12) oorder++;
+            while (((uint64_t)WJZKERNEL_PAGE_SIZE << oorder) < old_cap && oorder < 13) oorder++;
             WJZKernel_mm_free_pages(n->data, (int)oorder);
         }
         n->data = new_data;
         n->capacity = cap;
     }
 
-    memcpy((char *)n->data + n->size, buf, count);
-    n->size += count;
-    return count;
+    if (off > n->size)
+        memset((char *)n->data + n->size, 0, off - n->size);
+    if (count)
+        memcpy((char *)n->data + off, buf, count);
+    if (end > n->size) n->size = end;
+    return (WJZKernel_ssize_t)count;
 }
 
 static WJZKernel_vfs_ops_t ramfs_ops = {
@@ -213,10 +217,16 @@ static WJZKernel_ssize_t procfs_read(void *file, void *buf, WJZKernel_size_t cou
     int len = 0;
 
     if (strcmp(path, "/proc/meminfo") == 0) {
-        data = "MemTotal:       2048000 kB\n"
-               "MemFree:        1024000 kB\n"
-               "MemAvailable:   1536000 kB\n";
-        len = (int)strlen(data);
+        uint64_t total = WJZKernel_mm_total_pages();
+        uint64_t free_ = WJZKernel_mm_free_pages_count();
+        len = snprintf(tmp, sizeof(tmp),
+            "MemTotal:       %llu kB\n"
+            "MemFree:        %llu kB\n"
+            "MemAvailable:   %llu kB\n",
+            (unsigned long long)(total * WJZKERNEL_PAGE_SIZE / 1024),
+            (unsigned long long)(free_  * WJZKERNEL_PAGE_SIZE / 1024),
+            (unsigned long long)(free_  * WJZKERNEL_PAGE_SIZE / 1024));
+        data = tmp;
     } else if (strncmp(path, "/proc/", 6) == 0) {
         /* /proc/[pid]/... */
         WJZKernel_pid_t pid = atoi(path + 6);
@@ -287,7 +297,9 @@ static WJZKernel_ssize_t devfs_read(void *file, void *buf, WJZKernel_size_t coun
     return -1;
 }
 
-static WJZKernel_ssize_t devfs_write(void *file, const void *buf, WJZKernel_size_t count) {
+static WJZKernel_ssize_t devfs_write(void *file, const void *buf, WJZKernel_size_t count,
+                                     WJZKernel_off_t offset) {
+    (void)offset;
     const char *path = file;
     if (strcmp(path, "/dev/null") == 0) return count;
     if (strcmp(path, "/dev/console") == 0 || strcmp(path, "/dev/tty") == 0) {
@@ -379,9 +391,10 @@ static WJZKernel_vfs_mount_t *find_mount(const char *path) {
 WJZKernel_fd_t WJZKernel_vfs_open(const char *path, int flags, WJZKernel_mode_t mode) {
     WJZKernel_task_t *task = WJZKernel_task_current();
 
-    /* 分配文件描述符 */
+    /* 0/1/2 留给 stdin/stdout/stderr; Linux ABI 进程里尤其不能把
+     * 第一个打开的文件分配成 fd 0, 否则会被误当成标准输入。 */
     WJZKernel_fd_t fd = -1;
-    for (int i = 0; i < WJZKERNEL_MAX_FD; i++) {
+    for (int i = 3; i < WJZKERNEL_MAX_FD; i++) {
         if (!g_files[i].mount) { fd = i; break; }
     }
     if (fd < 0) return -1;
@@ -398,6 +411,8 @@ WJZKernel_fd_t WJZKernel_vfs_open(const char *path, int flags, WJZKernel_mode_t 
     g_files[fd].flags = flags;
     g_files[fd].offset = 0;
     g_files[fd].ref_count = 1;
+    strncpy(g_files[fd].path, path, sizeof(g_files[fd].path) - 1);
+    g_files[fd].path[sizeof(g_files[fd].path) - 1] = '\0';
 
     /* 记录到任务的 fd 表 */
     if (task) task->fds[fd] = &g_files[fd];
@@ -437,7 +452,11 @@ WJZKernel_ssize_t WJZKernel_vfs_read(WJZKernel_fd_t fd, void *buf, WJZKernel_siz
 WJZKernel_ssize_t WJZKernel_vfs_write(WJZKernel_fd_t fd, const void *buf, WJZKernel_size_t count) {
     if (fd < 0 || fd >= WJZKERNEL_MAX_FD || !g_files[fd].mount) return -1;
     if (!g_files[fd].mount->ops->write) return -1;
-    return g_files[fd].mount->ops->write(g_files[fd].private, buf, count);
+    WJZKernel_off_t off = g_files[fd].offset;
+    WJZKernel_ssize_t n = g_files[fd].mount->ops->write(g_files[fd].private,
+                                                        buf, count, off);
+    if (n > 0) g_files[fd].offset = off + n;
+    return n;
 }
 
 WJZKernel_off_t WJZKernel_vfs_seek(WJZKernel_fd_t fd, WJZKernel_off_t offset, int whence) {
@@ -445,8 +464,17 @@ WJZKernel_off_t WJZKernel_vfs_seek(WJZKernel_fd_t fd, WJZKernel_off_t offset, in
     switch (whence) {
     case 0: g_files[fd].offset = offset; break;  /* SEEK_SET */
     case 1: g_files[fd].offset += offset; break;  /* SEEK_CUR */
-    case 2: /* SEEK_END */ break;
+    case 2: {                                    /* SEEK_END */
+        uint64_t size = 0; int is_dir = 0, mode = 0;
+        if (WJZKernel_vfs_fd_info(fd, &size, &is_dir, &mode) == 0)
+            g_files[fd].offset = (WJZKernel_off_t)size + offset;
+        else
+            g_files[fd].offset = offset;
+        break;
     }
+    default: return -1;
+    }
+    if (g_files[fd].offset < 0) g_files[fd].offset = 0;
     return g_files[fd].offset;
 }
 
@@ -502,8 +530,51 @@ int WJZKernel_vfs_unlink(const char *path) {
 }
 
 int WJZKernel_vfs_rename(const char *old, const char *new) {
-    (void)old; (void)new;
-    return -1;
+    if (!old || !new || !old[0] || !new[0]) return -1;
+    char obuf[512], nbuf[512];
+    strncpy(obuf, old, sizeof(obuf) - 1); obuf[sizeof(obuf) - 1] = '\0';
+    strncpy(nbuf, new, sizeof(nbuf) - 1); nbuf[sizeof(nbuf) - 1] = '\0';
+    size_t ol = strlen(obuf), nl = strlen(nbuf);
+    while (ol > 1 && obuf[ol - 1] == '/') obuf[--ol] = '\0';
+    while (nl > 1 && nbuf[nl - 1] == '/') nbuf[--nl] = '\0';
+    if (strcmp(obuf, nbuf) == 0) return 0;
+    /* 拆出父目录与末级名字 */
+    char *os = strrchr(obuf, '/');
+    char *ns = strrchr(nbuf, '/');
+    if (!os || !ns || os[1] == '\0' || ns[1] == '\0') return -1;
+    const char *oleaf = os + 1;
+    const char *nleaf = ns + 1;
+    *os = '\0'; *ns = '\0';
+    const char *oparent_path = obuf[0] ? obuf : "/";
+    const char *nparent_path = nbuf[0] ? nbuf : "/";
+    ramfs_node_t *src = ramfs_lookup(old);
+    ramfs_node_t *oparent = ramfs_lookup(oparent_path);
+    ramfs_node_t *nparent = ramfs_lookup(nparent_path);
+    if (!src || !oparent || !nparent || !oparent->is_dir || !nparent->is_dir) return -1;
+    /* 禁止把目录移动到自己的子孙下 */
+    for (ramfs_node_t *p = nparent; p; p = p->parent)if (p == src) return -1;
+    ramfs_node_t *dst = ramfs_find(nparent, nleaf);
+    if (dst) {
+        if (dst == src) return 0;
+        if (dst->is_dir || src->is_dir) return -1;
+        /* 目标为普通文件: 覆盖前先移除旧目标 */
+        ramfs_node_t **pp = &nparent->children;
+        while (*pp && *pp != dst) pp = &(*pp)->next_sibling;
+        if (!*pp) return -1;
+        *pp = dst->next_sibling;
+        if (dst->data) WJZKernel_mm_free_pages(dst->data, 0);
+        WJZKernel_mm_free_pages(dst, 0);
+    }
+    ramfs_node_t **sp = &oparent->children;
+    while (*sp && *sp != src) sp = &(*sp)->next_sibling;
+    if (!*sp) return -1;
+    *sp = src->next_sibling;
+    strncpy(src->name, nleaf, sizeof(src->name) - 1);
+    src->name[sizeof(src->name) - 1] = '\0';
+    src->parent = nparent;
+    src->next_sibling = nparent->children;
+    nparent->children = src;
+    return 0;
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -518,6 +589,65 @@ int WJZKernel_vfs_stat(const char *path, void *st) {
     if (!m->ops || !m->ops->stat) return WJZKERNEL_ERR_NOSYS;
 
     return m->ops->stat(path, st);
+}
+
+/* ── 给 Linux ABI 的轻量 stat 信息 ─────────────────────────────
+ * 只给 CPython / musl 提供它们真正会看的字段: 大小、是否目录、权限位。
+ * ramfs 是主要来源 (initrd 解包出来的 /python、脚本、配置都在这里),
+ * procfs/devfs 给一个可读的占位值。 */
+int WJZKernel_vfs_path_info(const char *path, uint64_t *size, int *is_dir, int *mode) {
+    if (!path) return WJZKERNEL_ERR_INVAL;
+    if (size) *size = 0;
+    if (is_dir) *is_dir = 0;
+    if (mode) *mode = 0;
+
+    WJZKernel_vfs_mount_t *m = find_mount(path);
+    if (!m) return WJZKERNEL_ERR_NOENT;
+
+    if (m->fstype && (strcmp(m->fstype, "ramfs") == 0 || strcmp(m->fstype, "tmpfs") == 0)) {
+        ramfs_node_t *n = ramfs_lookup(path);
+        if (!n) return WJZKERNEL_ERR_NOENT;
+        if (is_dir) *is_dir = n->is_dir ? 1 : 0;
+        if (size) *size = n->is_dir ? 0 : n->size;
+        if (mode) *mode = n->is_dir ? 040755 : 0100644;
+        return 0;
+    }
+    if (m->fstype && strcmp(m->fstype, "ext2") == 0) {
+        int d = WJZKernel_ext2_isdir(path);
+        if (is_dir) *is_dir = d;
+        if (mode) *mode = d ? 040755 : 0100644;
+        if (size) *size = 0;
+        return 0;
+    }
+    /* procfs / sysfs / devfs: 当作可读文件 */
+    if (is_dir) *is_dir = WJZKernel_vfs_is_dir(path);
+    if (mode) *mode = (*is_dir) ? 040755 : 0100444;
+    if (size) *size = 0;
+    return 0;
+}
+
+int WJZKernel_vfs_fd_info(WJZKernel_fd_t fd, uint64_t *size, int *is_dir, int *mode) {
+    if (fd < 0 || fd >= WJZKERNEL_MAX_FD || !g_files[fd].mount)
+        return WJZKERNEL_ERR_INVAL;
+    if (size) *size = 0;
+    if (is_dir) *is_dir = 0;
+    if (mode) *mode = 0;
+
+    WJZKernel_vfs_mount_t *m = g_files[fd].mount;
+    if (m->fstype && (strcmp(m->fstype, "ramfs") == 0 || strcmp(m->fstype, "tmpfs") == 0)) {
+        ramfs_node_t *n = (ramfs_node_t *)g_files[fd].private;
+        if (!n) return WJZKERNEL_ERR_NOENT;
+        if (is_dir) *is_dir = n->is_dir ? 1 : 0;
+        if (size) *size = n->is_dir ? 0 : n->size;
+        if (mode) *mode = n->is_dir ? 040755 : 0100644;
+        return 0;
+    }
+    return WJZKernel_vfs_path_info(g_files[fd].path, size, is_dir, mode);
+}
+
+const char *WJZKernel_vfs_fd_path(WJZKernel_fd_t fd) {
+    if (fd < 0 || fd >= WJZKERNEL_MAX_FD || !g_files[fd].mount) return NULL;
+    return g_files[fd].path;
 }
 
 int WJZKernel_vfs_ioctl(WJZKernel_fd_t fd, unsigned long cmd, void *arg) {

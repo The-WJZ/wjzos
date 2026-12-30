@@ -635,6 +635,7 @@ typedef struct {
     int btn_off, btn_n;
     int x_off, x_size, x_lmin, x_lmax;
     int y_off, y_size, y_lmin, y_lmax;
+    int wheel_off, wheel_size, wheel_lmin, wheel_lmax;
     int report_id;
     int report_bytes;
 } hid_abs_t;
@@ -722,6 +723,13 @@ static int hid_parse_report(const uint8_t *d, int len, hid_abs_t *out) {
                                 out->y_off = off; out->y_size = rsize;
                                 out->y_lmin = lmin; out->y_lmax = lmax;
                                 out->used |= relative ? 0 : 2;
+                            } else if (u == 0x38 && !out->wheel_size &&
+                                       usage_page == 1) {
+                                /* 滚轮 (Generic Desktop Wheel): QEMU 11 的
+                                 * usb-tablet 描述符带这个字段 (报告 6 字节,
+                                 * 第 5 字节有符号); 没有就不算。 */
+                                out->wheel_off = off; out->wheel_size = rsize;
+                                out->wheel_lmin = lmin; out->wheel_lmax = lmax;
                             }
                         }
                         /* 按键: Button page 的 1..3 或 Digitizer 的 Tip Switch */
@@ -750,6 +758,7 @@ static int hid_parse_report(const uint8_t *d, int len, hid_abs_t *out) {
         out->btn_off += 8;
         out->x_off += 8;
         out->y_off += 8;
+        if (out->wheel_size) out->wheel_off += 8;
     }
     /* 报告总字节数由描述符推出来, 比相信端点 wMaxPacketSize 可靠:
      * QEMU 的 usb-tablet 端点只报 2 字节, 但报告其实是 5 字节。 */
@@ -1587,6 +1596,10 @@ int WJZKernel_usb_hid_abs(int idx, WJZKernel_hid_abs_t *out) {
         out->y_size  = g_abs[idx].y_size;
         out->y_lmin  = g_abs[idx].y_lmin;
         out->y_lmax  = g_abs[idx].y_lmax;
+        out->wheel_off  = g_abs[idx].wheel_off;
+        out->wheel_size = g_abs[idx].wheel_size;
+        out->wheel_lmin = g_abs[idx].wheel_lmin;
+        out->wheel_lmax = g_abs[idx].wheel_lmax;
         out->report_id = g_abs[idx].report_id;
     }
     return 1;

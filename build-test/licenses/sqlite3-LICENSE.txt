@@ -1,0 +1,15 @@
+SQLite 3.37.2 — 静态链接进 WJZOS 内建 CPython 二进制（sqlite3 模块）
+来源：https://www.sqlite.org/
+证据：二进制内版本串 "3.37.2"、头保护宏 "sqlite3_H"、SQLITE_TMPDIR /
+SQLITE_CANTOPEN_NOTEMPDIR、引擎内部消息 "no such table"、"database is locked"、
+FTS5 表名 "_segdir"/"_segments" 等。
+许可证：公有领域（Public Domain）。SQLite 作者将全部代码奉献给公有领域，
+分发时无版权许可义务；此处记录来源与版本。官方声明：
+https://www.sqlite.org/copyright.html
+
+The author disclaims copyright to this source code.  In place of
+a legal notice, here is a blessing:
+
+   May you do good and not evil.
+   May you find forgiveness for yourself and forgive others.
+   May you share freely, never taking more than you give.

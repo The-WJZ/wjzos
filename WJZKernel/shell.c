@@ -17,6 +17,7 @@
 #include "WJZKernel.h"
 #include "net.h"
 #include "html.h"
+#include "gui.h"
 #include "pci.h"
 #include "py.h"
 #include <stdint.h>
@@ -210,6 +211,11 @@ static int read_line(void) {
 
 /* ── 分词 ─────────────────────────────────────────────────────── */
 
+/* 分词结果写到独立静态缓冲, 避免就地改写命令行带来的指针别名问题。
+ * 双引号包裹的内容算一个参数 (空格保留); 反斜杠转义下一个字符。
+ * 引号/反斜杠本身不进参数。 */
+static char g_tok[ARGS_MAX][LINE_MAX];
+
 static int split_args(char *line, char **argv, int max) {
     int argc = 0;
     char *p = line;
@@ -217,9 +223,18 @@ static int split_args(char *line, char **argv, int max) {
     while (*p && argc < max) {
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) break;
-        argv[argc++] = p;
-        while (*p && *p != ' ' && *p != '\t') p++;
-        if (*p) *p++ = '\0';
+
+        char *o = g_tok[argc];
+        int in_quote = 0;
+        while (*p) {
+            if (*p == '"') { in_quote = !in_quote; p++; continue; }
+            if (*p == '\\' && *(p + 1)) { p++; *o++ = *p++; continue; }
+            if ((*p == ' ' || *p == '\t') && !in_quote) break;
+            *o++ = *p++;
+        }
+        *o = '\0';
+        argv[argc] = g_tok[argc];
+        argc++;
     }
     return argc;
 }
@@ -369,6 +384,13 @@ static const char *state_name(WJZKernel_task_state_t s) {
     return "???";
 }
 
+static uint64_t task_rss_kb(WJZKernel_task_t *t) {
+    if (t->vm_rss_kb > 0) return t->vm_rss_kb;
+    uint64_t bytes = t->stack_size;
+    if (t->brk > t->heap_base) bytes += t->brk - t->heap_base;
+    return bytes / 1024;
+}
+
 static void cmd_ps(int argc, char **argv) {
     (void)argc; (void)argv;
     int n = WJZKernel_task_count();
@@ -377,16 +399,26 @@ static void cmd_ps(int argc, char **argv) {
         return;
     }
 
-    WJZKernel_console_puts("  PID   PPID  状态   CPU毫秒   名称\n");
+    WJZKernel_console_puts("  PID   PPID  状态   RSS KB  CPU毫秒   名称\n");
     for (int i = 0; i < n; i++) {
         WJZKernel_task_t *t = WJZKernel_task_at(i);
         if (!t) continue;
-        WJZKernel_console_printf("%5u %5u  %-4s %9u  %s\n",
+        WJZKernel_console_printf("%5u %5u  %-4s %7u %9u  %s\n",
             (unsigned)t->pid, (unsigned)t->ppid,
             state_name(t->state),
+            (unsigned)task_rss_kb(t),
             (unsigned)(t->cpu_time_ns / 1000000ULL),
             t->name[0] ? t->name : "(未命名)");
     }
+}
+
+/* top: 一次性汇总（内存 + 任务快照），不做阻塞刷新循环 */
+static void cmd_top(int argc, char **argv) {
+    (void)argc; (void)argv;
+    WJZKernel_console_puts("===== 内存 =====\n");
+    cmd_mem(0, NULL);
+    WJZKernel_console_puts("===== 任务 =====\n");
+    cmd_ps(0, NULL);
 }
 
 static void cmd_ls(int argc, char **argv) {
@@ -411,6 +443,8 @@ static void cmd_ls(int argc, char **argv) {
     for (int i = 0; ; i++) {
         if (WJZKernel_vfs_listdir(path, i, name, sizeof(name), &is_dir) != 0)
             break;
+        /* 登记可点击条目: 目录可点, 普通文件只登记不响应 (防误 cd) */
+        WJZKernel_click_record_entry(name, is_dir);
         if (is_dir) {
             WJZKernel_console_set_color(sh_fg(COL_LIGHTBLUE, COL_BLUE), sh_bg());
             WJZKernel_console_printf("%s/\n", name);
@@ -419,6 +453,14 @@ static void cmd_ls(int argc, char **argv) {
             WJZKernel_console_printf("%s\n", name);
         }
         shown++;
+    }
+
+    /* 列当前目录时补一个可点的 `..` 返回上级 (listdir 本身不返回 . / ..) */
+    if (argc <= 1 && strcmp(g_cwd, "/") != 0) {
+        WJZKernel_click_record_entry("..", 1);
+        WJZKernel_console_set_color(sh_fg(COL_LIGHTBLUE, COL_BLUE), sh_bg());
+        WJZKernel_console_printf("../\n");
+        WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
     }
 
     if (shown == 0) {
@@ -475,18 +517,28 @@ static void cmd_cat(int argc, char **argv) {
     }
 }
 
-static void cmd_cd(int argc, char **argv) {
-    const char *target = (argc > 1) ? argv[1] : "/";
+/* 切到目录: 0 成功, -1 不存在或不是目录。供 cd 命令与终端点击目录共用。 */
+static int cd_to(const char *target) {
     char path[CWD_MAX * 2];
     resolve_path(target, path, sizeof(path));
 
-    if (!WJZKernel_vfs_is_dir(path)) {
-        WJZKernel_console_printf("cd: 没有这个目录: %s\n", path);
-        return;
-    }
+    if (!WJZKernel_vfs_is_dir(path)) return -1;
 
     strncpy(g_cwd, path, CWD_MAX - 1);
     g_cwd[CWD_MAX - 1] = '\0';
+    /* 同步给当前任务，run 创建的子任务会继承这个 cwd */
+    WJZKernel_task_t *cur = WJZKernel_task_current();
+    if (cur) {
+        strncpy(cur->cwd, g_cwd, sizeof(cur->cwd) - 1);
+        cur->cwd[sizeof(cur->cwd) - 1] = '\0';
+    }
+    return 0;
+}
+
+static void cmd_cd(int argc, char **argv) {
+    const char *target = (argc > 1) ? argv[1] : "/";
+    if (cd_to(target) != 0)
+        WJZKernel_console_printf("cd: 没有这个目录: %s\n", target);
 }
 
 static void cmd_mkdir(int argc, char **argv) {
@@ -630,16 +682,17 @@ static void cmd_user(int argc, char **argv) {
 }
 
 static void cmd_browser(int argc, char **argv) {
-    WJZKernel_browser_run(argc > 1 ? argv[1] : NULL);
+    int rc = wjz_gui_run_standalone_pkg(5, "browser", argc > 1 ? argv[1] : NULL);
+    if (rc == -2)
+        WJZKernel_console_puts("浏览器未安装，请先在应用商店下载（browser 命令）\n");
+    else if (rc != 0)
+        WJZKernel_console_puts("浏览器进程启动失败\n");
 }
 
 static void cmd_settings(int argc, char **argv) {
     (void)argc; (void)argv;
-    WJZKernel_settings_run();
-    /* 设置页里按了「注册账号 / 检查更新」: 页面退出后再跑, 不然输出被页面盖住 */
-    int after = WJZKernel_account_take_after();
-    if (after == 1) WJZKernel_account_register();
-    else if (after == 2) WJZKernel_account_update();
+    if (wjz_gui_run_standalone(4, "/pkg/ui/settings.elf", NULL) != 0)
+        WJZKernel_console_puts("设置进程启动失败（/pkg/ui/settings.elf 不存在）\n");
 }
 
 static void cmd_register(int argc, char **argv) {
@@ -697,9 +750,13 @@ static void cmd_run(int argc, char **argv) {
 
     WJZKernel_console_printf("装载 %s ...\n", path);
 
-    char *cargv[2];
-    cargv[0] = path;
-    cargv[1] = NULL;
+    /* 把 ELF 名之后的其余参数原样转发给被加载程序 (与 cmd_python 一致)。
+     * 没有这段, `run /bin/7zz a t.7z tsrc` 只会把程序名传给 7zz, 子命令丢失。 */
+    char *cargv[16];
+    int cn = 0;
+    cargv[cn++] = path;
+    for (int i = 2; i < argc && cn < 15; i++) cargv[cn++] = argv[i];
+    cargv[cn] = NULL;
 
     WJZKernel_task_t *task = WJZKernel_task_create(path, cargv, NULL);
     if (!task) {
@@ -714,6 +771,34 @@ static void cmd_run(int argc, char **argv) {
     WJZKernel_task_wait_all();
 
     WJZKernel_console_puts("[run] 进程已退出\n");
+}
+
+/* QuickJS 单线程脚本引擎（不是 Node.js）: /bin/quickjs [脚本.js| -e 表达式] */
+static void cmd_quickjs(int argc, char **argv) {
+    uint64_t sz = 0; int pdir = 0, pmode = 0;
+    if (WJZKernel_vfs_path_info("/bin/quickjs", &sz, &pdir, &pmode) != 0) {
+        WJZKernel_console_puts("quickjs 未安装: 找不到 /bin/quickjs\n");
+        return;
+    }
+    char *cargv[32];
+    int cn = 0;
+    static char script[512];
+    cargv[cn++] = "/bin/quickjs";
+    if (argc >= 2 && argv[1][0] != '-') {
+        resolve_path(argv[1], script, sizeof(script));
+        cargv[cn++] = script;
+        for (int i = 2; i < argc && cn < 31; i++) cargv[cn++] = argv[i];
+    } else {
+        for (int i = 1; i < argc && cn < 31; i++) cargv[cn++] = argv[i];
+    }
+    cargv[cn] = NULL;
+    WJZKernel_task_t *task = WJZKernel_task_create("/bin/quickjs", cargv, NULL);
+    if (!task) {
+        WJZKernel_console_puts("quickjs 进程启动失败 (ELF 装载失败, 见上面的 [ELF] 提示)\n");
+        return;
+    }
+    WJZKernel_sched_add(task);
+    WJZKernel_task_wait_all();
 }
 
 /* ── 网络诊断 ────────────────────────────────────────────────── */
@@ -1342,33 +1427,51 @@ static void cmd_pkg(int argc, char **argv) {
 /* ── Python (内置 MiniPy 解释器) ─────────────────────────────── */
 
 static void cmd_python(int argc, char **argv) {
-    if (argc < 2) {
-        /* 没给参数: 跑内置演示, 让人知道解释器活着、能用哪些语法 */
-        WJZKernel_console_puts("MiniPy: 没给脚本, 先跑一遍内置演示\n");
-        WJZKernel_py_demo();
-        WJZKernel_console_puts("用法: python <文件.py>   或   python -c \"代码\"\n");
+    /* 完整 CPython 3.15.3 (musl static-pie) 位于 initrd 的 /python/python。
+     * 终端里的 python/py 命令启动它; 旧 MiniPy 只在没有完整解释器时提示。 */
+    uint64_t psz = 0; int pdir = 0, pmode = 0;
+    if (WJZKernel_vfs_path_info("/python/python", &psz, &pdir, &pmode) != 0) {
+        WJZKernel_console_puts("完整 Python 未安装: 找不到 /python/python\n");
         return;
     }
+    WJZKernel_console_printf("CPython 3.15.3 (WJZOS 终端, %llu KB)\n",
+                             (unsigned long long)(psz / 1024));
 
-    if (strcmp(argv[1], "-c") == 0) {
-        if (argc < 3) {
-            WJZKernel_console_puts("用法: python -c \"print(1+1)\"\n");
-            return;
+    char *cargv[64];
+    int cn = 0;
+    cargv[cn++] = "/python/python";
+    static char src[1024];
+    static char script[512];
+    if (argc >= 2) {
+        if (strcmp(argv[1], "-c") == 0) {
+            if (argc < 3) {
+                WJZKernel_console_puts("用法: python -c \"代码\"\n");
+                return;
+            }
+            int n = 0;
+            for (int i = 2; i < argc; i++) {
+                const char *p = argv[i];
+                if (i > 2 && n < (int)sizeof(src) - 1) src[n++] = ' ';
+                while (*p && n < (int)sizeof(src) - 1) src[n++] = *p++;
+            }
+            src[n] = 0;
+            cargv[cn++] = "-c";
+            cargv[cn++] = src;
+        } else {
+            resolve_path(argv[1], script, sizeof(script));
+            cargv[cn++] = script;
+            for (int i = 2; i < argc && cn < 63; i++) cargv[cn++] = argv[i];
         }
-        /* 把 -c 后面所有参数用空格拼起来, 免得引号里的空格被分词 */
-        static char src[512];
-        int n = 0;
-        for (int i = 2; i < argc; i++) {
-            const char *p = argv[i];
-            if (i > 2 && n < (int)sizeof(src) - 1) src[n++] = ' ';
-            while (*p && n < (int)sizeof(src) - 1) src[n++] = *p++;
-        }
-        src[n] = 0;
-        WJZKernel_py_run_source(src, n, "<-c>");
+    }
+    cargv[cn] = NULL;
+
+    WJZKernel_task_t *task = WJZKernel_task_create("/python/python", cargv, NULL);
+    if (!task) {
+        WJZKernel_console_puts("Python 进程启动失败 (ELF 装载失败, 见上面的 [ELF] 提示)\n");
         return;
     }
-
-    WJZKernel_py_run_file(argv[1]);
+    WJZKernel_sched_add(task);
+    WJZKernel_task_wait_all();
 }
 
 static void cmd_poweroff(int argc, char **argv) {
@@ -1419,6 +1522,11 @@ static void cmd_help(int argc, char **argv);
  * 结果就是符号永远为 0（踩过）。 */
 extern void wjz_store_run(int argc, char **argv);
 static void cmd_store(int argc, char **argv) {
+    if (argc <= 1 || (argv[1] && strcmp(argv[1], "ui") == 0)) {
+        if (wjz_gui_run_standalone(3, "/pkg/ui/store.elf", NULL) != 0)
+            WJZKernel_console_puts("应用商店进程启动失败（/pkg/ui/store.elf 不存在）\n");
+        return;
+    }
     wjz_store_run(argc, argv);
 }
 
@@ -1437,6 +1545,7 @@ static const shell_cmd_t g_commands[] = {
     { "uptime",   "uptime",           "开机后经过的时间",    cmd_uptime },
     { "date",     "date",             "当前日期和时间",      cmd_date },
     { "ps",       "ps",               "列出任务",            cmd_ps },
+    { "top",      "top",              "一次性汇总: 内存 + 任务快照", cmd_top },
     { "user",     "user",             "运行环 3 用户态演示", cmd_user },
     { "browser",  "browser [网址]",   "打开浏览器 (可直接带网址)", cmd_browser },
     { "settings", "settings",         "设置 (读写 /etc/settings.conf)", cmd_settings },
@@ -1449,8 +1558,9 @@ static const shell_cmd_t g_commands[] = {
     { "desktop",  "desktop",          "图形桌面 (图标启动商店/设置; 终端图标回来)", cmd_desktop },
     { "net",      "net [子命令]",      "网络: info/dhcp/probe/ping/dns/get/test", cmd_net },
     { "lspci",    "lspci",            "列出 PCI 设备 (排查网卡用)", cmd_lspci },
-    { "python",   "python <文件.py>", "运行 Python 脚本 (内置 MiniPy)", cmd_python },
-    { "py",       "py <文件.py>",     "同 python",           cmd_python },
+    { "python",   "python [脚本|-c 代码]", "运行完整 CPython 3.15.3", cmd_python },
+    { "py",       "py [脚本|-c 代码]",    "同 python",           cmd_python },
+        { "quickjs",  "quickjs [脚本.js| -e 表达式]", "QuickJS 单线程 JS 引擎（不是 Node.js）", cmd_quickjs },
     { "ls",       "ls [路径]",        "列出目录内容",        cmd_ls },
     { "cd",       "cd [路径]",        "切换目录",            cmd_cd },
     { "pwd",      "pwd",              "显示当前目录",        cmd_pwd },
@@ -1487,7 +1597,11 @@ static void cmd_help(int argc, char **argv) {
     WJZKernel_console_puts("可用命令:\n");
     for (int i = 0; g_commands[i].name; i++) {
         WJZKernel_console_puts("  ");
+        /* 命令名登记为可点击, 亮色 (浅青) 与普通说明文字区分开 */
+        WJZKernel_click_record_cmd(g_commands[i].name);
+        WJZKernel_console_set_color(sh_fg(COL_LIGHTCYAN, COL_CYAN), sh_bg());
         print_padded(g_commands[i].name, 10);
+        WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
         WJZKernel_console_puts(g_commands[i].help);
         WJZKernel_console_putc('\n');
     }
@@ -1497,6 +1611,8 @@ static void cmd_help(int argc, char **argv) {
 /* ── 分发 ─────────────────────────────────────────────────────── */
 
 static void execute(char *line) {
+    /* 登记按历史行 serial 留存, 随回滚缓冲一起保留; 旧行被挤出时由
+     * click_drop_before 自动清理, 这里不再整张表清空, 保证滚回历史仍可点。 */
     char *argv[ARGS_MAX];
     int argc = split_args(line, argv, ARGS_MAX);
     if (argc == 0) return;
@@ -1517,6 +1633,61 @@ static void execute(char *line) {
 /* 明亮主题下文本是黑字白底, 深色主题是浅灰字黑底; 下面几个取色按主题走 */
 static int sh_bg(void) { return WJZKernel_term_theme_is_light() ? 15 : 0; }
 static int sh_fg(int dark, int light) { return WJZKernel_term_theme_is_light() ? light : dark; }
+
+/* 把路径按 shell 规则加引号回显: 含空格/引号/反斜杠/非 ASCII(中文) 时包双引号 */
+static void print_quoted(const char *name) {
+    int need = 0;
+    const unsigned char *p = (const unsigned char *)name;
+    for (; *p; p++)
+        if (*p == ' ' || *p == '"' || *p == '\\' || *p >= 0x80) { need = 1; break; }
+    if (!need) { WJZKernel_console_puts(name); return; }
+    WJZKernel_console_putc('"');
+    for (p = (const unsigned char *)name; *p; p++) {
+        if (*p == '"' || *p == '\\') WJZKernel_console_putc('\\');
+        WJZKernel_console_putc((char)*p);
+    }
+    WJZKernel_console_putc('"');
+}
+
+/* 点击 help 命令: 替换当前输入行内容并回显, 光标停在行尾, 回车即执行 */
+void WJZKernel_shell_fill_input(const char *cmd) {
+    char *buf = WJZKernel_term_line();
+    int *plen = WJZKernel_term_len();
+    int old = *plen;
+    while (old-- > 0) WJZKernel_console_putc('\b');
+
+    int n = 0;
+    WJZKernel_console_set_color(sh_fg(COL_LIGHTCYAN, COL_CYAN), sh_bg());
+    while (*cmd && n < LINE_MAX - 1) {
+        buf[n] = *cmd;
+        WJZKernel_console_putc(buf[n]);
+        n++; cmd++;
+    }
+    WJZKernel_console_set_color(sh_fg(COL_LIGHTGRAY, COL_BLACK), sh_bg());
+    buf[n] = '\0';
+    *plen = n;
+}
+
+/* 点击 ls 目录项: 结束当前输入行, cd 进去, 重新列出目录并补提示符 */
+void WJZKernel_shell_click_dir(const char *name) {
+    WJZKernel_click_clear();            /* 旧目录条目映射先失效, 避免点到残留项 */
+    WJZKernel_console_clear();          /* 清掉上一份列表, 新表从顶部开始刷新 */
+    WJZKernel_console_puts("cd ");
+    print_quoted(name);
+    WJZKernel_console_putc('\n');
+
+    if (cd_to(name) != 0) {
+        WJZKernel_console_printf("cd: 没有这个目录: %s\n", name);
+    } else {
+        cmd_ls(0, NULL);
+    }
+    WJZKernel_shell_prompt();
+
+    char *buf = WJZKernel_term_line();
+    int *plen = WJZKernel_term_len();
+    buf[0] = '\0';
+    *plen = 0;
+}
 
 void WJZKernel_shell_banner(void) {
     /* 一行就够: 版本 + 唯一的入口提示。

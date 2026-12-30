@@ -9,6 +9,7 @@
  * cursor/read），Rust 那边不认识 framebuffer / settings / account 的内部结构。
  */
 #include "WJZKernel.h"
+#include "gui.h"
 #include <string.h>
 
 extern void wjz_desktop_run(void);
@@ -69,14 +70,8 @@ const char *wjz_desk_user(void)    { return WJZKernel_account_name(); }
 
 /* 0=应用商店 1=设置; 终端(2) 由 Rust 直接退出桌面回到命令行, 不走这里 */
 void wjz_desk_launch(int app) {
-    if (app == 0) {
-        char *argv[2];
-        argv[0] = (char *)"store";
-        argv[1] = NULL;
-        wjz_store_run(1, argv);
-    } else if (app == 1) {
-        WJZKernel_settings_run();
-    }
+    if (app == 0) wjz_gui_run_standalone(3, "/pkg/ui/store.elf", NULL);
+    else if (app == 1) wjz_gui_run_standalone(4, "/pkg/ui/settings.elf", NULL);
 }
 
 /* 电源菜单: action 1=重启 2=关机 3=挂起 (与 WJZKERNEL_POWER_* 一致) */
@@ -85,5 +80,6 @@ int wjz_desk_power(int action) {
 }
 
 void WJZKernel_desktop(void) {
+    wjz_gui_init();
     wjz_desktop_run();
 }

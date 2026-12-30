@@ -45,6 +45,11 @@ cp -f "$KERNEL"      iso-tree/boot/WJZKernel.elf
 cp -f initrd.cpio    iso-tree/boot/initrd.cpio
 cp -f grub.cfg       iso-tree/boot/grub/grub.cfg
 cp -f menu.cfg       iso-tree/boot/grub/menu.cfg
+# 随 ISO 附带第三方许可文本（/licenses/）
+if [ -d licenses ]; then
+  mkdir -p iso-tree/licenses
+  cp -f licenses/* iso-tree/licenses/ 2>/dev/null || true
+fi
 # A/B 槽: 固定 8MB 内核 + 4MB initrd, 更新时原地覆写; slot 文件 1 字节
 "$PY" mkslots.py
 

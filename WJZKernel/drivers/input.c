@@ -109,7 +109,7 @@ void kbd_isr(void) {
     /* Shift + 数字/符号键的上档字符 (美式布局) */
     if (g_shift) {
         if (c >= '0' && c <= '9') {
-            static const char uppers[] = ")!@#$%^&*(";
+            static const char uppers[] = "!@#$%^&*()";
             c = uppers[c - '0'];
         } else if (c == '-') c = '_';
         else if (c == '=') c = '+';
@@ -348,7 +348,7 @@ static char hid_char(uint8_t usage, int shift) {
      * 少写一个就会让 "0" 键落到 switch 的 default 被丢掉。 */
     if (usage >= 0x1E && usage <= 0x27) {
         static const char num[] = "1234567890";
-        static const char sym[] = ")!@#$%^&*(";
+        static const char sym[] = "!@#$%^&*()";
         int i = usage - 0x1E;
         return shift ? sym[i] : num[i];
     }
@@ -485,6 +485,18 @@ static void usb_abs_report(int idx, const uint8_t *r, int len) {
     int32_t  x   = (int32_t)hid_bits(r, len, a.x_off, a.x_size);
     int32_t  y   = (int32_t)hid_bits(r, len, a.y_off, a.y_size);
 
+    /* 滚轮字段 (usage 0x38, 有符号, 相对量): 只取符号与大小, 单次最多 ±3 行 */
+    int32_t wh = 0;
+    if (a.wheel_size > 0 && a.wheel_size <= 32 && a.wheel_off >= 0) {
+        uint32_t raw = hid_bits(r, len, a.wheel_off, a.wheel_size);
+        if (a.wheel_size < 32 && (raw & (1u << (a.wheel_size - 1))))
+            wh = (int32_t)(raw | (~0u << a.wheel_size));
+        else
+            wh = (int32_t)raw;
+        if (wh > 3) wh = 3;
+        if (wh < -3) wh = -3;
+    }
+
     WJZKernel_FB *fb = WJZKernel_fb_get();
     int w = (fb && fb->valid) ? (int)fb->width  - 1 : 1023;
     int h = (fb && fb->valid) ? (int)fb->height - 1 : 767;
@@ -514,9 +526,9 @@ static void usb_abs_report(int idx, const uint8_t *r, int len) {
         static uint32_t s_lb = 0;
         int32_t dx = (s_lx < 0) ? 0 : ax - s_lx;
         int32_t dy = (s_ly < 0) ? 0 : ay - s_ly;
-        int moved = (dx || dy || (btn & 0x07) != s_lb);
+        int moved = (dx || dy || (btn & 0x07) != s_lb || wh);
         s_lx = ax; s_ly = ay; s_lb = btn & 0x07;
-        if (moved) push_mouse_event(dx, -dy, btn & 0x07, 0);   /* 见上: 换成"向上为正" */
+        if (moved) push_mouse_event(dx, -dy, btn & 0x07, wh);   /* 见上: 换成"向上为正" */
         return;
     }
 
@@ -526,7 +538,7 @@ static void usb_abs_report(int idx, const uint8_t *r, int len) {
         .mouse = {
             .dx = 0, .dy = 0,
             .buttons = btn & 0x07,
-            .wheel = 0,
+            .wheel = wh,
             .abs_x = ax, .abs_y = ay,
             .abs = 1,
         }
@@ -658,6 +670,7 @@ void WJZKernel_browser_push_mouse_abs(int x, int y, uint32_t buttons, int32_t wh
 extern void WJZKernel_browser_tick(void);
 
 int WJZKernel_input_read(WJZKernel_input_event_t *event) {
+    WJZKernel_frame_tick();     /* 开发者模式: 每帧截图 (开关关闭时立即返回) */
     /* 阻塞等待事件。
      *
      * 这里只能用 `sti; hlt`, 绝不能在后面加 `cli`: 一旦 cli 之后带着
@@ -678,6 +691,7 @@ int WJZKernel_input_read(WJZKernel_input_event_t *event) {
 }
 
 int WJZKernel_input_poll(WJZKernel_input_event_t *events, int max_events) {
+    WJZKernel_frame_tick();
     int n = 0;
     while (n < max_events && pop_event(&events[n]))
         n++;

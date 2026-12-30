@@ -2,9 +2,11 @@
 """WJZOS 注册/统计服务器 (局域网可用)
 
 用法:
-    python reg_server.py [port]      # 默认 8080, 监听 0.0.0.0
+    python reg_server.py [port ...]  # 默认同时尝试 80 和 8080, 监听 0.0.0.0
+                                      # （80 被占用或无权限时自动跳过, 只用 8080）
 
 浏览器打开 http://<本机IP>:8080/ 看统计: 多少台设备、各自开机次数、版本。
+应用商店的分发接口与账户服务共用端口: GET /store/index 和 /store/<id>.elf。
 
 接口 (和内核 account.c 对得上):
     GET /api/register?device=..&name=..&email=..&ver=..&boots=..
@@ -12,6 +14,7 @@
 数据落在同目录 reg-store.json, 重启不丢。
 """
 import http.server, socketserver, sys, os, json, datetime, urllib.parse, hashlib, threading, socket
+import select, subprocess, time
 
 try:
     import account_portal
@@ -55,9 +58,15 @@ LATEST = {"version": read_version(),
 # 免得商店里看得见、点安装 404。
 STORE_DIR = os.path.join(BASE, "wwwroot", "store")
 STORE_APPS = [
-    {"id": "sysinfo", "name": "系统信息", "ver": "0.1.0", "desc": "内存、任务与时钟概览"},
-    {"id": "hello",   "name": "Hello",   "ver": "0.1.0", "desc": "最小的用户态程序"},
-    {"id": "vm",      "name": "虚拟机面板", "ver": "0.1.0", "desc": "读 CPUID 与文件, 看自己跑在哪"},
+    {"id": "files",   "name": "文件",       "ver": "0.1.21", "desc": "文件管理器：浏览目录、打开文本"},
+    {"id": "notes",   "name": "备忘录",     "ver": "0.1.21", "desc": "随手记录，保存到磁盘 /mnt/notes.txt"},
+    {"id": "calc",    "name": "计算器",     "ver": "0.1.21", "desc": "整数四则运算计算器"},
+    {"id": "browser", "name": "浏览器",     "ver": "0.1.21", "desc": "输入网址抓取网页并转为文本阅读"},
+    {"id": "monitor", "name": "监视器",   "ver": "0.1.0", "desc": "实时任务与内存概览（只读快照）"},
+    {"id": "sysinfo", "name": "系统信息",   "ver": "0.1.0",  "desc": "内存、任务与时钟概览"},
+    {"id": "hello",   "name": "Hello",      "ver": "0.1.0",  "desc": "最小的用户态程序"},
+    {"id": "vm",      "name": "虚拟机面板", "ver": "0.1.0",  "desc": "读 CPUID 与文件, 看自己跑在哪"},
+    {"id": "keyboard", "name": "虚拟键盘",   "ver": "0.1.0",  "desc": "中文拼音虚拟键盘：无声调拼音+容错、中英切换、候选词与地球菜单"},
 ]
 
 
@@ -104,6 +113,76 @@ def iso_info():
 
 def now():
     return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+# ---- 在线体验 WJZOS：本机 QEMU 虚拟机 + VNC WebSocket ----
+QEMU_EXE = r"E:\toolchain\msys64\clang64\bin\qemu-system-x86_64.exe"
+DEMO_WS_PORT = 6080
+DEMO_MON_PORT = 5557
+
+
+def demo_iso_path():
+    for fn in (os.path.join(SITE, "download", "wjzos-%s.iso" % LATEST["version"]),
+               os.path.join(SITE, "download", "wjzos-0.1.16.iso"),
+               os.path.join(BASE, "wjzos.iso")):
+        if os.path.isfile(fn):
+            return fn
+    return ""
+
+
+def demo_vm_online():
+    try:
+        s = socket.create_connection(("127.0.0.1", DEMO_WS_PORT), timeout=0.5)
+        s.close()
+        return True
+    except OSError:
+        return False
+
+
+def ensure_demo_vm():
+    """在线体验虚拟机未启动时自动拉起；已启动则直接复用。"""
+    if demo_vm_online():
+        return True
+    iso = demo_iso_path()
+    if not iso or not os.path.isfile(QEMU_EXE):
+        access("demo-vm-missing qemu=%s iso=%s" % (os.path.isfile(QEMU_EXE), bool(iso)))
+        return False
+    args = [
+        QEMU_EXE, "-M", "q35,usb=on", "-device", "usb-kbd", "-device", "usb-tablet",
+        "-cdrom", iso, "-m", "64", "-vga", "std", "-display", "none",
+        "-vnc", "127.0.0.1:2,websocket=%d" % DEMO_WS_PORT,
+        "-monitor", "tcp:127.0.0.1:%d,server,nowait" % DEMO_MON_PORT,
+    ]
+    try:
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                         close_fds=True)
+    except OSError as e:
+        access("demo-vm-start-error %s" % e)
+        return False
+    for _ in range(20):
+        time.sleep(0.25)
+        if demo_vm_online():
+            return True
+    return False
+
+
+def reset_demo_vm():
+    if not demo_vm_online():
+        ensure_demo_vm()
+    try:
+        s = socket.create_connection(("127.0.0.1", DEMO_MON_PORT), timeout=2)
+        s.settimeout(0.5)
+        try:
+            s.recv(4096)
+        except Exception:
+            pass
+        s.sendall(b"system_reset\n")
+        s.close()
+        return True
+    except OSError as e:
+        access("demo-reset-error %s" % e)
+        return False
 
 
 def access(msg):
@@ -191,6 +270,80 @@ class H(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+    def _proxy_ws(self, host, port):
+        """同源 WebSocket 反向代理：浏览器 /api/demo/ws -> QEMU 内置 VNC WebSocket。"""
+        handshaken = False
+        up = None
+        try:
+            up = socket.create_connection((host, port), timeout=5)
+            lines = ["GET / HTTP/1.1\r\n"]
+            for k, v in self.headers.items():
+                kl = k.lower()
+                if kl in ("host", "accept-encoding", "sec-websocket-extensions"):
+                    continue
+                lines.append("%s: %s\r\n" % (k, v))
+            lines.append("Host: %s:%d\r\n\r\n" % (host, port))
+            up.sendall("".join(lines).encode("latin-1", "replace"))
+            up.settimeout(5)
+            resp = b""
+            while b"\r\n\r\n" not in resp and len(resp) < 65536:
+                chunk = up.recv(4096)
+                if not chunk:
+                    break
+                resp += chunk
+            if not resp.startswith(b"HTTP/1.1 101"):
+                try:
+                    self._reply(502, json.dumps({"ok": False, "error": "在线体验虚拟机握手失败"}).encode(),
+                                "application/json; charset=utf-8")
+                except Exception:
+                    pass
+                return
+            self.close_connection = True
+            self.connection.sendall(resp)
+            handshaken = True
+            self.connection.setblocking(False)
+            up.setblocking(False)
+
+            def send_all(sock, data):
+                view = memoryview(data)
+                while view:
+                    try:
+                        n = sock.send(view)
+                        view = view[n:]
+                    except BlockingIOError:
+                        _, w, _ = select.select([], [sock], [], 10)
+                        if not w:
+                            raise OSError("write timeout")
+
+            while True:
+                r, _, _ = select.select([self.connection, up], [], [], 30)
+                if not r:
+                    continue
+                for s in r:
+                    try:
+                        data = s.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        return
+                    if not data:
+                        return
+                    send_all(up if s is self.connection else self.connection, data)
+        except Exception as e:
+            access("ws-proxy-error %s" % e)
+            if not handshaken:
+                try:
+                    self._reply(503, json.dumps({"ok": False, "error": "在线体验虚拟机暂不可用"}).encode(),
+                                "application/json; charset=utf-8")
+                except Exception:
+                    pass
+        finally:
+            if up is not None:
+                try:
+                    up.close()
+                except OSError:
+                    pass
+
     def _send_file(self, path, download_name=None):
         if not os.path.isfile(path):
             self._reply(404, json.dumps({"error": "not found", "path": os.path.basename(path)}).encode())
@@ -259,6 +412,23 @@ class H(http.server.BaseHTTPRequestHandler):
         d = load()
         p = urllib.parse.unquote(u.path)
 
+        if p == "/api/demo/status":
+            self._reply(200, json.dumps({"ok": True, "online": demo_vm_online()}).encode(),
+                        "application/json; charset=utf-8")
+            return
+        if p in ("/api/demo/ws", "/ws/vnc"):
+            upgrade = (self.headers.get("Upgrade") or "").lower()
+            if upgrade != "websocket":
+                self._reply(400, json.dumps({"ok": False, "error": "WebSocket upgrade required"}).encode(),
+                            "application/json; charset=utf-8")
+                return
+            if not ensure_demo_vm():
+                self._reply(503, json.dumps({"ok": False, "error": "在线体验虚拟机暂不可用"}).encode(),
+                            "application/json; charset=utf-8")
+                return
+            self._proxy_ws("127.0.0.1", DEMO_WS_PORT)
+            return
+
         if account_portal and account_portal.handle_get(self, p, q):
             return
 
@@ -281,8 +451,12 @@ class H(http.server.BaseHTTPRequestHandler):
             print("[update]", (q.get("device") or [""])[0], "ver=", (q.get("ver") or [""])[0])
             size, sha = iso_info()
             info = dict(LATEST, size=size, sha256=sha)
-            # 用请求里的 Host 拼下载地址: 从 127.0.0.1 / 192.168.x.x 访问都能下
+            # 用请求里的 Host 拼下载地址: 从 127.0.0.1 / 192.168.x.x 访问都能下。
+            # 老内核的 Host 头不带非默认端口, 缺端口时用监听端口补上, 否则清单里的
+            # 下载地址指向 80 端口, A/B 安装会卡在"连接服务器失败"。
             host = self.headers.get("Host") or "127.0.0.1"
+            if ":" not in host and self.server.server_address[1] != 80:
+                host = "%s:%d" % (host, self.server.server_address[1])
             info["url"] = "http://%s/wjzos-%s.iso" % (host, LATEST["version"])
             # A/B 自更新用的小包: 内核 + initrd, 不走整 ISO
             kfn = os.path.join(BASE, "wjzos-kernel.elf")
@@ -393,6 +567,12 @@ class H(http.server.BaseHTTPRequestHandler):
         raw = self.rfile.read(n) if n else b"{}"
         u = urllib.parse.urlparse(self.path)
         p = urllib.parse.unquote(u.path)
+        if p == "/api/demo/reset":
+            ok = reset_demo_vm()
+            self._reply(200 if ok else 503,
+                        json.dumps({"ok": bool(ok), "error": "" if ok else "在线体验虚拟机暂不可用"}).encode(),
+                        "application/json; charset=utf-8")
+            return
         if account_portal and account_portal.handle_post(self, p, raw):
             return
         try:
@@ -434,9 +614,10 @@ class S6(S):
 
 
 if __name__ == "__main__":
-    # 可以一次监听多个端口: python reg_server.py 80 8080
-    # 每个端口同时监听 IPv4 和 IPv6 (公网 IPv6 可用时, 外网能直接连)
-    ports = [int(a) for a in sys.argv[1:]] or [8080]
+    # 可一次监听多个端口: python reg_server.py 80 8080
+    # 默认双端口: 账户默认 endpoint 是 http://<本机IP> (80), 开发/浏览器常用 8080；
+    # 某一个端口绑定失败不影响其它端口。
+    ports = [int(a) for a in sys.argv[1:]] or [80, 8080]
     servers = []
     for port in ports:
         try:

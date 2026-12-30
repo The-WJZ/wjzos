@@ -15,15 +15,29 @@
 
 static char g_raw[RAW_MAX];
 static int  g_last_status;
+static int  g_last_redirect;   /* 跟随跳转链路里最后一个 3xx 状态码; 0 = 无跳转 */
+static char g_last_err[96];
 
 int WJZKernel_http_last_status(void) {
     return g_last_status;
+}
+
+int WJZKernel_http_last_redirect(void) {
+    return g_last_redirect;
+}
+
+void WJZKernel_http_last_err(char *dst, int max) {
+    if (!dst || max <= 0) return;
+    strncpy(dst, g_last_err, (size_t)(max - 1));
+    dst[max - 1] = 0;
 }
 
 static void set_err(char *err, int max, const char *msg) {
     if (!err || max <= 0) return;
     strncpy(err, msg, (size_t)(max - 1));
     err[max - 1] = 0;
+    strncpy(g_last_err, msg, sizeof(g_last_err) - 1);
+    g_last_err[sizeof(g_last_err) - 1] = 0;
 }
 
 static int ci_equal_n(const char *a, const char *b, int n) {
@@ -151,8 +165,11 @@ static int chunked_decode(char *body, int len) {
     return out;
 }
 
-static int http_once(const char *url, char *out, int out_max, int *out_len,
-                     char *err, int err_max) {
+static int http_once_t(const char *url, char *out, int out_max, int *out_len,
+                       char *err, int err_max, int tmo_ms) {
+    if (tmo_ms < 500) tmo_ms = 500;
+    if (tmo_ms > 10000) tmo_ms = 10000;
+    int recv_tmo = tmo_ms < 3000 ? tmo_ms : 3000;
     char host[128];
     char path[512];
     uint16_t port;
@@ -163,12 +180,12 @@ static int http_once(const char *url, char *out, int out_max, int *out_len,
     }
 
     uint32_t ip;
-    if (WJZKernel_net_resolve(host, &ip, 4000) != 0) {
+    if (WJZKernel_net_resolve(host, &ip, tmo_ms < 4000 ? tmo_ms : 4000) != 0) {
         set_err(err, err_max, "域名解析失败");
         return -1;
     }
 
-    if (WJZKernel_net_tcp_connect(ip, port, 5000) != 0) {
+    if (WJZKernel_net_tcp_connect(ip, port, tmo_ms) != 0) {
         set_err(err, err_max, "连接服务器失败");
         return -1;
     }
@@ -209,7 +226,7 @@ static int http_once(const char *url, char *out, int out_max, int *out_len,
             set_err(err, err_max, "发送请求失败");
             return -1;
         }
-    } else if (WJZKernel_net_tcp_send(req, rn, 5000) != 0) {
+    } else if (WJZKernel_net_tcp_send(req, rn, tmo_ms) != 0) {
         WJZKernel_net_tcp_close();
         set_err(err, err_max, "发送请求失败");
         return -1;
@@ -225,11 +242,11 @@ static int http_once(const char *url, char *out, int out_max, int *out_len,
             if (n > 0) { total += n; idle = 0; continue; }
             break;
         }
-        int n = WJZKernel_net_tcp_recv(g_raw + total, space, 3000);
+        int n = WJZKernel_net_tcp_recv(g_raw + total, space, recv_tmo);
         if (n > 0) { total += n; idle = 0; continue; }
         if (n < 0) break;
-        idle += 3000;
-        if (idle >= 9000) break;
+        idle += recv_tmo;
+        if (idle >= recv_tmo * 3) break;
     }
     if (use_tls) WJZKernel_tls_close();
     WJZKernel_net_tcp_close();
@@ -260,6 +277,7 @@ static int http_once(const char *url, char *out, int out_max, int *out_len,
 
     if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
         /* 找 Location */
+        g_last_redirect = status;
         char loc[512];
         loc[0] = 0;
         for (int i = 0; i + 1 < hlen; i++) {
@@ -283,17 +301,25 @@ static int http_once(const char *url, char *out, int out_max, int *out_len,
         }
         const char *scheme = use_tls ? "https" : "http";
         if (ci_equal_n(loc, "http://", 7) || ci_equal_n(loc, "https://", 8)) {
-            return http_once(loc, out, out_max, out_len, err, err_max);
+            return http_once_t(loc, out, out_max, out_len, err, err_max, tmo_ms);
         }
         /* 相对 / 协议相对地址: 拼回同一个主机 */
         char next[640];
         if (loc[0] == '/' && loc[1] == '/')
             snprintf(next, sizeof(next), "%s:%s", scheme, loc);
-        else if (loc[0] == '/')
-            snprintf(next, sizeof(next), "%s://%s%s", scheme, host, loc);
-        else
-            snprintf(next, sizeof(next), "%s://%s/%s", scheme, host, loc);
-        return http_once(next, out, out_max, out_len, err, err_max);
+        else if (loc[0] == '/') {
+            /* 相对地址必须把端口带回去(非默认端口，如 8080)，否则会连到默认端口 */
+            if ((!use_tls && port != 80) || (use_tls && port != 443))
+                snprintf(next, sizeof(next), "%s://%s:%u%s", scheme, host, (unsigned)port, loc);
+            else
+                snprintf(next, sizeof(next), "%s://%s%s", scheme, host, loc);
+        } else {
+            if ((!use_tls && port != 80) || (use_tls && port != 443))
+                snprintf(next, sizeof(next), "%s://%s:%u/%s", scheme, host, (unsigned)port, loc);
+            else
+                snprintf(next, sizeof(next), "%s://%s/%s", scheme, host, loc);
+        }
+        return http_once_t(next, out, out_max, out_len, err, err_max, tmo_ms);
     }
 
     int blen = total - body_off;
@@ -318,11 +344,26 @@ int WJZKernel_http_get(const char *url, char *out, int out_max, int *out_len,
     if (!out || out_max <= 1) return -1;
     out[0] = 0;
     if (out_len) *out_len = 0;
+    g_last_status = 0; g_last_redirect = 0; g_last_err[0] = 0;
     if (!WJZKernel_net_ready()) {
         set_err(err, err_max, "网卡没有就绪");
         return -1;
     }
-    return http_once(url, out, out_max, out_len, err, err_max);
+    return http_once_t(url, out, out_max, out_len, err, err_max, 5000);
+}
+
+/* 短超时版本: 应用商店拉清单等"连不上就快速回退"的场景用。 */
+int WJZKernel_http_get_timeout(const char *url, char *out, int out_max, int *out_len,
+                               char *err, int err_max, int tmo_ms) {
+    if (!out || out_max <= 1) return -1;
+    out[0] = 0;
+    if (out_len) *out_len = 0;
+    g_last_status = 0; g_last_redirect = 0; g_last_err[0] = 0;
+    if (!WJZKernel_net_ready()) {
+        set_err(err, err_max, "网卡没有就绪");
+        return -1;
+    }
+    return http_once_t(url, out, out_max, out_len, err, err_max, tmo_ms);
 }
 
 /* ── 流式下载 ───────────────────────────────────────────────────

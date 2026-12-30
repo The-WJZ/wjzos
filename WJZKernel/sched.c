@@ -37,6 +37,33 @@ static int g_ticks_since_switch = 0;
 static int g_in_switch = 0;            /* 防重入: switch 内部不要再 switch */
 static uint64_t g_current_cr3 = 0;
 
+/* SYSCALL 入口用: 当前任务内核栈顶 / 临时存用户 RSP (boot.S 引用) */
+uint64_t wjz_syscall_rsp0 = 0;
+uint64_t wjz_syscall_user_rsp = 0;
+
+extern void syscall64_entry(void);
+
+static inline void wrmsr(uint32_t msr, uint64_t val) {
+    uint32_t lo = (uint32_t)val, hi = (uint32_t)(val >> 32);
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
+}
+static inline uint64_t rdmsr(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+static inline void fxsave64(void *p) { __asm__ volatile("fxsave64 (%0)" : : "r"(p) : "memory"); }
+static inline void fxrstor64(void *p) { __asm__ volatile("fxrstor64 (%0)" : : "r"(p) : "memory"); }
+
+/* 打开 SYSCALL 指令: EFER.SCE + LSTAR + STAR (kernel CS=0x08, SS=0x10)
+ * + FMASK (入口清 IF, 防止换栈前被中断打断)。 */
+static void syscall_msr_init(void) {
+    wrmsr(0xC0000080, rdmsr(0xC0000080) | (1ULL << 0));   /* EFER.SCE */
+    wrmsr(0xC0000081, (uint64_t)0x08 << 32);               /* STAR: kernel CS */
+    wrmsr(0xC0000082, (uint64_t)(uintptr_t)&syscall64_entry); /* LSTAR */
+    wrmsr(0xC0000084, 0x200);                              /* FMASK: clear IF */
+}
+
 void WJZKernel_sched_init(void) {
     for (int i = 0; i < NUM_QUEUES; i++) {
         sched.head[i] = NULL;
@@ -46,6 +73,7 @@ void WJZKernel_sched_init(void) {
     }
     sched.current_level = 0;
     g_current_cr3 = WJZKernel_cpu_kernel_cr3();
+    syscall_msr_init();
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -152,6 +180,9 @@ uint64_t WJZKernel_sched_switch(uint64_t rsp) {
 
     WJZKernel_task_t *prev = g_current;
     if (prev) {
+        /* 内核本身用 -mno-sse 编译; 但用户态 CPython 大量用 XMM,
+         * 必须每个任务独立保存, 否则切去桌面/壳再切回来 XMM 全乱。 */
+        fxsave64(prev->fpu_state);
         prev->kstack_rsp = rsp;
         if (prev->state == WJZKERNEL_TASK_RUNNING) {
             queue_push(prev);         /* 让出后仍是可运行的 */
@@ -186,9 +217,16 @@ uint64_t WJZKernel_sched_switch(uint64_t rsp) {
         }
     }
 
-    /* 下一个从环 3 进来的中断用它的内核栈 */
+    /* 下一个从环 3 进来的中断用它的内核栈; SYSCALL 也从这里换栈 */
     if (next->kstack_top)
         WJZKernel_tss_set_rsp0(next->kstack_top);
+    wjz_syscall_rsp0 = next->kstack_top;
+
+    /* Linux TLS: FS base 是 MSR, 不随 CR3 切换, 必须手动换 */
+    wrmsr(0xC0000100, next->fs_base);
+
+    /* 恢复下一个任务的 x87/SSE 现场 */
+    fxrstor64(next->fpu_state);
 
     uint64_t next_rsp = next->kstack_rsp;
     if (next_rsp == 0) {

@@ -7,33 +7,21 @@
 
 #![no_std]
 
+mod apps;
 mod desktop;
+mod ffi;
 mod ui;
 
 use core::fmt::{self, Write};
 
-/* ===== 内核提供的 C 接口 (store.c 实现) ===== */
-extern "C" {
-    fn wjz_puts(s: *const u8);
-    fn wjz_putc(c: i32);
-    fn wjz_net_ready() -> i32;
-    fn wjz_http_get(url: *const u8, out: *mut u8, cap: i32, out_len: *mut i32) -> i32;
-    fn wjz_path_exists(path: *const u8) -> i32;
-    fn wjz_save_file(path: *const u8, data: *const u8, len: i32) -> i32;
-    fn wjz_load_file(path: *const u8, buf: *mut u8, cap: i32, out_len: *mut i32) -> i32;
-    fn wjz_run_file(path: *const u8) -> i32;
-    fn wjz_list_dir(dir: *const u8, idx: i32, name: *mut u8, max: i32, is_dir: *mut i32) -> i32;
-    fn wjz_ext2_ready() -> i32;
-    fn wjz_server() -> *const u8;
-    fn wjz_panic_halt(msg: *const u8) -> !;
-}
+use crate::ffi::*;
 
 /* ===== 常量 ===== */
 /* 服务器地址优先用账户页里配的那个 (wjz_server), 这里只是最后的兜底 */
 pub(crate) const DEFAULT_HOST: &[u8] = b"http://10.0.2.2:8080";
 const DEST_DISK: &[u8] = b"/mnt/apps";
 const DEST_RAM: &[u8] = b"/tmp";
-const MAX_PKG: usize = 64 * 1024;
+const MAX_PKG: usize = 512 * 1024;
 const MAX_INDEX: usize = 16 * 1024;
 const MAX_LINE: usize = 192;
 
@@ -507,12 +495,16 @@ unsafe fn cmd_install(o: &mut Out, id: &[u8]) {
 
 unsafe fn cmd_installed(o: &mut Out) {
     let _ = write!(o, "{}:\n", as_str(dest()));
+    /* dest() 是 Rust 字节切片，不是 NUL 结尾字符串；直接 as_ptr() 传给 C 会
+     * 读过尾部导致目录解析失败(明明有文件却显示空)。先拷进零填充缓冲。 */
+    let mut dpath = [0u8; 96];
+    zput(&mut dpath, dest());
     let mut i = 0;
     let mut shown = 0;
     loop {
         let mut name: [u8; 128] = [0; 128];
         let mut is_dir: i32 = 0;
-        let rc = wjz_list_dir(dest().as_ptr(), i, name.as_mut_ptr(), 128, &mut is_dir);
+        let rc = wjz_list_dir(dpath.as_ptr(), i, name.as_mut_ptr(), 128, &mut is_dir);
         if rc != 0 {
             break;
         }
@@ -541,6 +533,17 @@ unsafe fn cmd_run(o: &mut Out, id: &[u8]) {
         o.flush();
         return;
     }
+    /* Rust 系统监视器走桌面 GUI 槽位 6，而不是在终端背后直接画帧缓冲 */
+    if bytes_eq(id, b"monitor") {
+        let mut idz = [0u8; 24];
+        zput(&mut idz, id);
+        let _ = write!(o, "启动 {} (GUI 槽位 6) ...\n", as_str(cstr(path.as_ptr())));
+        o.flush();
+        let rc = wjz_gui_run_pkg(6, idz.as_ptr());
+        let _ = write!(o, "监视器已退出 ({})\n", rc);
+        o.flush();
+        return;
+    }
     let _ = write!(o, "启动 {} ...\n", as_str(cstr(path.as_ptr())));
     o.flush();
     let rc = wjz_run_file(path.as_ptr());
@@ -565,7 +568,7 @@ pub unsafe extern "C" fn wjz_store_run(argc: i32, argv: *const *const u8) {
     };
 
     if sub.is_empty() || bytes_eq(sub, b"ui") || bytes_eq(sub, b"gui") {
-        ui::run();
+        apps::store::run();
         return;
     }
     if bytes_eq(sub, b"help") || bytes_eq(sub, b"?") {

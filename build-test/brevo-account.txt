@@ -1,0 +1,5 @@
+WJZOS Brevo 账号（未提交到 Git，请勿上传/公开）
+邮箱: The-wjz@outlook.com
+密码: q#vG14H!et2zs8Y-ukPx6lX-
+注册状态（2026-12-20）: 已提交注册，Brevo 已向该邮箱发送确认链接；等待在 iPad Outlook 中点击确认。
+后续待办: 邮箱确认 -> 完善 Brevo 资料（可能需要手机验证） -> 验证发件地址 The-wjz@outlook.com -> 生成 SMTP key -> 写入 E:\wjzos\build-test\accounts-config.json

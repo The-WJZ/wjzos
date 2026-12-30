@@ -29,7 +29,7 @@
 #define CPIO_MODE_DIR   0040000     /* 目录 */
 #define CPIO_MODE_FILE  0100000     /* 普通文件 */
 
-#define INITRD_MAX_FILE (16 * 1024 * 1024)   /* ramfs 单个文件的合理上限 */
+#define INITRD_MAX_FILE (32 * 1024 * 1024)   /* 完整 CPython 二进制与标准库 zip */
 
 /* 8 位十六进制 → 值; 遇到非法字符返回 0 (cpio 头损坏时当空字段处理) */
 static uint32_t cpio_hex(const uint8_t *p, int n) {

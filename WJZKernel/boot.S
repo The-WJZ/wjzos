@@ -2140,6 +2140,7 @@ syscall_entry:
     call syscall_handler
     mov %rax, %rsp          /* 可能切到别的任务 */
 
+.Lsyscall_restore:
     pop %r15
     pop %r14
     pop %r13
@@ -2158,6 +2159,56 @@ syscall_entry:
 
     add $16, %rsp           /* 跳过 int_no / error_code */
     iretq
+
+/* 64 位 Linux syscall 指令入口 (MSR_LSTAR = syscall64_entry)
+ *
+ * SYSCALL 不会自动切换栈: 用户 RSP 还在 rsp 里, 必须先把用户 RSP 存到
+ * 全局暂存 (入口处 FMASK 已清 IF, 不会被中断打断), 再换到当前任务的
+ * 内核栈, 然后伪造一份和 int 0x80 完全相同的帧 —— 这样 syscall_handler
+ * 与返回路径 (出栈 + iretq) 可以共用。
+ * RCX/R11 被 SYSCALL 硬件改写为返回 RIP / RFLAGS, 按 Linux ABI 这两个
+ * 寄存器本来就由 syscall 破坏, 直接存进帧里即可。
+ */
+.global syscall64_entry
+syscall64_entry:
+    mov %rsp, wjz_syscall_user_rsp(%rip)
+    mov wjz_syscall_rsp0(%rip), %rsp
+    test %rsp, %rsp
+    jz .Lsyscall_bad_rsp
+
+    pushq $0x23                              /* ss */
+    pushq wjz_syscall_user_rsp(%rip)         /* 用户 rsp */
+    pushq %r11                               /* rflags */
+    pushq $0x1B                              /* cs */
+    pushq %rcx                               /* 返回 rip */
+    pushq $0                                 /* error_code */
+    pushq $0x80                              /* int_no: 复用统一分发 */
+    push %rax
+    push %rbx
+    push %rcx
+    push %rdx
+    push %rsi
+    push %rdi
+    push %rbp
+    push %r8
+    push %r9
+    push %r10
+    push %r11
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+
+    mov %rsp, %rdi
+    call syscall_handler
+    mov %rax, %rsp
+    jmp .Lsyscall_restore
+
+.Lsyscall_bad_rsp:
+    /* 理论上不该发生: 没有内核栈时停在这里, 比直接踩坏内存好排查 */
+    cli
+    hlt
+    jmp .Lsyscall_bad_rsp
 
 /* ═══════════════════════════════════════════════════════════════
  *  数据段

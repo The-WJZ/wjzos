@@ -44,6 +44,8 @@ IP_HOURLY_LIMIT = 20
 MAX_CODE_ATTEMPTS = 5
 
 PAGE_MAP = {
+    "/demo": "demo.html",
+    "/demo.html": "demo.html",
     "/register": "register.html",
     "/register.html": "register.html",
     "/account": "account.html",

@@ -12,7 +12,7 @@ INITRD = os.path.join(HERE, "initrd.cpio")
 OUT = os.path.join(HERE, "iso-tree", "boot")
 
 K_SLOT = 8 * 1024 * 1024
-I_SLOT = 4 * 1024 * 1024
+I_SLOT = 32 * 1024 * 1024
 
 
 def pad(src, dst, size):

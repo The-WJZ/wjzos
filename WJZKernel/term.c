@@ -209,6 +209,8 @@ static void switch_to(int idx) {
     save_tab(g_active);
     g_active = idx;
     load_tab(idx);
+    /* 画面快照换了: 历史回滚缓冲与旧可点击条目一并失效, 避免跨标签串历史 */
+    WJZKernel_console_reset_history();
     draw_bar();
     WJZKernel_cursor_show();
 }
@@ -232,7 +234,8 @@ static void create_tab(void) {
     strcpy(t->cwd, "/");
 
     g_active = idx;
-    WJZKernel_console_clear();              /* 只清控制台区域 */
+    WJZKernel_console_clear();              /* 只清控制台区域 (同时清历史缓冲) */
+    WJZKernel_console_reset_history();
     WJZKernel_console_set_cursor(0, 0);
     WJZKernel_shell_set_cwd("/");
 

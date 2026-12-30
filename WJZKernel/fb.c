@@ -20,10 +20,16 @@ static uint32_t g_soft_fb[1024 * 768] __attribute__((aligned(4096)));
 /* 浏览器串口帧流: 32x32 图块的脏标记。绘制函数顺手标脏,
  * 空闲时由主循环把脏块编码后经 COM1 发给 qemu-wasm。 */
 static uint8_t g_fb_dirty[64 * 64];
+static uint32_t g_fb_generation;
+
+uint32_t WJZKernel_fb_generation(void) {
+    return g_fb_generation;
+}
 
 static void fb_mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     WJZKernel_FB *fb = g_fb_ptr;
     if (!fb || !fb->valid || w == 0 || h == 0) return;
+    g_fb_generation++;
     if (x >= fb->width || y >= fb->height) return;
     if (w > fb->width - x) w = fb->width - x;
     if (h > fb->height - y) h = fb->height - y;

@@ -17,7 +17,7 @@
 
 /* 版本号只在这里写一次: 注册上报、更新清单、设置页、开机画面全用它。
  * 换版本时改这里 + build-test/version.txt (服务端清单也读那个文件)。 */
-#define WJZ_VERSION "0.1.20"
+#define WJZ_VERSION "0.1.22"
 
 /* ═══════════════════════════════════════════════════════════════
  *  klib — 内核自带的 freestanding libc 子集 (klib.c)
@@ -247,6 +247,13 @@ typedef struct WJZKernel_task {
     /* Linux 兼容 */
     bool          is_linux_elf;
     void         *linux_syscall_handler;
+    uint64_t      fs_base;          /* Linux TLS base (arch_prctl ARCH_SET_FS) */
+    uint64_t      mmap_base;        /* 匿名 mmap 的下一段虚拟地址 */
+    char          cwd[256];
+    uint8_t       fpu_state[512] __attribute__((aligned(16)));
+    uint64_t      elf_phdr;         /* 装载后的程序头虚拟地址 (for auxv) */
+    uint32_t      elf_phent;
+    uint32_t      elf_phnum;
 
     /* 统计 */
     uint64_t      vm_rss_kb;
@@ -300,7 +307,8 @@ typedef struct WJZKernel_vfs_ops {
      * 现在由 vfs_read 把 fd 的偏移传进来, 返回后按实际读到的字节推进。 */
     WJZKernel_ssize_t (*read)(void *file, void *buf, WJZKernel_size_t count,
                               WJZKernel_off_t offset);
-    WJZKernel_ssize_t (*write)(void *file, const void *buf, WJZKernel_size_t count);
+    WJZKernel_ssize_t (*write)(void *file, const void *buf, WJZKernel_size_t count,
+                                 WJZKernel_off_t offset);
     WJZKernel_off_t   (*seek)(void *file, WJZKernel_off_t offset, int whence);
     int      (*stat)(const char *path, void *st);
     int      (*mkdir)(const char *path, WJZKernel_mode_t mode);
@@ -325,6 +333,7 @@ typedef struct WJZKernel_vfs_file {
     int               flags;
     WJZKernel_off_t         offset;
     int               ref_count;
+    char              path[256];
 } WJZKernel_vfs_file_t;
 
 /* VFS 初始化 */
@@ -350,6 +359,12 @@ WJZKernel_off_t WJZKernel_vfs_seek(WJZKernel_fd_t fd, WJZKernel_off_t offset, in
 
 /* stat */
 int WJZKernel_vfs_stat(const char *path, void *st);
+
+/* 给 Linux ABI / CPython 用的小型元数据接口:
+ * size = 文件字节数, is_dir = 目录标志, mode = 0777/0666 风格 */
+int WJZKernel_vfs_path_info(const char *path, uint64_t *size, int *is_dir, int *mode);
+int WJZKernel_vfs_fd_info(WJZKernel_fd_t fd, uint64_t *size, int *is_dir, int *mode);
+const char *WJZKernel_vfs_fd_path(WJZKernel_fd_t fd);
 
 /* mkdir */
 int WJZKernel_vfs_mkdir(const char *path, WJZKernel_mode_t mode);
@@ -580,6 +595,7 @@ typedef struct {
     int btn_off, btn_n;                  /* 按键位偏移 / 位数 */
     int x_off, x_size, x_lmin, x_lmax;
     int y_off, y_size, y_lmin, y_lmax;
+    int wheel_off, wheel_size, wheel_lmin, wheel_lmax;  /* 滚轮 (usage 0x38, 有则 >0) */
     int report_id;
 } WJZKernel_hid_abs_t;
 
@@ -682,6 +698,22 @@ void WJZKernel_console_printf(const char *fmt, ...);
 void WJZKernel_console_get_cursor(int *x, int *y);
 void WJZKernel_console_set_cursor(int x, int y);
 
+/* 像素坐标 → 控制台格子; ok=0 表示不在终端文本区内 (标签栏/桌面等) */
+void WJZKernel_console_cell_at(int x, int y, int *row, int *col, int *ok);
+
+/* 回滚缓冲: 屏幕行 ↔ 历史行序号 serial; 滚轮; 清空历史 */
+void WJZKernel_console_serial_at_row(int row, int *serial, int *ok);
+int  WJZKernel_console_current_serial(void);
+void WJZKernel_console_wheel(int wheel);
+void WJZKernel_console_reset_history(void);
+
+/* 终端可点击区域映射 (click.c): help 命令名 / ls 目录项可点 */
+void WJZKernel_click_clear(void);
+void WJZKernel_click_drop_before(int min_serial);
+void WJZKernel_click_record_cmd(const char *name);
+void WJZKernel_click_record_entry(const char *name, int is_dir);
+void WJZKernel_click_mouse(int x, int y, uint32_t buttons);
+
 /* 顶部留白: 给标签栏让出最上面 px 像素 (只影响图形模式) */
 void WJZKernel_console_set_top_inset(int px);
 int  WJZKernel_console_top_inset(void);
@@ -704,6 +736,10 @@ void WJZKernel_shell_prompt(void);
 /* cwd 存取 (标签栏按标签保存/恢复工作目录) */
 void WJZKernel_shell_cwd_get(char *out, int n);
 void WJZKernel_shell_set_cwd(const char *p);
+
+/* 终端点击动作 (shell.c): 把命令填入输入行; 进入目录并刷新列表 */
+void WJZKernel_shell_fill_input(const char *cmd);
+void WJZKernel_shell_click_dir(const char *name);
 
 /* ═══════════════════════════════════════════════════════════════
  *  终端标签栏 (term.c)
@@ -939,10 +975,36 @@ WJZKernel_task_t *WJZKernel_task_at(int index);
 #define WJZKERNEL_USER_STACK_TOP   0x0000008800000000ULL
 #define WJZKERNEL_USER_STACK_SIZE  (2ULL * 1024 * 1024)
 
-/* 系统调用号 (int 0x80, rax=号, rdi/rsi/rdx/r10 传参) */
-#define WJZKERNEL_SYS_WRITE   0
-#define WJZKERNEL_SYS_EXIT    1
-#define WJZKERNEL_SYS_YIELD   3
+/* 系统调用号 (int 0x80, rax=号, rdi/rsi/rdx/r10 传参; r8=第五参) */
+#define WJZKERNEL_SYS_WRITE          0
+#define WJZKERNEL_SYS_EXIT           1
+#define WJZKERNEL_SYS_YIELD          3
+#define WJZKERNEL_SYS_VFS_LISTDIR    13
+#define WJZKERNEL_SYS_VFS_ISDIR      14
+#define WJZKERNEL_SYS_LOAD_FILE      15
+#define WJZKERNEL_SYS_SAVE_FILE      16
+#define WJZKERNEL_SYS_EXT2_READY     17
+#define WJZKERNEL_SYS_SETTINGS_GET   18
+#define WJZKERNEL_SYS_SETTINGS_SET   19
+#define WJZKERNEL_SYS_ACCOUNT_GET    20
+#define WJZKERNEL_SYS_HTTP_GET       29
+#define WJZKERNEL_SYS_NOW_MS         30
+#define WJZKERNEL_SYS_NET_READY      31
+#define WJZKERNEL_SYS_SERVER         32
+#define WJZKERNEL_SYS_HTTP_LAST_INFO 33  /* (err_buf, cap, redirect_out*) -> 最近状态码 */
+#define WJZKERNEL_SYS_GUI_ATTACH     40
+#define WJZKERNEL_SYS_GUI_SUBMIT     41
+#define WJZKERNEL_SYS_GUI_EVENT      42
+#define WJZKERNEL_SYS_GUI_CLOSE      43
+#define WJZKERNEL_SYS_GUI_ARG        44
+#define WJZKERNEL_SYS_GUI_NOTE_OPEN  45
+#define WJZKERNEL_SYS_GUI_NOTE_TAKE  46
+#define WJZKERNEL_SYS_GUI_REQUEST    47
+#define WJZKERNEL_SYS_MON_INFO       48
+#define WJZKERNEL_SYS_GUI_RUN_PKG    49
+#define WJZKERNEL_SYS_GUI_COMMIT     50
+#define WJZKERNEL_SYS_GUI_FOCUS_GET  51
+#define WJZKERNEL_SYS_GUI_FOCUS_SET  52
 
 /* 起一个用户态演示任务: tag 是它每轮打印的字符 ('A'/'B'...) */
 WJZKernel_task_t *WJZKernel_user_spawn(const char *name, char tag);
@@ -992,6 +1054,8 @@ int  WJZKernel_settings_boot(const char *key, int def);
 int  WJZKernel_settings_live(const char *key, int def);
 /* 改一项并立即落盘; val=-1 表示开关翻转 */
 int  WJZKernel_settings_set(const char *key, int val);
+/* 开发者模式「每帧截图」: 开关打开且画面有变化时保存一张 BMP */
+void WJZKernel_frame_tick(void);
 
 /* ═══════════════════════════════════════════════════════════════
  *  屏幕快照 (snap.c) — 行程压缩, 一块缓冲几十 KB 而不是 3MB

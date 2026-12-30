@@ -2,6 +2,8 @@
 
 **自研手机操作系统** — 从引导到 Shell 全栈自研：自研微内核 `WJZKernel` + 自研合成器 + 自研 Shell，不依赖 Linux 内核。
 
+> 最新版本文档以本节为准：当前版本为 **0.1.22**，发布状态见下方「0.1.22（2026-12-27）」一节；其余章节为历史记录，描述可能已过时。
+
 ```
   ╔═══════════════════════════════════╗
   ║         WJZOS v0.1.7              ║
@@ -10,6 +12,61 @@
 ```
 
 > **合并说明（2026-06-15）**：本仓库由 `wjzos_9th.zip`（基础版，148 文件）与 `wjzos_9th2.zip`（更新版，66 文件）合并而成。新版覆盖旧版中的同名文件，同时保留旧版独有的模块（apps、init、libwjz、compositor 等）。合并后共 152 个文件，含 9 个 bug 修复。
+
+## 0.1.22（2026-12-27）
+
+> 计划发布日期：2027-01-01。版本号取自 `WJZKernel/WJZKernel.h` 的 `WJZ_VERSION "0.1.22"`。
+
+### 新特性
+
+- **终端集成完整 CPython 3.15.3**：终端 `python` 命令，musl static-pie，标准库以 zip 随包附带，可直接跑脚本与 REPL。
+- **应用商店扩容**：可下载安装的独立 ring-3 应用共 9 项（`build-test/reg_server.py` 的 `STORE_APPS`）：files（文件）、notes（备忘录）、calc（计算器）、browser（浏览器）、monitor（系统监视器，Rust）、keyboard（中文拼音虚拟键盘）、sysinfo、hello、vm。
+  - 系统监视器 monitor：新增只读统计 syscall 48 取任务/内存快照；终端 `ps` 增加 RSS，新增 `top` 命令。
+  - 中文拼音虚拟键盘 keyboard：无声调拼音 + 容错、中英切换、候选词点选、地球菜单，已 QEMU 端到端验证通过（你好 / 再见 / 容错 / 候选点选 / English 切换 / 退格 / 保存 / 重启持久化）。
+- **7-Zip 25.01**：终端内 `7zz`（static PIE，已做 IRELATIVE→RELATIVE 重打），可压缩 / 列表 / 完整性测试 / 解压；CPython 逐文件 SHA-256 比对 ALL_MATCH。
+- **内核与 ABI**：3 个新 syscall（48 / 49 / 50：COMMIT / FOCUS_GET / FOCUS_SET，虚拟键盘使用）；VFS 偏移写 / rename；linux_abi 接通 rename / mkdir / rmdir / unlink 等。
+- **终端可点击交互**：`help` 命令名青色高亮可点击，点击自动填入输入行并回车执行；`ls` 目录项（含 `..`）蓝色可点击，点击自动执行 `cd`（含空格路径自动加引号回显）并清屏刷新列表；普通文件不触发；与桌面 / 键盘不冲突。改动：`WJZKernel/click.c`（新增）、`shell.c`、`console.c`、`term.c`、`WJZKernel.h`、`Makefile`、`build-test/kernel.sh`。
+- **内置浏览器 v2**（`build-test/user/browser_app.c`）：主页、地址栏输入 + 回车导航（自动补 `http://`）、网页抓取与中英文渲染、页面内链接点击跳转、后退 / 前进 / 刷新、滚动（j/k）、错误页提示（DNS / 连接失败）；经应用商店 `store install browser` 安装。仍为纯文本浏览器（无 JS / CSS 布局 / 图片），非 200 状态码不可区分，公网 HTTP/HTTPS 未实测。
+- **输入符号表修复**：`drivers/input.c` 两处 Shift 数字符号表顺序错误（`)!@#$%^&*(` → `!@#$%^&*()`），此前 USB/PS2 键盘 Shift+数字（`(` `)` `!` `@` 等）错位，现已实测 `python -c "print((1+2)*3)"` 输出 9。
+- **第三方许可随包附带**：ISO 内 `/licenses/` 与 initrd `/licenses/` 携带 CPython PSF、GRUB GPL-3.0、libchewing / 7-Zip LGPL-2.1、OFL 字体、MIT 图标字体、GNU Unifont OFL-1.1 / GPLv2+ 字体例外等许可文本；内嵌点阵字体 `font_cjk.bin` 由 GNU Unifont 18.0.02 生成（脚本 `tools/genfont_open.py`）。
+
+### 一键编译
+
+```bash
+# 在仓库根目录（Windows + MSYS2 / Git Bash）
+bash build-test/oneclick.sh          # 增量编译：内核 → initrd → 混合 ISO
+bash build-test/oneclick.sh clean    # 先 make clean
+# 或双击 build-iso.bat（等价封装）
+```
+
+产物：`build-test/wjzos-0.1.22.iso`（同时复制到 `build/`）。
+
+### QEMU 运行
+
+```bash
+qemu-system-x86_64 -M q35,usb=on -m 512 \
+  -cdrom build-test/wjzos-0.1.22.iso \
+  -device usb-kbd -device usb-tablet -serial stdio
+```
+
+- q35 必须带 `usb=on`，否则没有 USB 总线；键盘 / 指针分别挂 `usb-kbd` / `usb-tablet`。
+- UEFI 启动需关闭 Secure Boot（`bootx64.efi` 未签名）。
+
+### 下载与许可
+
+- 发行包说明：[docs/RELEASE-0.1.22.md](docs/RELEASE-0.1.22.md)；第三方组件清单：[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)；许可全文：[licenses/](licenses/)。
+- WJZOS 本体采用 MIT（[LICENSE](LICENSE)）；随包第三方组件的义务与文本见上述两份文件。
+
+### 已知限制
+
+- Node.js 本版未交付（结论见 `worklines/node/REPORT.md`）；官方 Firefox / Gecko 未支持（四道硬缺口仍成立，无运行证据，见 `worklines/firefox/REPORT-v2.md`）。
+- 内置浏览器 v2 已成内置文本浏览器：URL 导航 / 链接跳转 / 后退 / 前进 / 刷新 / 滚动 / 错误提示；纯文本、无 JS/CSS 布局/图片，非 200 状态码不可区分，公网 HTTP/HTTPS 未实测（见 `worklines/firefox/REPORT-browser-v2.md` §9）。
+- 观察项：全量回归中监视器应用曾出现 1 次用户态异常帧（RIP=0），重试未复现，静态审查 syscall 48/monitor 无越界，风险评级中低（见 `worklines/monitorfix/REPORT.md`）。
+- 商店应用需从应用商店服务器下载后才能运行；无 ext2 盘时装进内存盘，重启丢失。
+- 中文目录点击的现场复测受阻于 CPython `os.mkdir` 挂起（独立问题，非 click 缺陷，隔离线已证逻辑）。
+- ISO：`wjzos-0.1.22.iso`，136,073,216 字节（约 129.8 MB），SHA-256 `5bed57d60158a998d9c3bc51a6b7d7df6221badd0e2ec1d234798b431806d2fa`，以发布包内 `SHA256SUMS.txt` 为准。
+
+---
 
 **重大更新（2026-08-25）**：WJZOS 已切换到自研微内核 `WJZKernel`，移除 Linux 内核依赖。通过 `linux-compat` 兼容层运行 Linux ELF 二进制。内核启动内存占用目标 < 128MB。
 
