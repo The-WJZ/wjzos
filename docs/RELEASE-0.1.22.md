@@ -9,14 +9,18 @@
 ## 一、亮点
 
 - **终端集成完整 CPython 3.15.3**：终端 `python` 命令，musl static-pie，标准库以 zip 随包附带，可直接跑脚本与 REPL。
-- **应用商店扩容**：可下载安装的独立 ring-3 应用共 9 项（`build-test/reg_server.py` 的 `STORE_APPS`）：
-  - files（文件）、notes（备忘录）、calc（计算器）、browser（浏览器）
+- **修复 CPython `os.mkdir` 挂起**：补齐 linux_abi `mkdirat`（258）并修复终端点击映射；`python -c "import os;os.mkdir('pyabc')"` 正常返回，点击 `ls` 目录项（含中文目录）可 `cd` 进入，空白区域不误触。
+- **控制台回滚缓冲（scrollback）**：滚轮上下翻看历史、历史行可点击映射同步、表满后仍可点击、空白不误触；修复 USB HID 滚轮 usage 0x38 解析与回看历史时行坐标对齐。
+- **内置浏览器 v4**：非 200 状态码可见（404/500 红横幅、302→200 与 204 绿横幅、204 空正文专用提示）；支持 `<style>`/内联样式基础 CSS（color / font-weight / font-size px / text-align:center；tag、.class、tag.class、body、* 选择器）、`hr` 分隔线、`<img>` 带真实尺寸的占位框、h1–h6 排版与底部状态栏截断；公网 HTTP/HTTPS 实测可加载（HTTPS 走极简 TLS 1.2 套件、不校验证书，界面如实标注）。
+- **QuickJS 单线程 JS 引擎（不是 Node.js）**：新增终端 `quickjs [脚本.js | -e 表达式]`，initrd `/bin/quickjs`（1,233,528 B，static-pie），附示例 `/etc/hello.js`，上机实测文件脚本与 `-e` 均通过；应用商店同步上架 `quickjs`（可 `store install quickjs`）。内核 linux_abi readv/writev 补齐普通文件支持（musl stdio `fread` 依赖）。
+- **应用商店扩容**：可下载安装的独立 ring-3 应用共 10 项（`build-test/reg_server.py` 的 `STORE_APPS`）：
+  - files（文件）、notes（备忘录）、calc（计算器）、browser（浏览器 v4，55,840 B）
   - monitor（系统监视器，Rust）：只读统计 syscall 48 取任务/内存快照；终端 `ps` 增加 RSS，新增 `top`
   - keyboard（中文拼音虚拟键盘）：无声调拼音 + 容错、中英切换、候选词点选、地球菜单，已 QEMU 端到端验证通过
-  - sysinfo、hello、vm
-- **7-Zip 25.01**：终端内 `7zz`（static PIE，已做 IRELATIVE→RELATIVE 重打），可压缩 / 列表 / 完整性测试 / 解压；CPython 逐文件 SHA-256 比对 ALL_MATCH。
-- **内核与 ABI**：3 个新 syscall（48 / 49 / 50：COMMIT / FOCUS_GET / FOCUS_SET，虚拟键盘使用）；VFS 偏移写 / rename；linux_abi 接通 rename / mkdir / rmdir / unlink 等。
-- **第三方许可随包附带**：ISO 内 `/licenses/` 与 initrd `/licenses/` 携带 CPython PSF、GRUB GPL-3.0、libchewing / 7-Zip LGPL-2.1、OFL 字体、MIT 图标字体等许可文本。
+  - quickjs（QuickJS 单线程 JS 引擎，**不是 Node.js**）、sysinfo、hello、vm
+- **7-Zip 25.01**：终端内 `7zz`（static PIE，已做 IRELATIVE→RELATIVE 重打），可压缩 / 列表 / 完整性测试 / 解压；CPython 逐文件 SHA-256 比对 ALL_MATCH（7zz 绝对路径 `/bin/7zz` 回归通过）。
+- **内核与 ABI**：3 个新 syscall（48 / 49 / 50：COMMIT / FOCUS_GET / FOCUS_SET，虚拟键盘使用）；VFS 偏移写 / rename；linux_abi 接通 rename / mkdir / mkdirat / rmdir / unlink / readv / writev（普通文件）等；`http.c` 修复相对 302 重定向丢端口。
+- **第三方许可随包附带**：ISO 内 `/licenses/` 与 initrd `/licenses/` 各 17 个文件（16 份许可文本 + README）：CPython PSF、GRUB GPL-3.0、libchewing / 7-Zip LGPL-2.1、7-Zip 多许可、QuickJS MIT、OFL 字体、Unifont、MIT 图标字体，以及 CPython 内建 zlib/expat/bzip2/liblzma/sqlite3/libffi/zstd 许可；官网 `#licenses` 区块列出第三方源码地址。
 
 ## 二、升级说明（0.1.20 → 0.1.22）
 
@@ -37,29 +41,36 @@
 | 系统监视器 monitor：任务 / 内存只读快照 | 通过 | `worklines/apps/verify/qemu_monitor_run.log` |
 | 中文拼音虚拟键盘 keyboard：nihao→你好、zaijian→再见、容错 niaho、候选点选、English 切换、退格、保存、重启持久化 | 阶段 B+C 端到端通过；主线回归通过（store install keyboard/monitor、notes 输入、7-Zip ALL_MATCH、CPython hello.py、ps/top/mem、二次启动持久化） | `worklines/apps/verify/REPORT-keyboard.md`；串口 `worklines/apps/verify/keyboard-session-a.log`、`worklines/apps/verify/keyboard-session-b.log` |
 | 终端可点击交互：`help` 命令名点击填入并执行；`ls` 目录项（含 `..`）点击 `cd`（含空格路径自动加引号）并清屏刷新；普通文件不触发；与桌面/键盘不冲突 | 通过（A/B/C/D 空格/F + 输入修复） | `worklines/regression/REPORT-main-0.1.22.md` 第八章；`worklines/click/REPORT.md` §8/§9 |
-| 内置浏览器 v2：地址栏导航（自动补 `http://`）、抓取与中英文渲染、链接跳转、后退/前进/刷新、滚动（j/k）、错误页提示 | 通过；纯文本浏览器（无 JS/CSS 布局/图片），非 200 状态码不可区分，公网 HTTP/HTTPS 未实测 | `worklines/firefox/REPORT-browser-v2.md` §9；`worklines/regression/REPORT-main-0.1.22.md` 第八章 |
+| 内置浏览器 v4：404/500 红横幅、302→200 绿横幅、204 专属提示、`/page`、CSS 样式页（h1 居中蓝色/body 灰蓝/h3 紫色加粗/.note 橙棕加粗/行内 code/hr/图片占位/居中段落）、公网 `example.com` HTTP 200 577 字节、HTTPS 200 577 字节（`TLS1.2 极简套件，不校验证书`） | 逐张截图核对通过 | `worklines/final/verify/browser5.out`、`browser3.log`、`b3-404/500/redir/204/page/styled/example_http/example_https.png`；`worklines/browser3/REPORT.md` |
+| CPython `os.mkdir` 与中文目录点击端到端：`os.mkdir('pyabc')`→`PYABC`、点击 ASCII 目录进入 `/pyabc`、中文 `测试目录` 点击 `cd "测试目录"`、空白不误触 | 通过 | `worklines/mkdirfix/REPORT.md`、`worklines/final/verify/browser5.out` |
+| 控制台 scrollback：滚轮上下、回看历史行点击命中、表满后仍可点、空白不误触 | 通过 | `worklines/scrollback/REPORT.md`、`worklines/final/verify/scroll3.out`、`s3-*.png` |
+| QuickJS 单线程 JS 引擎（不是 Node.js）：`quickjs /etc/hello.js` 输出 `sum(1..100)=5050`、`fib(15)=610`、`QUICKJS_OK`；`quickjs -e "print(6*7)"`→`42`；商店安装 `quickjs.elf` 校验通过 | 通过（依据用户确认采用 QuickJS 替代 Node.js 交付） | `worklines/final/verify/browser5.out`、`b3-02b-quickjs.png`；`worklines/node/REPORT-continue.md` |
+| 7-Zip `/bin/7zz` 打包/测试/解压 + `python /etc/cmp7z.py` | 通过，ALL_MATCH | `worklines/final/verify/browser5.out`、`b3-02a-7zz.png`、`b3-02-cmp7z.png` |
 | 输入符号表修复：`drivers/input.c` Shift 数字符号表顺序（`)!@#$%^&*(` → `!@#$%^&*()`） | 通过；实测 `python -c "print((1+2)*3)"` 输出 9 | `worklines/regression/REPORT-main-0.1.22.md` 第八章 |
 
-### 3.2 明确未交付 / 基线不可行
+### 3.2 明确未交付 / 替代方案与限制（如实）
 
-- **Node.js**：本轮不能交付端到端运行；仅打通“静态 PIE C++ 用户态程序装载运行”这一前置环节。结论与阻滞点见 `worklines/node/REPORT.md`。
-- **Firefox / Gecko**：当前 0.1.22 基线不可行（动态 ELF 装载、BSD socket 网络层、真实线程、图形 / 内存预算四道硬缺口），本轮未打通，无 Firefox 运行证据。结论见 `worklines/firefox/REPORT-v2.md`。
-- **观察项**：全量回归中监视器应用曾出现 1 次用户态异常帧（RIP=0），重试未复现；静态审查 syscall 48/monitor 无越界，风险评级中低。见 `worklines/monitorfix/REPORT.md`。
-- **未闭环**：中文目录点击的现场复测受阻于 CPython `os.mkdir` 挂起（独立问题，非 click 缺陷，隔离线已证逻辑）。
-- 内置浏览器 v2 为纯文本浏览器：无 JS/CSS 布局/图片，非 200 状态码不可区分，公网 HTTP/HTTPS 未实测。
+- **Node.js**：本版不交付 Node.js；用户已确认改用 **QuickJS 单线程脚本引擎**作为脚本运行时交付（**不是 Node.js**，仅支持 ES2023 语言核心、无 Node 标准库与 npm），已上机实测通过并上架应用商店。
+- **Firefox / Gecko**：当前 0.1.22 基线不可行（动态 ELF 装载、BSD socket 网络层、真实线程、图形 / 内存预算四道硬缺口），用户已确认改为打磨自有内置浏览器 v4 路线；见 `worklines/firefox/REPORT-continue.md`。
+- **观察项**：全量回归中监视器应用曾出现 1 次用户态异常帧（RIP=0），本轮重试与最终回归未复现；静态审查 syscall 48/monitor 无越界，风险评级中低。见 `worklines/monitorfix/REPORT.md`。
+- **内置浏览器 v4 限制**：不执行 JavaScript；不加载真实图片像素（仅按 PNG IHDR 显示占位框与真实宽高）；CSS 仅支持 color / font-weight / font-size(px) / text-align:center 与基础选择器，无盒模型/浮动/flex；HTTPS 使用极简 TLS 1.2 套件且不校验证书。
 
 ## 四、ISO 校验和
 
 - ISO 文件：`wjzos-0.1.22.iso`
-- 字节数：`136073216`（约 129.8 MB）
-- SHA-256：`5bed57d60158a998d9c3bc51a6b7d7df6221badd0e2ec1d234798b431806d2fa`
+- 字节数：`137361408`（约 131.0 MB）
+- SHA-256：`7ac40587eb2e3e2c4c78b446cbdf6d66323dd0e13e2a2e563db4e9a1403e9e58`
+- 引导：BIOS + EFI 双 El Torito（`-b /boot/grub/i386-pc/eltorito.img`、`-e /efi.img` 校验通过）
 - 校验方式：在发布包目录执行 `sha256sum -c SHA256SUMS.txt`（Windows 可用 `certutil -hashfile wjzos-0.1.22.iso SHA256` 人工核对）。
 
 ## 五、第三方许可
 
-- 组件清单与义务说明：`THIRD-PARTY-NOTICES.md`
-- 许可全文目录：`licenses/`（CPython PSF、GRUB GPL-3.0、libchewing / 7-Zip LGPL-2.1、OFL-1.1 Noto Sans SC、MIT Fluent 图标字体、GNU Unifont OFL-1.1 / GPLv2+ 字体例外），共 9 个许可文本
-- 内嵌点阵字体 `font_cjk.bin` 已改用 **GNU Unifont 18.0.02** 生成（OFL-1.1 / GPLv2+ 字体例外，生成脚本 `tools/genfont_open.py`），许可文本随 ISO `/licenses/` 与 initrd `/licenses/` 附带。
+- 组件清单与义务说明：`THIRD-PARTY-NOTICES.md`（§9 打包核对与源码对应已勾选）
+- 许可全文目录：`licenses/` 共 17 个文件（16 份许可文本 + `README.md`），ISO `/licenses/` 与 initrd `/licenses/` 同步各 17 个文件：
+  - 运行时 / 工具链 / 字体：CPython PSF、GRUB GPL-3.0、libchewing / 7-Zip LGPL-2.1、7-Zip 多许可、QuickJS MIT（**不是 Node.js**）、OFL-1.1 Noto Sans SC、MIT Fluent 图标字体、GNU Unifont OFL-1.1 / GPLv2+ 字体例外
+  - CPython 内建第三方库：zlib、expat、bzip2、liblzma、sqlite3、libffi、zstd
+- 内嵌点阵字体 `font_cjk.bin` 已改用 **GNU Unifont 18.0.02** 生成（`tools/genfont_open.py`）。
+- 官网第三方组件源码地址区块：`site/index.html` `#licenses`（GRUB、CPython、libchewing、7-Zip、Unifont、QuickJS、Fluent 图标、WJZOS 源码），同步生成到 `site-public/dist/index.html`；WJZOS 源码仓库：`https://github.com/The-WJZ/wjzos`（0.1.22 已推送 `master`）。
 
 ## 六、发布包内容（`make_release.py` 产出）
 

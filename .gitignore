@@ -108,3 +108,5 @@ build-test/.ssh_srv*
 promo/vo/
 promo/vo_fix/
 build-test/webserve/
+
+build-test/initrd-root/

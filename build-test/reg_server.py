@@ -61,12 +61,13 @@ STORE_APPS = [
     {"id": "files",   "name": "文件",       "ver": "0.1.21", "desc": "文件管理器：浏览目录、打开文本"},
     {"id": "notes",   "name": "备忘录",     "ver": "0.1.21", "desc": "随手记录，保存到磁盘 /mnt/notes.txt"},
     {"id": "calc",    "name": "计算器",     "ver": "0.1.21", "desc": "整数四则运算计算器"},
-    {"id": "browser", "name": "浏览器",     "ver": "0.1.21", "desc": "输入网址抓取网页并转为文本阅读"},
+    {"id": "browser", "name": "浏览器",     "ver": "0.1.22", "desc": "浏览器 v4：状态码横幅、基础 CSS/排版与图片占位框，支持 HTTP/HTTPS"},
     {"id": "monitor", "name": "监视器",   "ver": "0.1.0", "desc": "实时任务与内存概览（只读快照）"},
     {"id": "sysinfo", "name": "系统信息",   "ver": "0.1.0",  "desc": "内存、任务与时钟概览"},
     {"id": "hello",   "name": "Hello",      "ver": "0.1.0",  "desc": "最小的用户态程序"},
     {"id": "vm",      "name": "虚拟机面板", "ver": "0.1.0",  "desc": "读 CPUID 与文件, 看自己跑在哪"},
     {"id": "keyboard", "name": "虚拟键盘",   "ver": "0.1.0",  "desc": "中文拼音虚拟键盘：无声调拼音+容错、中英切换、候选词与地球菜单"},
+    {"id": "quickjs", "name": "QuickJS 引擎", "ver": "2026-06-04", "desc": "QuickJS 单线程 JS 脚本引擎（不是 Node.js）：quickjs [脚本.js|-e 表达式]"},
 ]
 
 
