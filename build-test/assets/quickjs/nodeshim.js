@@ -1,0 +1,17 @@
+console.log('NODE_SHIM_START', process.platform, process.cwd());
+console.error('err-line');
+console.warn('warn-line');
+console.log('argv', JSON.stringify(process.argv));
+console.log('env', process.env.WJZOS, process.env.PLATFORM);
+var fs = require('fs');
+var os = require('os');
+console.log('os', os.platform(), os.cwd());
+fs.writeFileSync('/tmp/node_test.txt', 'hello-fs');
+console.log('fs-read', fs.readFileSync('/tmp/node_test.txt'), fs.existsSync('/tmp/node_test.txt'), fs.existsSync('/no/such'));
+var list = fs.readdirSync('/tmp');
+console.log('fs-list', list.length > 0, list.indexOf('node_test.txt') >= 0);
+module.exports.answer = 42;
+console.log('module', module.exports.answer, typeof exports);
+console.log('NODE_SHIM_OK');
+process.exit(0);
+console.log('SHOULD_NOT_PRINT');

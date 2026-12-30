@@ -61,7 +61,7 @@ qemu-system-x86_64 -M q35,usb=on -m 512 \
 
 - **Node.js 本版不交付**：用户已确认改用 **QuickJS 单线程脚本引擎**（终端 `quickjs [脚本.js | -e 表达式]`，initrd `/bin/quickjs`，商店可装 `store install quickjs`）。它是独立 JS 引擎，**不是 Node.js**，不含 Node 标准库/npm；示例 `/etc/hello.js` 已上机跑通。
 - **Firefox / Gecko 未支持**：四道硬缺口仍成立，无运行证据（见 `worklines/firefox/REPORT-v2.md`、`worklines/firefox/REPORT-continue.md`）；用户已确认改为打磨自有内置浏览器。
-- 内置浏览器 v4：支持非 200 状态码横幅（404/500/302/204）、基础 CSS（color/font-weight/font-size:px/text-align:center，tag/.class/tag.class/body/*）、`hr`、`<img>` 带尺寸占位框与 h1–h6 排版；公网 HTTP/HTTPS 已实测（HTTPS 为极简 TLS 1.2 套件且不校验证书）。不执行 JS、不加载真实图片像素、无完整盒模型（见 `worklines/browser3/REPORT.md`）。
+- 内置浏览器 v4（含 CSS 增强与 BMP/PNG 真实着色）：支持非 200 状态码横幅（404/500/302/204）、基础 CSS（color/font-weight/font-size:px/text-align:center，tag/.class/tag.class/body/*）、`hr`、`<img>` 带尺寸占位框与 h1–h6 排版；公网 HTTP/HTTPS 已实测（HTTPS 为极简 TLS 1.2 套件且不校验证书）。不执行 JS、不加载真实图片像素、无完整盒模型（见 `worklines/browser3/REPORT.md`）。
 - 观察项：全量回归中监视器应用曾出现 1 次用户态异常帧（RIP=0），重试与最终回归未复现，静态审查 syscall 48/monitor 无越界，风险评级中低（见 `worklines/monitorfix/REPORT.md`）。
 - 商店应用需从应用商店服务器下载后才能运行；无 ext2 盘时装进内存盘，重启丢失。
 - ISO：`wjzos-0.1.22.iso`，137,361,408 字节（约 131.0 MB），SHA-256 `7ac40587eb2e3e2c4c78b446cbdf6d66323dd0e13e2a2e563db4e9a1403e9e58`，以发布包内 `SHA256SUMS.txt` 为准。

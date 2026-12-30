@@ -2,9 +2,9 @@
   "version": "0.1.22",
   "file": "wjzos-0.1.22.iso",
   "iso_path": "E:\\wjzos\\build-test\\wjzos-0.1.22.iso",
-  "size_bytes": 137361408,
-  "size_bytes_human": "137,361,408",
+  "size_bytes": 137367552,
+  "size_bytes_human": "137,367,552",
   "size_human": "131.0 MB",
-  "sha256": "7AC40587EB2E3E2C4C78B446CBDF6D66323DD0E13E2A2E563DB4E9A1403E9E58",
+  "sha256": "32D10CD356A048E7ECD8BCEC150DECA47861C002F28706B45048EF2DEE3C90B6",
   "release_date": "2027-01-01"
 }

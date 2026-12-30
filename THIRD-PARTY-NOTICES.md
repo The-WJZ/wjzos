@@ -192,7 +192,7 @@ WJZOS 本体（内核、引导、终端、自研用户态应用）采用 **MIT**
 - [x] **其他字体**：Fluent 图标 MIT 全文、Noto Sans SC OFL 全文已随包。
 - [x] **Rust 依赖复核**：`userapps` / `ruststore` 的 `Cargo.lock` 无第三方 crate；主机端 wjz-settings 不参与发行。
 - [x] **图标素材**：`icos/` 99 个 `.ico` 已核对未进入发行物（0 个 .ico 于 initrd/iso/esp/ui-build，源码无引用），仅开发期素材（§7）。
-- [x] **打包核对**：2026-12-30 已核对最终构建 ISO 与 initrd：`iso-tree/licenses/` 17 个文件、`initrd-root/licenses/`（initrd.cpio）17 个文件；`/bin/quickjs` 1,233,528 B、`/etc/hello.js` 397 B、`/bin/7zz` 4,070,224 B、`/python/python` 12,142,688 B 均在包内；`licenses/README.md` 列出的 16 份许可文本全部随包，无 §8 开发期工具混入。
+- [x] **打包核对**：2026-12-30 已核对最终构建 ISO 与 initrd：`iso-tree/licenses/` 17 个文件、`initrd-root/licenses/`（initrd.cpio）17 个文件；`/bin/quickjs` 1,239,480 B、`/etc/hello.js` 397 B、`/etc/nodeshim.js` 约 650 B、`/bin/7zz` 4,070,224 B、`/python/python` 12,142,688 B 均在包内；`licenses/README.md` 列出的 16 份许可文本全部随包，无 §8 开发期工具混入。
 - [x] **源码对应**：官网 `site/index.html` 的 `#licenses` 区块与 `site-public/dist/index.html`（由 `site-public/build-public.py` 生成）已列出 GRUB、CPython、libchewing、7-Zip、Unifont、QuickJS 源码地址及 WJZOS 自身仓库 `https://github.com/The-WJZ/wjzos`。
 
 ## 10. 随包必须附带的许可文件清单（建议放 ISO `/licenses/` 或 initrd `/licenses/`）

@@ -125,6 +125,7 @@ if [ -f /e/wjzos/worklines/node/engines/quickjs/out/quickjs ]; then
   echo "initrd: 已放入 /bin/quickjs ($(stat -c %s "$ROOT/bin/quickjs") bytes)"
 fi
 if [ -f assets/quickjs/hello.js ]; then cp -f assets/quickjs/hello.js "$ROOT/etc/hello.js"; fi
+if [ -f assets/quickjs/nodeshim.js ]; then cp -f assets/quickjs/nodeshim.js "$ROOT/etc/nodeshim.js"; fi
 cp -f assets/7zip/a.txt assets/7zip/b.txt assets/7zip/blob.bin "$ROOT/etc/sample/"
 cp -f assets/7zip/cmp7z.py "$ROOT/etc/cmp7z.py"
 cp -f licenses/*.txt "$ROOT/licenses/" 2>/dev/null || true

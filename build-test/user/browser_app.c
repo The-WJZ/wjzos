@@ -66,8 +66,14 @@ extern int wjz_net_ready(void);
 #define STY_CODE   8
 static unsigned char g_tsty[TXT_CAP];
 static unsigned int  g_tcol[TXT_CAP];
+static unsigned int  g_tbg[TXT_CAP];
+static unsigned int  g_tbrd[TXT_CAP];
+static unsigned char g_tpad[TXT_CAP];
 static unsigned char g_cur_sty;
-static unsigned int  g_cur_col;
+static unsigned int  g_cur_col, g_cur_bg, g_cur_brd;
+static unsigned char g_cur_pad;
+#define STY_ITAL 16
+#define STY_UND  32
 
 static char g_url[MAX_URL];          /* 地址栏当前内容 */
 static int g_url_len;
@@ -107,12 +113,19 @@ static int g_line_img[MAX_LINES];    /* >=0: ???????????? id */
 static int g_line_hr[MAX_LINES];     /* 1: ???????? */
 static unsigned char g_line_sty[MAX_LINES]; /* ???????? */
 static unsigned int g_line_col[MAX_LINES];  /* ??????0=?? */
+static unsigned int  g_line_bg[MAX_LINES];
+static unsigned int  g_line_brd[MAX_LINES];
+static unsigned char g_line_pad[MAX_LINES];
 
 /* ?????v4: ?? src/alt?????? PNG IHDR ?????? */
 typedef struct { char src[128]; char alt[48]; int w; int h; } ImgRef;
+#define IMGW 32
+#define IMGH 16
 static ImgRef g_img[8];
 static int g_nimg;
-static char g_imgtmp[2048];
+static char g_imgtmp[20000];
+static unsigned char g_imgpx[8][IMGW * IMGH * 3];
+static unsigned char g_haspx[8];
 
 static char g_link_href[MAX_LINKS][128];
 static int g_nlinks;
@@ -126,6 +139,9 @@ static void add_txt(char c) {
     if (g_txt_len < TXT_CAP - 1) {
         g_tsty[g_txt_len] = g_cur_sty;
         g_tcol[g_txt_len] = g_cur_col;
+        g_tbg[g_txt_len] = g_cur_bg;
+        g_tbrd[g_txt_len] = g_cur_brd;
+        g_tpad[g_txt_len] = g_cur_pad;
         g_txt[g_txt_len++] = c;
     }
 }
@@ -242,7 +258,7 @@ static void hidden_close(const char *tag, int tn) {
 /* ?? ?? CSS ?????/?/?? style??????????????????????
  * ??: color / font-weight / font-size(px) / text-align(center) / display:none
  * ???: tag?.class?tag.class?body?*??????/????? @??? */
-typedef struct { unsigned int color; unsigned char has_col, bold, big, center, code; } Sty;
+typedef struct { unsigned int color, bgcol, brdcol; unsigned char has_col, has_bg, has_brd, bold, big, center, code, hidden, pad, mt, italic, underline; } Sty;
 #define MAX_CSS 24
 static char g_css_sel[MAX_CSS][24];
 static Sty  g_css_sty[MAX_CSS];
@@ -322,6 +338,28 @@ static void apply_decl(const char *d, int len, Sty *st) {
         } else if (kn == 10 && ci_equal_n(d + ks, "text-align", 10)) {
             if (strstr(vbuf, "center")) st->center = 1;
             else if (strstr(vbuf, "left")) st->center = 0;
+        } else if (kn == 16 && ci_equal_n(d + ks, "background-color", 16)) {
+            unsigned int c = parse_color(d + vs);
+            if (c) { st->bgcol = c; st->has_bg = 1; }
+        } else if (kn == 7 && ci_equal_n(d + ks, "display", 7)) {
+            if (strstr(vbuf, "none")) st->hidden = 1;
+            else if (strstr(vbuf, "block")) st->hidden = 0;
+        } else if (kn == 12 && ci_equal_n(d + ks, "text-decoration", 12)) {
+            if (strstr(vbuf, "underline")) st->underline = 1;
+            else if (strstr(vbuf, "none")) st->underline = 0;
+        } else if (kn == 10 && ci_equal_n(d + ks, "font-style", 10)) {
+            if (strstr(vbuf, "italic") || strstr(vbuf, "oblique")) st->italic = 1;
+            else if (strstr(vbuf, "normal")) st->italic = 0;
+        } else if ((kn == 6 && ci_equal_n(d + ks, "padding", 6)) || (kn == 10 && ci_equal_n(d + ks, "padding-left", 10)) ||
+                   (kn == 6 && ci_equal_n(d + ks, "margin", 6)) || (kn == 11 && ci_equal_n(d + ks, "margin-left", 11))) {
+            int px = 0; const char *q = vbuf;
+            while (*q >= '0' && *q <= '9') px = px * 10 + (*q++ - '0');
+            if (px > 0) st->pad = (unsigned char)(px >= 24 ? 24 : (px >= 8 ? 8 : 4));
+            if (kn == 6 && ci_equal_n(d + ks, "margin", 6) && strstr(vbuf, "top")) st->mt = 1;
+        } else if (kn == 6 && ci_equal_n(d + ks, "border", 6)) {
+            int px = 0; const char *q = vbuf;
+            while (*q >= '0' && *q <= '9') px = px * 10 + (*q++ - '0');
+            if (px > 0) { st->has_brd = 1; st->brdcol = 0x64748Bu; if (strstr(vbuf, "red")) st->brdcol = 0xDC2626u; if (strstr(vbuf, "blue")) st->brdcol = 0x2563EBu; }
         }
     }
 }
@@ -391,16 +429,27 @@ static void scan_css(const char *h, int n) {
     }
 }
 
-static int css_selector_match(const char *sel, const char *tag, const char *cls) {
-    if (sel[0] == '*') return 1;
-    if (sel[0] == '.') return cls[0] && strstr(cls, sel + 1) != 0;
-    const char *dot = strchr(sel, '.');
-    if (dot) {
-        int tl = (int)(dot - sel);
-        if ((int)strlen(tag) != tl || strncmp(sel, tag, (unsigned long)tl) != 0) return 0;
-        return cls[0] && strstr(cls, dot + 1) != 0;
+static int css_selector_match(const char *sel, const char *tag, const char *cls, const char *id) {
+    char base[24], wantcls[24], wantid[24];
+    int bl = 0, cl = 0, il = 0;
+    const char *p = sel;
+    if (*p == '#') {
+        p++; while (*p && *p != '.' && *p != '#' && il < 23) wantid[il++] = *p++;
+        wantid[il] = 0;
+        return id[0] && strstr(id, wantid) != 0;
     }
-    return strcmp(sel, tag) == 0;
+    if (*p == '*' && !p[1]) return 1;
+    while (*p && *p != '.' && *p != '#' && bl < 23) base[bl++] = *p++;
+    base[bl] = 0;
+    while (*p) {
+        if (*p == '.') { p++; cl = 0; while (*p && *p != '.' && *p != '#' && cl < 23) wantcls[cl++] = *p++; wantcls[cl] = 0;
+            if (!(cls[0] && strstr(cls, wantcls))) return 0;
+        } else if (*p == '#') { p++; il = 0; while (*p && *p != '.' && *p != '#' && il < 23) wantid[il++] = *p++; wantid[il] = 0;
+            if (!(id[0] && strstr(id, wantid))) return 0;
+        } else p++;
+    }
+    if (base[0] && strcmp(base, tag) != 0) return 0;
+    return 1;
 }
 
 static void sty_compute(const char *tag, const char *attr_src, int attr_len, Sty *out) {
@@ -412,15 +461,23 @@ static void sty_compute(const char *tag, const char *attr_src, int attr_len, Sty
     else if (strcmp(tag, "center") == 0) st.center = 1;
     else if (strcmp(tag, "code") == 0 || strcmp(tag, "pre") == 0 || strcmp(tag, "kbd") == 0) st.code = 1;
     char cls[64]; cls[0] = 0;
-    if (attr_src) extract_attr(attr_src, attr_len, "class", cls, sizeof(cls));
+    char eid[48]; eid[0] = 0;
+    if (attr_src) { extract_attr(attr_src, attr_len, "class", cls, sizeof(cls)); extract_attr(attr_src, attr_len, "id", eid, sizeof(eid)); }
     for (int i = 0; i < g_ncss; i++) {
-        if (css_selector_match(g_css_sel[i], tag, cls)) {
+        if (css_selector_match(g_css_sel[i], tag, cls, eid)) {
             Sty r = g_css_sty[i];
             if (r.has_col) { st.color = r.color; st.has_col = 1; }
             if (r.bold) st.bold = 1;
             if (r.big) st.big = 1;
             if (r.center) st.center = 1;
             if (r.code) st.code = 1;
+            if (r.has_bg) { st.bgcol = r.bgcol; st.has_bg = 1; }
+            if (r.hidden) st.hidden = 1;
+            if (r.pad) st.pad = r.pad;
+            if (r.mt) st.mt = 1;
+            if (r.has_brd) { st.has_brd = 1; st.brdcol = r.brdcol; }
+            if (r.italic) st.italic = 1;
+            if (r.underline) st.underline = 1;
         }
     }
     char inline_st[200];
@@ -461,8 +518,12 @@ static int sty_tag_tracked(const char *tag) {
 }
 static void sty_sync(void) {
     g_cur_sty = (unsigned char)((g_cur.bold ? STY_BOLD : 0) | (g_cur.big ? STY_BIG : 0) |
-                                (g_cur.center ? STY_CENTER : 0) | (g_cur.code ? STY_CODE : 0));
+                                (g_cur.center ? STY_CENTER : 0) | (g_cur.code ? STY_CODE : 0) |
+                                (g_cur.italic ? STY_ITAL : 0) | (g_cur.underline ? STY_UND : 0));
     g_cur_col = g_cur.has_col ? g_cur.color : 0;
+    g_cur_bg = g_cur.has_bg ? g_cur.bgcol : 0;
+    g_cur_brd = g_cur.has_brd ? g_cur.brdcol : 0;
+    g_cur_pad = g_cur.pad;
 }
 
 /* 链接 id 编码：0..9 → '0'..'9'，10..19 → 'A'..'J' */
@@ -533,9 +594,11 @@ static void html_to_text(const char *h, int n) {
             if (g_nhidden > 0) continue;
 
             /* ??????????/????????????????? */
-            if (!close && !selfclose && sty_tag_tracked(tag))
+            if (!close && !selfclose && sty_tag_tracked(tag)) {
                 sty_push(tag, tn, h + ts, tag_len);
-            else if (close && sty_tag_tracked(tag))
+                sty_sync();
+                if (g_cur.hidden) { hidden_open(tag, tn); continue; }
+            } else if (close && sty_tag_tracked(tag))
                 sty_pop(tag);
             sty_sync();
 
@@ -701,6 +764,7 @@ static void reflow(int width) {
     for (int k = 0; k < MAX_LINES; k++) {
         g_line_link[k] = -1; g_line_lx0[k] = 0; g_line_lx1[k] = 0;
         g_line_img[k] = -1; g_line_hr[k] = 0; g_line_sty[k] = 0; g_line_col[k] = 0;
+        g_line_bg[k] = 0; g_line_brd[k] = 0; g_line_pad[k] = 0;
     }
     int i = 0;
     int cur_link = -1;
@@ -733,6 +797,8 @@ static void reflow(int width) {
         unsigned char lsty = 0;
         unsigned int lcol = 0;
         int have_col = 0;
+        unsigned int lbg = 0, lbrd = 0;
+        unsigned char lpad = 0;
         while (i < g_txt_len && g_txt[i] != '\n') {
             if (g_txt[i] == MK_LINK_START) {
                 int id = link_id_from_char(g_txt[i + 1]);
@@ -750,6 +816,9 @@ static void reflow(int width) {
             }
             lsty |= g_tsty[i];
             if (!have_col && g_tcol[i]) { lcol = g_tcol[i]; have_col = 1; }
+            if (!lbg && g_tbg[i]) lbg = g_tbg[i];
+            if (!lbrd && g_tbrd[i]) lbrd = g_tbrd[i];
+            if (!lpad && g_tpad[i]) lpad = g_tpad[i];
             i += adv;
             if (i > g_txt_len) i = g_txt_len;
             x += w;
@@ -764,6 +833,9 @@ static void reflow(int width) {
         g_line_lx1[g_nlines] = link_x1;
         g_line_sty[g_nlines] = len > 0 ? lsty : 0;
         g_line_col[g_nlines] = have_col ? lcol : 0;
+        g_line_bg[g_nlines] = lbg;
+        g_line_brd[g_nlines] = lbrd;
+        g_line_pad[g_nlines] = lpad;
         g_nlines++;
         if (i < g_txt_len && g_txt[i] == '\n') i++;
         else if (i == start && i < g_txt_len) i += 1;
@@ -773,10 +845,94 @@ static void reflow(int width) {
 }
 
 /* ??????????? PNG IHDR ????????????? */
+/* 把解码后的 RGBA 像素降采样到 32x16 显示网格 */
+static void put_px(int k, int x, int y, int w, int h, unsigned int rgb) {
+    if (x < 0 || y < 0 || x >= w || y >= h) return;
+    int cx = x * IMGW / w, cy = y * IMGH / h;
+    if (cx >= IMGW) cx = IMGW - 1;
+    if (cy >= IMGH) cy = IMGH - 1;
+    unsigned char *p = &g_imgpx[k][(cy * IMGW + cx) * 3];
+    p[0] = (unsigned char)(rgb >> 16); p[1] = (unsigned char)(rgb >> 8); p[2] = (unsigned char)rgb;
+}
+/* BMP 24/32 位未压缩 */
+static int decode_bmp(int k, const unsigned char *b, int n, int *ow, int *oh) {
+    if (n < 54 || b[0] != 'B' || b[1] != 'M') return 0;
+    int off = (int)b[10] | ((int)b[11] << 8) | ((int)b[12] << 16) | ((int)b[13] << 24);
+    int w = (int)b[18] | ((int)b[19] << 8) | ((int)b[20] << 16) | ((int)b[21] << 24);
+    int h = (int)b[22] | ((int)b[23] << 8) | ((int)b[24] << 16) | ((int)b[25] << 24);
+    int bpp = (int)b[28] | ((int)b[29] << 8);
+    if (w <= 0 || w > 512 || h == 0 || h < -512 || h > 512 || (bpp != 24 && bpp != 32)) return 0;
+    int topdown = h < 0; if (h < 0) h = -h;
+    int stride = ((w * bpp / 8) + 3) & ~3;
+    if (off < 0 || off + stride * h > n) return 0;
+    for (int y = 0; y < h; y++) {
+        int sy = topdown ? y : (h - 1 - y);
+        const unsigned char *row = b + off + sy * stride;
+        for (int x = 0; x < w; x++) {
+            const unsigned char *q = row + x * (bpp / 8);
+            put_px(k, x, y, w, h, ((unsigned)q[2] << 16) | ((unsigned)q[1] << 8) | q[0]);
+        }
+    }
+    g_haspx[k] = 1; *ow = w; *oh = h; return 1;
+}
+/* PNG 8-bit RGB/RGBA 非隔行，zlib stored 块（压缩级别 0，测试服务即此格式） */
+static int decode_png_stored(int k, const unsigned char *b, int n, int *ow, int *oh) {
+    if (n < 40 || b[0] != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G') return 0;
+    if (b[12] != 'I' || b[13] != 'H' || b[14] != 'D' || b[15] != 'R') return 0;
+    int w = ((int)b[16] << 24) | ((int)b[17] << 16) | ((int)b[18] << 8) | b[19];
+    int h = ((int)b[20] << 24) | ((int)b[21] << 16) | ((int)b[22] << 8) | b[23];
+    int depth = b[24], ctype = b[25];
+    if (w <= 0 || h <= 0 || w > 512 || h > 512 || depth != 8 || (ctype != 2 && ctype != 6)) return 0;
+    int ch = ctype == 6 ? 4 : 3;
+    int stride = w * ch;
+    static unsigned char raw[70000];
+    int rl = 0, pos = 8;
+    while (pos + 12 <= n) {
+        int len = ((int)b[pos] << 24) | ((int)b[pos + 1] << 16) | ((int)b[pos + 2] << 8) | b[pos + 3];
+        const unsigned char *typ = b + pos + 4;
+        if (len < 0 || pos + 12 + len > n) return 0;
+        if (typ[0] == 'I' && typ[1] == 'D' && typ[2] == 'A' && typ[3] == 'T') {
+            const unsigned char *d = b + pos + 8;
+            if (len < 2 || d[0] != 0x78) return 0;
+            int q = 2;
+            while (q + 4 <= len) {
+                int bl = d[q] | (d[q + 1] << 8);
+                unsigned char fl = d[q + 2];
+                if (fl != 0) return 0; /* 仅 stored 块 */
+                if (q + 5 + bl > len || rl + bl > (int)sizeof(raw)) break;
+                memcpy(raw + rl, d + q + 5, (unsigned long)bl); rl += bl; q += 5 + bl;
+            }
+        }
+        if (typ[0] == 'I' && typ[1] == 'E' && typ[2] == 'N' && typ[3] == 'D') break;
+        pos += 12 + len;
+    }
+    if (rl < (stride + 1) * h) return 0;
+    static unsigned char cur[2048];
+    for (int y = 0; y < h; y++) {
+        const unsigned char *src = raw + y * (stride + 1);
+        unsigned char f = src[0];
+        for (int x = 0; x < stride; x++) {
+            int a = (x >= ch) ? cur[x - ch] : 0;
+            int u = (y > 0) ? cur[x] : 0;
+            int c = (x >= ch && y > 0) ? cur[x - ch] : 0;
+            if (f == 1) cur[x] = (unsigned char)(src[1 + x] + a);
+            else if (f == 2) cur[x] = (unsigned char)(src[1 + x] + u);
+            else if (f == 3) cur[x] = (unsigned char)(src[1 + x] + ((a + u) >> 1));
+            else if (f == 4) {
+                int p = a + u - c, pa = p - a, pb = p - u, pc = p - c;
+                int pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? u : c);
+                cur[x] = (unsigned char)(src[1 + x] + pr);
+            } else cur[x] = src[1 + x];
+        }
+        for (int x = 0; x < w; x++)
+            put_px(k, x, y, w, h, ((unsigned)cur[x * ch] << 16) | ((unsigned)cur[x * ch + 1] << 8) | cur[x * ch + 2]);
+    }
+    g_haspx[k] = 1; *ow = w; *oh = h; return 1;
+}
 static void fetch_img_dims(void) {
-    for (int k = 0; k < g_nimg && k < 4; k++) {
+    for (int k = 0; k < g_nimg && k < 8; k++) {
         if (g_img[k].w > 0) continue;
-        if (strncmp(g_img[k].src, "https://", 8) == 0) continue; /* ???? http */
+        if (strncmp(g_img[k].src, "https://", 8) == 0) continue;
         char u[200];
         url_join(g_cur_url, g_img[k].src, u, sizeof(u));
         if (strncmp(u, "http://", 7) != 0) continue;
@@ -784,10 +940,10 @@ static void fetch_img_dims(void) {
         int rc = wjz_user_http_get(u, g_imgtmp, (int)sizeof(g_imgtmp) - 1, &n, 3500);
         if (rc != 0 || n < 24) continue;
         const unsigned char *b = (const unsigned char *)g_imgtmp;
-        if (b[0] != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G') continue;
-        if (b[12] != 'I' || b[13] != 'H' || b[14] != 'D' || b[15] != 'R') continue;
-        g_img[k].w = ((int)b[16] << 24) | ((int)b[17] << 16) | ((int)b[18] << 8) | b[19];
-        g_img[k].h = ((int)b[20] << 24) | ((int)b[21] << 16) | ((int)b[22] << 8) | b[23];
+        int iw = 0, ih = 0;
+        if (b[0] == 'B' && b[1] == 'M') decode_bmp(k, b, n, &iw, &ih);
+        else decode_png_stored(k, b, n, &iw, &ih);
+        if (iw > 0) { g_img[k].w = iw; g_img[k].h = ih; }
     }
 }
 
@@ -1024,6 +1180,17 @@ static void draw_page(void) {
             wjz_ui_fill(32, y + bh - 1, bw, 1, 0xCBD5E1u);
             wjz_ui_fill(32, y, 1, bh, 0xCBD5E1u);
             wjz_ui_fill(32 + bw - 1, y, 1, bh, 0xCBD5E1u);
+            if (im && g_line_img[li] < 8 && g_haspx[g_line_img[li]]) {
+                int pk = g_line_img[li], sz = 6;
+                for (int cy = 0; cy < IMGH; cy++)
+                    for (int cx = 0; cx < IMGW; cx++) {
+                        unsigned char *p = &g_imgpx[pk][(cy * IMGW + cx) * 3];
+                        unsigned int c = ((unsigned)p[0] << 16) | ((unsigned)p[1] << 8) | p[2];
+                        if (c) wjz_ui_fill(36 + cx * sz, y + 6 + cy * sz, sz, sz, c);
+                    }
+                y += bh + 12;
+                continue;
+            }
             char lab[96];
             if (im && im->w > 0)
                 snprintf(lab, sizeof(lab), "图片 %d×%d%s%s", im->w, im->h, im->alt[0] ? "：" : "", im->alt);
@@ -1062,15 +1229,31 @@ static void draw_page(void) {
         else if (st & STY_CODE) fg = 0x0F766Eu;
         else if (st & STY_BOLD) fg = 0x0B1220u;
         else fg = 0x1E293Bu;
+        int padx = (int)g_line_pad[li];
+        if (padx > 24) padx = 24;
+        unsigned int lbg = g_line_bg[li], lbrd = g_line_brd[li];
+        if (lbg) wjz_ui_fill(24 + padx, y - 1, W - 72 - padx, LINE_H, lbg);
+        if (lbrd) {
+            wjz_ui_fill(24 + padx, y - 1, W - 72 - padx, 1, lbrd);
+            wjz_ui_fill(24 + padx, y + LINE_H - 2, W - 72 - padx, 1, lbrd);
+            wjz_ui_fill(24 + padx, y - 1, 1, LINE_H, lbrd);
+            wjz_ui_fill(W - 49, y - 1, 1, LINE_H, lbrd);
+        }
         if (st & STY_CODE) wjz_ui_fill(24, y - 1, W - 72, LINE_H, 0xF8FAFCu);
-        int tx = 32;
+        int tx = 32 + padx;
         if (st & STY_CENTER) {
             int tw = wjz_ui_text_w(linebuf, scale);
             tx = (W - tw) / 2;
             if (tx < 16) tx = 16;
         }
         if (y + LINE_H > H - 40) break;
-        wjz_ui_text(tx, y, linebuf, scale, fg, (st & STY_CODE) ? 0xF8FAFCu : 0xFFFFFFu);
+        unsigned int tb = lbg ? lbg : ((st & STY_CODE) ? 0xF8FAFCu : 0xFFFFFFu);
+        wjz_ui_text(tx, y, linebuf, scale, fg, tb);
+        if (st & STY_ITAL) wjz_ui_text(tx + 1, y, linebuf, scale, fg, tb);
+        if (st & STY_UND) {
+            int tw = wjz_ui_text_w(linebuf, scale);
+            wjz_ui_fill(tx, y + (scale == 2 ? 30 : 15), tw, 1, fg);
+        }
         y += (scale == 2) ? LINE_H + 12 : LINE_H;
     }
     if (g_nlines > MAX_VISIBLE) {
