@@ -54,7 +54,7 @@ CHEW_SRC = chewing/src/compat.c chewing/src/chewingio.c \
 C_SRC = main.c klib.c mm.c sched.c task.c vfs.c ipc.c \
         idt.c timer.c device.c console.c shell.c click.c \
         fb.c font.c cursor.c cpu.c usermode.c term.c settings_core.c account.c \
-        dialog.c bootanim.c sha256.c desktop.c gui.c heap.c snap.c chewing_port.c ime.c libc/shim.c pci.c net.c http.c html.c tls.c \
+        dialog.c bootanim.c sha256.c desktop.c gui.c heap.c snap.c chewing_port.c ime.c libc/shim.c pci.c net.c http.c html.c tls.c tls_x509.c \
         dhcp.c py.c initrd.c virtio_blk.c ext2.c store.c iso9660.c bootslot.c linux_abi.c \
         $(CHEW_SRC) \
         drivers/display.c drivers/input.c drivers/storage.c \

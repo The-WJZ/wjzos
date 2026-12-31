@@ -193,8 +193,10 @@ static int http_once_t(const char *url, char *out, int out_max, int *out_len,
     if (use_tls) {
         WJZKernel_tls_set_debug(0);
         if (WJZKernel_tls_open(host) != 0) {
+            const char *te = WJZKernel_tls_last_error();
             WJZKernel_net_tcp_close();
-            set_err(err, err_max, "TLS 握手失败 (可能是网站要求太新的加密)");
+            if (te && te[0]) set_err(err, err_max, te);
+            else set_err(err, err_max, "TLS 握手失败 (可能是网站要求太新的加密)");
             return -1;
         }
     }

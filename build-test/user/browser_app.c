@@ -1209,7 +1209,7 @@ static void fill_status_label(void) {
     if (g_is_tls)
         snprintf(g_status_label + strlen(g_status_label),
                  sizeof(g_status_label) - strlen(g_status_label),
-                 "  ·  HTTPS: TLS1.2 极简套件，不校验证书");
+                 "  ·  HTTPS: TLS1.2 证书链已校验");
 }
 
 static unsigned status_color(void) {

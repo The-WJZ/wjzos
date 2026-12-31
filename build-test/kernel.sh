@@ -46,7 +46,7 @@ OBJS="boot.o font_data.o userprog.o chewing_data.o main.o klib.o mm.o sched.o \
 task.o vfs.o ipc.o idt.o timer.o device.o console.o shell.o click.o fb.o font.o cursor.o \
 cpu.o usermode.o term.o settings_core.o account.o heap.o snap.o chewing_port.o ime.o libc/shim.o pci.o \
 dialog.o bootanim.o sha256.o desktop.o gui.o \
-net.o http.o html.o tls.o dhcp.o py.o initrd.o virtio_blk.o ext2.o iso9660.o bootslot.o store.o linux_abi.o"
+net.o http.o html.o tls.o tls_x509.o dhcp.o py.o initrd.o virtio_blk.o ext2.o iso9660.o bootslot.o store.o linux_abi.o"
 for f in chewing/src/*.o chewing/src/common/*.o drivers/*.o; do
   case "$f" in
     *compat*|*chewingio*|*chewingutil*|*choice*|*dict*|*tree*|*bopomofo*|*pinyin*|*mod_aux*|*userphrase*|*hash*|*utf8*|*key2pho*) OBJS="$OBJS $f" ;;

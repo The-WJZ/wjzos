@@ -6,8 +6,9 @@
  *   ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xC02B)
  *   密钥交换固定 x25519。
  *
+ * 证书校验: tls_x509.c 内置 6 个根 CA，校验 X.509 DER 链、ECDSA/RSA 签名、
+ * 有效期、CA 约束、SAN/CN 主机名；校验失败阻断握手并返回错误文本。
  * 明确不做的事:
- *   - 不校验证书链和签名 (只看域名能不能连上, 不防中间人)
  *   - 不支持 TLS 1.0/1.1/1.3、不支持会话复用/重协商/客户端证书
  *   - 加密套件只有 AES-128-GCM (SHA-256 PRF)
  */
@@ -730,7 +731,11 @@ static int build_client_hello(uint8_t *body, int max) {
     return total;
 }
 
+extern int WJZKernel_x509_verify(const uint8_t *mb, int ml, const char *host, char *err, int errcap);
+static char t_last_err[192];
+const char *WJZKernel_tls_last_error(void) { return t_last_err; }
 static int tls_fail(const char *why) {
+    { int i=0; if (why) while (why[i] && i<191) { t_last_err[i]=why[i]; i++; } t_last_err[i]=0; }
     dbg("[tls] ");
     dbg(why);
     dbg("\n");
@@ -739,6 +744,7 @@ static int tls_fail(const char *why) {
 
 int WJZKernel_tls_open(const char *host) {
     t_ready = 0;
+    t_last_err[0] = 0;
     t_enc_out = t_enc_in = 0; t_ems = 0;
     t_seq_out = t_seq_in = 0;
     t_app_len = t_app_off = 0;
@@ -832,7 +838,20 @@ int WJZKernel_tls_open(const char *host) {
                 if (ver != 0x0303) return tls_fail("不是 TLS 1.2");
                 /* transcript 里要记整条 ServerHello */
                 sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
-            } else if (mt == 11) {               /* Certificate: 跳过 */
+            } else if (mt == 11) {               /* Certificate: 校验证书链 */
+                {
+                    char cerr[128]; cerr[0] = 0;
+                    if (WJZKernel_x509_verify(mb, ml, HOST, cerr, (int)sizeof(cerr)) != 0) {
+                        char msg[176]; int i=0;
+                        const char *pre = "证书校验失败: ";
+                        while (*pre && i<175) msg[i++]=*pre++;
+                        int j=0; while (cerr[j] && i<175) msg[i++]=cerr[j++];
+                        msg[i]=0;
+                        dbg("[tls] cert verify failed: "); dbg(cerr); dbg("\n");
+                        return tls_fail(msg);
+                    }
+                    dbg("[tls] 证书链校验通过\n");
+                }
                 sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
             } else if (mt == 12) {               /* ServerKeyExchange */
                 if (ml < 4 + 32) return tls_fail("密钥交换消息太短");
