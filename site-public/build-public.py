@@ -195,11 +195,11 @@ def main():
     dl_frag = inner_main(download)
     dl_frag = dl_frag.replace(
         '<a class="button button-primary download-button" href="/download/wjzos-0.1.22.iso" download>下载 WJZOS 0.1.22 <span>__ISO_SIZE_HUMAN__ ↓</span></a>',
-        '<a class="button button-primary download-button" href="https://gh-proxy.org/https://raw.githubusercontent.com/The-WJZ/wjzos/main/wjzos.iso" download="wjzos-0.1.22.iso"><span class="btn-label">下载 WJZOS 0.1.22</span> <span class="btn-sub">__ISO_SIZE_HUMAN__ ↓</span></a>',
+        '<a class="button button-primary download-button" href="https://github.com/The-WJZ/wjzos/releases/download/v0.1.22/wjzos-0.1.22.iso" download="wjzos-0.1.22.iso"><span class="btn-label">下载 WJZOS 0.1.22</span> <span class="btn-sub">__ISO_SIZE_HUMAN__ ↓</span></a>',
     )
     dl_frag = dl_frag.replace(
         '<p class="latest-url">固定最新地址：<a href="/wjzos.iso"><code>/wjzos.iso</code></a> 永远指向最新版本。可将此地址加入书签。</p>',
-        '<p class="latest-url">主按钮使用国内加速镜像（第三方公益代理，指向 GitHub 上的同一文件）；如镜像失败，可改用 <a href="./wjzos.iso" download="wjzos-0.1.22.iso"><code>GitHub 直连</code></a>，下载后请用上方 SHA256 校验。</p>',
+        '<p class="latest-url">主按钮直连 GitHub Release 资产 <code>v0.1.22/wjzos-0.1.22.iso</code>；加速镜像：<a href="https://gh-proxy.org/https://github.com/The-WJZ/wjzos/releases/download/v0.1.22/wjzos-0.1.22.iso" download="wjzos-0.1.22.iso"><code>gh-proxy</code></a>；下载后请用上方 SHA256 校验。</p>',
     )
     dl_frag = wrap_copy_buttons(strip_comments(dl_frag))
     dl_frag = adapt_links(dl_frag)
@@ -330,8 +330,7 @@ def main():
     assert 'class="btn-label"' in doc and 'class="btn-sub"' in doc
     assert old_rule not in doc
     assert 'iso-availability' not in doc
-    assert doc.count('href="./wjzos.iso"') == 1, doc.count('href="./wjzos.iso"')
-    assert doc.count('href="https://gh-proxy.org/https://raw.githubusercontent.com/The-WJZ/wjzos/main/wjzos.iso"') == 1
+    assert doc.count('href="https://github.com/The-WJZ/wjzos/releases/download/v0.1.22/wjzos-0.1.22.iso"') == 1
     assert doc.count('https://the-wjz.github.io/wjzos/demo/') >= 3
     assert doc.count('download="wjzos-0.1.22.iso"') == 2
     assert '44.4 MB' not in doc and '46,561,280' not in doc

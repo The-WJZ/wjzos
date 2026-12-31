@@ -1561,7 +1561,7 @@ uint64_t syscall_handler(uint64_t *regs) {
         break;
     case 53: { /* WJZ_SYS_JS_EVAL: (script, out_buf, cap) 运行 /bin/quickjs -e 并捕获输出 */
         if (!task || !task->is_user) { regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break; }
-        static char jsscript[8192];
+        static char jsscript[12288];
         static char jsout[4096];
         extern void WJZKernel_console_capture_begin(char *buf, int cap);
         extern int WJZKernel_console_capture_end(void);

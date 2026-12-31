@@ -11,10 +11,10 @@
 - **终端集成完整 CPython 3.15.3**：终端 `python` 命令，musl static-pie，标准库以 zip 随包附带，可直接跑脚本与 REPL。
 - **修复 CPython `os.mkdir` 挂起**：补齐 linux_abi `mkdirat`（258）并修复终端点击映射；`python -c "import os;os.mkdir('pyabc')"` 正常返回，点击 `ls` 目录项（含中文目录）可 `cd` 进入，空白区域不误触。
 - **控制台回滚缓冲（scrollback）**：滚轮上下翻看历史、历史行可点击映射同步、表满后仍可点击、空白不误触；修复 USB HID 滚轮 usage 0x38 解析与回看历史时行坐标对齐。
-- **内置浏览器 v4**：非 200 状态码可见（404/500 红横幅、302→200 与 204 绿横幅、204 空正文专用提示）；支持 `<style>`/内联样式基础 CSS（color / font-weight / font-size px / text-align:center；tag、.class、tag.class、body、* 选择器）、`hr` 分隔线、`<img>` 带真实尺寸的占位框、h1–h6 排版与底部状态栏截断；v4 续增强：CSS 新增 background-color、display:none(含 class/id)、padding/margin 缩进、border、text-decoration:underline、font-style:italic(近似) 与 #id/.a.b 复合选择器；`<img>` 从 HTTP 真实下载并解码 BMP 24/32 位与 PNG 8-bit RGB/RGBA（zlib stored 块，含 5 种行滤波），按 32×16 网格真实着色绘制，失败保留占位；内联 `<script>` 已用 QuickJS 执行（内核新增 syscall 53 `JS_EVAL`，捕获 `/bin/quickjs -e` stdout；最小 DOM 桥支持 `document.write`、`getElementById` 的 `textContent`/`innerHTML`、`console.log`；脚本异常以红字 `JS 错误:` 显示且不阻断正文渲染）；HTTPS 新增真实 X.509 证书链校验（`tls_x509.c` + `tls_roots.h`）：内置 6 个根 CA（DigiCert Global Root G2、GTS Root R1、ISRG Root X1/X2、SSL.com TLS ECC/RSA Root CA 2022），解析 DER/ASN.1 证书链，支持 ECDSA P-256/P-384（SHA-256/SHA-384）与 RSA PKCS#1 v1.5（SHA-256/SHA-384）验签、有效期、BasicConstraints CA 约束、SAN/CN 主机名（含通配符与交叉签名链回退到内置根）；校验失败阻断握手并在浏览器显示“证书校验失败: …”，成功时横幅标注“HTTPS: TLS1.2 证书链已校验”。已实测 `https://example.com/` 正例通过、自签证书负例报证书错误。明确边界：不校验证书吊销（CRL/OCSP）与证书透明（CT），不支持 RSA-PSS/SHA-1/Ed25519 与名称约束。
+- **内置浏览器 v5**：在 v4 基础上新增外链脚本与外部样式表支持——`<script src>` 自动按页面 URL 解析相对路径（含 `../`、`./` 与查询串）并通过 HTTP/HTTPS 下载（3500ms 超时），与内联脚本按文档顺序交给 QuickJS + 最小 DOM 桥执行，外链加载失败或脚本异常显示红色错误且不阻断正文；`<link rel="stylesheet" href>` 最多加载 6 个外部样式表，扩展后代选择器（空格与 `>` 均按后代近似）、复合 `.a.b`/tag.class/#id 精确 class 匹配，新增 background 简写、rgb() 颜色、visibility/opacity、任意方向 padding/margin/border 前缀、display:inline/flex 近似，以及 document.title/querySelector(#id)/createElement/addEventListener(DOMContentLoaded/load)/style 对象与 setAttribute/getAttribute/appendChild 等最小 DOM API。非 200 状态码可见（404/500 红横幅、302→200 与 204 绿横幅、204 空正文专用提示）；支持 `<style>`/内联样式基础 CSS（color / font-weight / font-size px / text-align:center；tag、.class、tag.class、body、* 选择器）、`hr` 分隔线、`<img>` 带真实尺寸的占位框、h1–h6 排版与底部状态栏截断；v4 续增强：CSS 新增 background-color、display:none(含 class/id)、padding/margin 缩进、border、text-decoration:underline、font-style:italic(近似) 与 #id/.a.b 复合选择器；`<img>` 从 HTTP 真实下载并解码 BMP 24/32 位与 PNG 8-bit RGB/RGBA（zlib stored 块，含 5 种行滤波），按 32×16 网格真实着色绘制，失败保留占位；内联 `<script>` 已用 QuickJS 执行（内核新增 syscall 53 `JS_EVAL`，捕获 `/bin/quickjs -e` stdout；最小 DOM 桥支持 `document.write`、`getElementById` 的 `textContent`/`innerHTML`、`console.log`；脚本异常以红字 `JS 错误:` 显示且不阻断正文渲染）；HTTPS 新增真实 X.509 证书链校验（`tls_x509.c` + `tls_roots.h`）：内置 6 个根 CA（DigiCert Global Root G2、GTS Root R1、ISRG Root X1/X2、SSL.com TLS ECC/RSA Root CA 2022），解析 DER/ASN.1 证书链，支持 ECDSA P-256/P-384（SHA-256/SHA-384）与 RSA PKCS#1 v1.5（SHA-256/SHA-384）验签、有效期、BasicConstraints CA 约束、SAN/CN 主机名（含通配符与交叉签名链回退到内置根）；校验失败阻断握手并在浏览器显示“证书校验失败: …”，成功时横幅标注“HTTPS: TLS1.2 证书链已校验”。已实测 `https://example.com/` 正例通过、自签证书负例报证书错误。明确边界：不校验证书吊销（CRL/OCSP）与证书透明（CT），不支持 RSA-PSS/SHA-1/Ed25519 与名称约束。
 - **QuickJS 单线程 JS 引擎（不是 Node.js）**：新增终端 `quickjs [脚本.js | -e 表达式]`，initrd `/bin/quickjs`（1,239,480 B，static-pie），附示例 `/etc/hello.js` 与 `/etc/nodeshim.js`，上机实测旧脚本、`-e` 与 Node 风格兼容层均通过；兼容层提供 console.error/warn、process.argv/env/exit/cwd/platform、CommonJS module.exports 及 require('fs') 的 readFileSync/writeFileSync/existsSync/readdirSync、require('os') 的 platform/cwd（仍明确不是 Node.js，无 npm/多线程）；应用商店同步上架 `quickjs`（可 `store install quickjs`）。内核 linux_abi readv/writev 补齐普通文件支持（musl stdio `fread` 依赖）。
 - **应用商店扩容**：可下载安装的独立 ring-3 应用共 10 项（`build-test/reg_server.py` 的 `STORE_APPS`）：
-  - files（文件）、notes（备忘录）、calc（计算器）、browser（浏览器 v4，73,256 B）
+  - files（文件）、notes（备忘录）、calc（计算器）、browser（浏览器 v5）
   - monitor（系统监视器，Rust）：只读统计 syscall 48 取任务/内存快照；终端 `ps` 增加 RSS，新增 `top`
   - keyboard（中文拼音虚拟键盘）：无声调拼音 + 容错、中英切换、候选词点选、地球菜单，已 QEMU 端到端验证通过
   - quickjs（QuickJS 单线程 JS 引擎，**不是 Node.js**）、sysinfo、hello、vm
@@ -53,13 +53,13 @@
 - **Node.js**：本版不交付 Node.js；用户已确认改用 **QuickJS 单线程脚本引擎**作为脚本运行时交付（**不是 Node.js**，仅支持 ES2023 语言核心、无 Node 标准库与 npm），已上机实测通过并上架应用商店。
 - **Firefox / Gecko**：当前 0.1.22 基线不可行（动态 ELF 装载、BSD socket 网络层、真实线程、图形 / 内存预算四道硬缺口），用户已确认改为打磨自有内置浏览器 v4 路线；见 `worklines/firefox/REPORT-continue.md`。
 - **观察项**：全量回归中监视器应用曾出现 1 次用户态异常帧（RIP=0），本轮重试与最终回归未复现；静态审查 syscall 48/monitor 无越界，风险评级中低。见 `worklines/monitorfix/REPORT.md`。
-- **内置浏览器 v4 限制**：内联 JS 仅支持最小 DOM 桥（document.write、getElementById 的 textContent/innerHTML、console.log），不是完整 DOM/浏览器运行时；图片仅支持 BMP 24/32 与 PNG 8-bit RGB/RGBA（zlib stored 块）；CSS 为子集，无完整盒模型/浮动/flex；HTTPS 使用极简 TLS 1.2，证书链已校验（内置 6 根 CA、ECDSA/RSA 验签、有效期、CA 约束、SAN/CN 主机名），但不做 CRL/OCSP/CT，不支持 RSA-PSS/SHA-1/Ed25519/名称约束。
+- **内置浏览器 v5 限制**：JS 仍是最小 DOM 桥（内联与外链脚本、document.write、getElementById/querySelector(#id) 的 textContent/innerHTML、console.log/error/warn、style/属性/事件回调与 DOMContentLoaded/load 触发），不是完整 DOM 运行时，无完整事件冒泡、布局引擎或 canvas；外部样式表最多 6 个且各截断 2048 字节；CSS 仍为子集，无浮动/flex/grid 完整布局，`>`/`+`/`~` 与属性/伪类选择器未实现严格语义；**TLS 仍为 1.2（证书链已校验），不实现 TLS 1.3 与 HTTP/2（ALPN/HPACK），不支持 CRL/OCSP/CT、RSA-PSS/SHA-1/Ed25519**。图片仅支持 BMP 24/32 与 PNG 8-bit RGB/RGBA（zlib stored 块）；CSS 为子集，无完整盒模型/浮动/flex；HTTPS 使用极简 TLS 1.2，证书链已校验（内置 6 根 CA、ECDSA/RSA 验签、有效期、CA 约束、SAN/CN 主机名），但不做 CRL/OCSP/CT，不支持 RSA-PSS/SHA-1/Ed25519/名称约束。
 
 ## 四、ISO 校验和
 
 - ISO 文件：`wjzos-0.1.22.iso`
 - 字节数：`137414656`（约 131.1 MB）
-- SHA-256：`9293f0728bbf85bf7a347a9973787b1c4a19e4b8fd57856797b2168fd06fb1df`
+- SHA-256：`09d3cf7b74d1dcfbeb59d526f8b15f7f9a52af8173a7cc8e1072e00fcf27fe34`
 - 引导：BIOS + EFI 双 El Torito（`-b /boot/grub/i386-pc/eltorito.img`、`-e /efi.img` 校验通过）
 - 校验方式：在发布包目录执行 `sha256sum -c SHA256SUMS.txt`（Windows 可用 `certutil -hashfile wjzos-0.1.22.iso SHA256` 人工核对）。
 
