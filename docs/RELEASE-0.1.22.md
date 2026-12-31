@@ -41,6 +41,7 @@
 | 系统监视器 monitor：任务 / 内存只读快照 | 通过 | `worklines/apps/verify/qemu_monitor_run.log` |
 | 中文拼音虚拟键盘 keyboard：nihao→你好、zaijian→再见、容错 niaho、候选点选、English 切换、退格、保存、重启持久化 | 阶段 B+C 端到端通过；主线回归通过（store install keyboard/monitor、notes 输入、7-Zip ALL_MATCH、CPython hello.py、ps/top/mem、二次启动持久化） | `worklines/apps/verify/REPORT-keyboard.md`；串口 `worklines/apps/verify/keyboard-session-a.log`、`worklines/apps/verify/keyboard-session-b.log` |
 | 终端可点击交互：`help` 命令名点击填入并执行；`ls` 目录项（含 `..`）点击 `cd`（含空格路径自动加引号）并清屏刷新；普通文件不触发；与桌面/键盘不冲突 | 通过（A/B/C/D 空格/F + 输入修复） | `worklines/regression/REPORT-main-0.1.22.md` 第八章；`worklines/click/REPORT.md` §8/§9 |
+| 内置浏览器 v5：外链脚本/外部样式表、复杂 CSS 页面与外网 HTTPS 正例均通过（`browser17.out` RESULT PASS；`b3-extscript.png` 可见外链 JS 日志与样式生效，`b3-complex.png` 可见后代选择器/盒模型/rgb 背景） | `RESULT PASS` | `worklines/final/verify/browser17.out`、`b3-extscript.png`、`b3-complex.png` |
 | 内置浏览器 v4：404/500 红横幅、302→200 绿横幅、204 专属提示、`/page`、CSS 样式页、内联脚本/DOM/图片、公网 `example.com` HTTP 200 与 HTTPS 200（横幅 `HTTPS: TLS1.2 证书链已校验`）、本地自签 HTTPS 负例阻断并显示 `证书校验失败: …`；QuickJS 旧测试与 Node 兼容层通过 | `RESULT PASS`，逐张截图核对通过 | `worklines/final/verify/browser9.out`、`b3-example_https.png`、`b3-badhttps.png`、`b3-script.png`；主机单测 `worklines/final/verify/certs/x509test.exe`（example.com 链 verify=0；错误主机名 `证书主机名不匹配`；域名匹配的自签证书 `证书链签发者不受信任`） |
 | CPython `os.mkdir` 与中文目录点击端到端：`os.mkdir('pyabc')`→`PYABC`、点击 ASCII 目录进入 `/pyabc`、中文 `测试目录` 点击 `cd "测试目录"`、空白不误触 | 通过 | `worklines/mkdirfix/REPORT.md`、`worklines/final/verify/browser7d.out` |
 | 控制台 scrollback：滚轮上下、回看历史行点击命中、表满后仍可点、空白不误触 | 通过 | `worklines/scrollback/REPORT.md`、`worklines/final/verify/scroll3.out`、`s3-*.png` |
@@ -59,7 +60,7 @@
 
 - ISO 文件：`wjzos-0.1.22.iso`
 - 字节数：`137414656`（约 131.1 MB）
-- SHA-256：`09d3cf7b74d1dcfbeb59d526f8b15f7f9a52af8173a7cc8e1072e00fcf27fe34`
+- SHA-256：`d8aa4b3b7e54910de01e2e00e4f0ff7e6225f5b418bd4d26d8439ea6aeeabd9b`
 - 引导：BIOS + EFI 双 El Torito（`-b /boot/grub/i386-pc/eltorito.img`、`-e /efi.img` 校验通过）
 - 校验方式：在发布包目录执行 `sha256sum -c SHA256SUMS.txt`（Windows 可用 `certutil -hashfile wjzos-0.1.22.iso SHA256` 人工核对）。
 

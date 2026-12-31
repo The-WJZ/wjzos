@@ -1159,38 +1159,37 @@ static void js_run_one(const char *src, int slen, char *wbuf, int wcap, int *wle
         "function __h(s){s=String(s);var o='';for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);"
         "if(c<128)o+=__2(c);else if(c<2048)o+=__2(192|(c>>6))+__2(128|(c&63));"
         "else o+=__2(224|(c>>12))+__2(128|((c>>6)&63))+__2(128|(c&63));}return o;}"
-        "var __w='';var __els={};var __ev={};var __style={};"
-        "function __el(id){if(id&&__els[id])return __els[id];if(!__els[id]){var e={id:id||'',_t:'',_h:'',_s:'',"
+        "var __w='';var __els={};var __ev={};"
+        "function __el(id){if(!__els[id]){__els[id]={id:id||'',_t:'',_h:'',_s:'',style:{},"
         "set textContent(v){this._t=String(v);print('@@S:'+__h(this.id)+':'+__h('t')+':'+__h(this._t));},"
         "get textContent(){return this._t;},"
         "set innerHTML(v){this._h=String(v);print('@@S:'+__h(this.id)+':'+__h('h')+':'+__h(this._h));},"
         "get innerHTML(){return this._h;},"
-        "setAttribute:function(n,v){n=String(n).toLowerCase();if(n==='style'){this._s=String(v);if(this.id)print('@@S:'+__h(this.id)+':'+__h('s')+':'+__h(this._s));}else if(n==='textcontent'){this.textContent=v;}else if(n==='innerhtml'){this.innerHTML=v;}return v;},"
-        "getAttribute:function(n){n=String(n).toLowerCase();if(n==='id')return this.id;if(n==='style')return this._s;if(n==='textcontent')return this._t;return null;},"
-        "addEventListener:function(ev,fn){if(typeof fn==='function'){try{fn({type:ev,target:this,preventDefault:function(){}});}catch(e){print('@@E:'+__h((e&&e.message)?e.message:e));}}},"
-        "removeEventListener:function(){},appendChild:function(c){return c;}};__els[id]=e;}return e;}"
-        "function __stySet(id,prop,v){var s=__style[id]||(__style[id]={});s[prop]=String(v);var o='';for(var k in s)if(s.hasOwnProperty(k)){if(o)o+=';';o+=k.replace(/[A-Z]/g,function(m){return '-'+m.toLowerCase();})+':'+s[k];}if(id)print('@@S:'+__h(id)+':'+__h('s')+':'+__h(o));}"
-        "function __styleObj(id){var s={};['color','backgroundColor','display','fontWeight','fontStyle','textDecoration'].forEach(function(p){Object.defineProperty(s,p,{set:function(v){__stySet(id,p,v);},get:function(){return (__style[id]||{})[p]||'';}});});return s;}"
-        "var document={_title:'',write:function(){for(var i=0;i<arguments.length;i++)__w+=String(arguments[i]);},"
-        "get title(){return this._title;},set title(v){this._title=String(v);},"
-        "getElementById:function(id){var e=__el(id);if(!e.style)e.style=__styleObj(id);return e;},"
-        "querySelector:function(sel){sel=String(sel).trim();var m=/^[a-zA-Z0-9.*_-]*#([A-Za-z0-9_-]+)$/.exec(sel);if(sel.charAt(0)==='#'&&sel.length>1)return document.getElementById(sel.slice(1));if(m)return document.getElementById(m[1]);return null;},"
+        "setAttribute:function(n,v){n=String(n).toLowerCase();v=String(v);if(n==='style'){this._s=v;print('@@S:'+__h(this.id)+':'+__h('s')+':'+__h(v));}else if(n==='class'){this.className=v;}return v;},"
+        "getAttribute:function(n){n=String(n).toLowerCase();if(n==='id')return this.id;if(n==='style')return this._s;return null;},"
+        "addEventListener:function(ev,fn){if(typeof fn==='function'){try{fn({type:ev,target:this});}catch(e){print('@@E:'+__h((e&&e.message)?e.message:e));}}},"
+        "removeEventListener:function(){},appendChild:function(c){return c;}};}return __els[id];}"
+        "var document={_title:'',title:'',write:function(){for(var i=0;i<arguments.length;i++)__w+=String(arguments[i]);},"
+        "getElementById:function(id){return __el(id);},"
+        "querySelector:function(sel){sel=String(sel);var p=sel.indexOf('#');if(p>=0)return __el(sel.substring(p+1));return null;},"
         "querySelectorAll:function(){return [];},createElement:function(t){return {tagName:String(t).toUpperCase(),style:{},setAttribute:function(){},addEventListener:function(){},appendChild:function(){}};},"
         "addEventListener:function(n,f){if(typeof f==='function')__ev[String(n)]=f;},removeEventListener:function(){}};"
-        "function __fire(n){if(typeof __ev[n]==='function'){try{__ev[n]({type:n,target:document,preventDefault:function(){}});}catch(e){print('@@E:'+__h((e&&e.message)?e.message:e));}}}"
-        "var window={document:document,location:{href:''},addEventListener:document.addEventListener,console:null};"
+        "function __fire(n){if(typeof __ev[n]==='function'){try{__ev[n]({type:n,target:document});}catch(e){print('@@E:'+__h((e&&e.message)?e.message:e));}}}"
         "var console={log:function(){var a=[];for(var i=0;i<arguments.length;i++)a.push(String(arguments[i]));print('@@L:'+__h(a.join(' ')));},"
         "warn:function(){var a=[];for(var i=0;i<arguments.length;i++)a.push(String(arguments[i]));print('@@L:'+__h('WARN '+a.join(' ')));},"
         "info:function(){var a=[];for(var i=0;i<arguments.length;i++)a.push(String(arguments[i]));print('@@L:'+__h(a.join(' ')));},"
-        "error:function(){var a=[];for(var i=0;i<arguments.length;i++)a.push(String(arguments[i]));print('@@L:'+__h('ERR '+a.join(' ')));}};window.console=console;"
+        "error:function(){var a=[];for(var i=0;i<arguments.length;i++)a.push(String(arguments[i]));print('@@L:'+__h('ERR '+a.join(' ')));}};"
+        "var window={document:document,location:{href:''},addEventListener:document.addEventListener};"
+        "function __camel(k){var o='';for(var i=0;i<k.length;i++){var c=k.charAt(i);if(c>='A'&&c<='Z')o+='-'+String.fromCharCode(c.charCodeAt(0)+32);else o+=c;}return o;}"
         "try{";
     static const char mid[] = "}catch(e){print('@@E:'+__h((e&&e.message)?e.message:e));}"
+        "for(var __id in __els){var __st=__els[__id].style;var __o='';for(var __k in __st){if(__st[__k]){if(__o)__o+=';';__o+=__camel(__k)+':'+__st[__k];}}if(__o)print('@@S:'+__h(__id)+':'+__h('s')+':'+__h(__o));}"
         "__fire('DOMContentLoaded');__fire('load');"
         "if(__w.length)print('@@W:'+__h(__w));";
     static char script[12000];
     int n = 0;
     int pl = (int)strlen(pre);
-    if (pl + slen + 120 >= (int)sizeof(script)) slen = (int)sizeof(script) - pl - 120;
+    if (pl + slen + 320 >= (int)sizeof(script)) slen = (int)sizeof(script) - pl - 320;
     if (slen < 0) slen = 0;
     memcpy(script, pre, (unsigned long)pl); n = pl;
     memcpy(script + n, src, (unsigned long)slen); n += slen;
@@ -1322,7 +1321,8 @@ static int run_inline_scripts(const char *h, int n) {
             }
             if (run_it) {
                 g_nscript++;
-                js_run_one(src, sl, wbuf, (int)sizeof(wbuf), &wlen);
+                int need_js = (strstr(src, "document") || strstr(src, "console") || strstr(src, "window") || strstr(src, "print") || strstr(src, "require") || strstr(src, "alert") || strstr(src, "location")) != 0;
+                if (need_js) js_run_one(src, sl, wbuf, (int)sizeof(wbuf), &wlen);
                 if (wlen > 0 && g_dom_len + wlen < (int)sizeof(g_dom) - 1) {
                     memcpy(g_dom + g_dom_len, wbuf, (unsigned long)wlen); g_dom_len += wlen;
                     g_dom[g_dom_len] = 0;
