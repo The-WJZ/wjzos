@@ -165,6 +165,148 @@ static int chunked_decode(char *body, int len) {
     return out;
 }
 
+
+/* ═══════════════════════════════════════════════════════════════
+ *  HTTP/2 最小客户端 (TLS ALPN h2, 单流 h1 请求, HPACK 静态/动态解码)
+ * ═══════════════════════════════════════════════════════════════ */
+extern int WJZKernel_tls_alpn_h2(void);
+extern void WJZKernel_tls_set_offer_h2(int on);
+static uint8_t g_h2rx[65536];
+static uint8_t g_h2hdr[8192];
+static uint8_t g_h2body[RAW_MAX];
+static char g_h2err[96];
+
+static void h2_put_len(uint8_t *p, int len) { p[0]=(uint8_t)(len>>16); p[1]=(uint8_t)(len>>8); p[2]=(uint8_t)len; }
+static int h2_send_frame(int type, int flags, int stream, const uint8_t *payload, int plen) {
+    uint8_t h[9]; h2_put_len(h, plen); h[3]=(uint8_t)type; h[4]=(uint8_t)flags;
+    h[5]=(uint8_t)((stream>>24)&0x7f); h[6]=(uint8_t)(stream>>16); h[7]=(uint8_t)(stream>>8); h[8]=(uint8_t)stream;
+    if (WJZKernel_tls_write(h, 9) != 0) return -1;
+    if (plen > 0 && WJZKernel_tls_write(payload, plen) != 0) return -1;
+    return 0;
+}
+static int hpack_int(const uint8_t *b, int len, int *pos, int prefix, int *out) {
+    if (*pos >= len) return -1;
+    int mask = (1 << prefix) - 1;
+    int v = b[(*pos)++] & mask;
+    if (v < mask) { *out = v; return 0; }
+    int m = 0;
+    while (*pos < len) { uint8_t c = b[(*pos)++]; v += (c & 0x7f) << m; m += 7; if (!(c & 0x80)) break; }
+    *out = v; return 0;
+}
+static int hpack_str(const uint8_t *b, int len, int *pos, char *out, int cap) {
+    if (*pos >= len) return -1;
+    int huff = (b[*pos] & 0x80) != 0;
+    int sl = 0;
+    if (hpack_int(b, len, pos, 7, &sl) != 0 || sl < 0 || *pos + sl > len) return -1;
+    if (huff) { *pos += sl; if (out && cap > 0) out[0] = 0; return 1; }
+    int cp = sl < cap - 1 ? sl : cap - 1;
+    if (out && cap > 0) { memcpy(out, b + *pos, (size_t)cp); out[cp] = 0; }
+    *pos += sl; return 0;
+}
+static void h2_hpack_headers(const uint8_t *b, int len, int *status, char *loc, int loccap) {
+    int pos = 0;
+    while (pos < len) {
+        uint8_t c = b[pos];
+        if (c & 0x80) {
+            int idx = 0; hpack_int(b, len, &pos, 7, &idx);
+            if (idx >= 8 && idx <= 14) {
+                static const int st[7] = {200,204,206,304,400,404,500};
+                *status = st[idx - 8];
+            }
+            continue;
+        }
+        int idx = 0; int val_known = 0; int is_status = 0, is_loc = 0;
+        if ((c & 0x40) != 0) hpack_int(b, len, &pos, 6, &idx);
+        else if ((c & 0x20) != 0) { int sz = 0; hpack_int(b, len, &pos, 5, &sz); continue; }
+        else hpack_int(b, len, &pos, 4, &idx);
+        char name[64]; name[0] = 0;
+        if (idx == 0) {
+            int r = hpack_str(b, len, &pos, name, (int)sizeof(name));
+            if (r < 0) break;
+        } else if (idx == 8) is_status = 1;
+        else if (idx == 46) is_loc = 1;
+        char val[512]; int r = hpack_str(b, len, &pos, val, (int)sizeof(val));
+        if (r < 0) break;
+        if (r == 1) continue; /* Huffman 值暂不解码，不影响 :status 索引解码与正文 */
+        if (is_status && val[0]) *status = atoi(val);
+        else if (is_loc && loc && loc[0] == 0) { strncpy(loc, val, (size_t)(loccap - 1)); loc[loccap - 1] = 0; }
+    }
+}
+static int http2_fetch(const char *host, int port, const char *path, int tmo_ms) {
+    static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    if (WJZKernel_tls_write(preface, 24) != 0) { snprintf(g_h2err,sizeof(g_h2err),"idle"); return -1; }
+    if (h2_send_frame(4, 0, 0, NULL, 0) != 0) return -1; /* SETTINGS */
+    uint8_t wu[4] = {0x00, 0x10, 0x00, 0x00};
+    h2_send_frame(8, 0, 0, wu, 4);                     /* conn WINDOW_UPDATE +1MB */
+    uint8_t hb[1024]; int hn = 0;
+    hb[hn++] = 0x82; /* :method GET */
+    hb[hn++] = 0x87; /* :scheme https */
+    if (path[0] == '/' && path[1] == 0) hb[hn++] = 0x84;
+    else {
+        int pl = (int)strlen(path); if (pl > 700) pl = 700;
+        hb[hn++] = 0x04; hb[hn++] = (uint8_t)pl; memcpy(hb + hn, path, (size_t)pl); hn += pl;
+    }
+    char auth[160];
+    if (port == 443) snprintf(auth, sizeof(auth), "%s", host);
+    else snprintf(auth, sizeof(auth), "%s:%d", host, port);
+    int al = (int)strlen(auth);
+    hb[hn++] = 0x01; hb[hn++] = (uint8_t)al; memcpy(hb + hn, auth, (size_t)al); hn += al;
+    if (h2_send_frame(1, 0x05, 1, hb, hn) != 0) { snprintf(g_h2err,sizeof(g_h2err),"idle"); return -1; } /* HEADERS END_STREAM|END_HEADERS */
+
+    int rx = 0, status = 0, done = 0, body_len = 0;
+    char loc[512]; loc[0] = 0;
+    int hdr_stream = 0;
+    for (int loops = 0; loops < 2000 && !done; loops++) {
+        {
+            int n = WJZKernel_tls_read(g_h2rx + rx, (int)sizeof(g_h2rx) - rx);
+            if (n <= 0) { snprintf(g_h2err,sizeof(g_h2err),"tlsread n=%d rx=%d", n, rx); return -1; }
+            rx += n;
+        }
+        while (rx >= 9) {
+            int flen = (g_h2rx[0] << 16) | (g_h2rx[1] << 8) | g_h2rx[2];
+            if (flen < 0 || 9 + flen > (int)sizeof(g_h2rx)) { snprintf(g_h2err,sizeof(g_h2err),"flen %d rx %d", flen, rx); return -1; }
+            if (rx < 9 + flen) break;
+            int ft = g_h2rx[3], ff = g_h2rx[4];
+            int sid = ((g_h2rx[5] & 0x7f) << 24) | (g_h2rx[6] << 16) | (g_h2rx[7] << 8) | g_h2rx[8];
+            const uint8_t *pl = g_h2rx + 9;
+            if (ft == 4) { if (!(ff & 1)) h2_send_frame(4, 1, 0, NULL, 0); }
+            else if (ft == 6 && flen >= 8) { h2_send_frame(6, 1, 0, pl, 8); }
+            else if (ft == 1 || ft == 9) {
+                if (sid == 1) {
+                    int off = 0;
+                    if (ft == 1 && (ff & 0x08)) off = pl[0] + 1; /* padding */
+                    if (ft == 1 && (ff & 0x20)) off += 5;        /* priority */
+                    if (off < flen && hdr_stream + (flen - off) <= (int)sizeof(g_h2hdr)) {
+                        memcpy(g_h2hdr + hdr_stream, pl + off, (size_t)(flen - off)); hdr_stream += flen - off;
+                    }
+                    if (ff & 0x04) { h2_hpack_headers(g_h2hdr, hdr_stream, &status, loc, (int)sizeof(loc)); hdr_stream = 0; }
+                    if (ft == 1 && (ff & 0x01)) done = 1;
+                }
+            } else if (ft == 0 && sid == 1) {
+                if (body_len + flen < (int)sizeof(g_h2body)) {
+                    memcpy(g_h2body + body_len, pl, (size_t)flen); body_len += flen;
+                }
+                uint8_t inc[4] = {(uint8_t)(flen>>24),(uint8_t)(flen>>16),(uint8_t)(flen>>8),(uint8_t)flen};
+                h2_send_frame(8, 0, 0, inc, 4);
+                h2_send_frame(8, 0, 1, inc, 4);
+                if (ff & 0x01) done = 1;
+            } else if (ft == 3) { snprintf(g_h2err,sizeof(g_h2err),"rst sid=%d", sid); return -1; }
+            else if (ft == 7) { snprintf(g_h2err,sizeof(g_h2err),"goaway sid=%d", sid); done = 1; }
+            if (flen > 0) memmove(g_h2rx, g_h2rx + 9 + flen, (size_t)(rx - 9 - flen));
+            rx -= 9 + flen;
+        }
+    }
+    if (status == 0) { snprintf(g_h2err,sizeof(g_h2err),"nostatus done=%d bl=%d", done, body_len); return -1; }
+    int off = snprintf(g_raw, 512, "HTTP/1.1 %d HTTP2\r\nContent-Length: %d\r\n", status, body_len);
+    if (loc[0]) off += snprintf(g_raw + off, (size_t)(512 - off), "Location: %s\r\n", loc);
+    off += snprintf(g_raw + off, (size_t)(512 - off), "\r\n");
+    if (body_len > (int)sizeof(g_raw) - off - 1) body_len = (int)sizeof(g_raw) - off - 1;
+    memcpy(g_raw + off, g_h2body, (size_t)body_len);
+    int total = off + body_len;
+    g_raw[total] = 0;
+    return total;
+}
+
 static int http_once_t(const char *url, char *out, int out_max, int *out_len,
                        char *err, int err_max, int tmo_ms) {
     if (tmo_ms < 500) tmo_ms = 500;
@@ -201,6 +343,24 @@ static int http_once_t(const char *url, char *out, int out_max, int *out_len,
         }
     }
 
+    int total = 0;
+    int h2_mode = (use_tls && WJZKernel_tls_alpn_h2());
+    if (h2_mode) {
+        g_h2err[0] = 0;
+        total = http2_fetch(host, (int)port, path, tmo_ms);
+        WJZKernel_tls_close();
+        WJZKernel_net_tcp_close();
+        if (total <= 0) {
+            /* HTTP/2 协商/响应失败: 新连接关闭 ALPN 回退到 HTTP/1.1，不伪装 h2 成功 */
+            WJZKernel_tls_set_offer_h2(0);
+            int r1 = http_once_t(url, out, out_max, out_len, err, err_max, tmo_ms);
+            WJZKernel_tls_set_offer_h2(1);
+            return r1;
+        }
+        g_raw[total] = 0;
+        goto have_raw;
+    }
+
     char hosthdr[160];
     if ((!use_tls && port == 80) || (use_tls && port == 443))
         snprintf(hosthdr, sizeof(hosthdr), "%s", host);
@@ -234,7 +394,6 @@ static int http_once_t(const char *url, char *out, int out_max, int *out_len,
         return -1;
     }
 
-    int total = 0;
     int idle = 0;
     for (;;) {
         int space = (int)sizeof(g_raw) - 1 - total;
@@ -253,6 +412,7 @@ static int http_once_t(const char *url, char *out, int out_max, int *out_len,
     if (use_tls) WJZKernel_tls_close();
     WJZKernel_net_tcp_close();
     g_raw[total] = 0;
+have_raw:
 
     if (total <= 0) {
         set_err(err, err_max, "服务器没有返回内容");

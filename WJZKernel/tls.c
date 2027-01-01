@@ -551,6 +551,7 @@ static uint8_t  t_master[48];
 
 /* TLS 1.3 state */
 static int      t_tls13;
+static int      t_alpn_h2, t_offer_h2 = 1;
 static uint8_t  t_13_priv[32], t_13_pub[32];
 static uint8_t  t_13_hs[32], t_13_c_hs[32], t_13_s_hs[32];
 static uint8_t  t_13_master[32], t_13_c_ap[32], t_13_s_ap[32];
@@ -754,6 +755,13 @@ static int build_client_hello(uint8_t *body, int max) {
     put16(p, 0x0017); p += 2; put16(p, 0); p += 2;
     /* renegotiation_info */
     put16(p, 0xFF01); p += 2; put16(p, 1); p += 2; *p++ = 0;
+    if (t_offer_h2) {
+        /* ALPN: h2, http/1.1 */
+        put16(p, 0x0010); p += 2; put16(p, 14); p += 2;
+        put16(p, 12); p += 2;
+        *p++ = 2; *p++ = 'h'; *p++ = '2';
+        *p++ = 8; memcpy(p, "http/1.1", 8); p += 8;
+    }
 
     put16(ext_len, (int)(p - ext_len - 2));
     int total = (int)(p - body);
@@ -815,6 +823,7 @@ static int tls_fail(const char *why) {
 int WJZKernel_tls_open(const char *host) {
     t_ready = 0;
     t_last_err[0] = 0;
+    t_alpn_h2 = 0;
     t_enc_out = t_enc_in = 0; t_ems = 0; t_tls13 = 0;
     t_seq_out = t_seq_in = 0;
     t_app_len = t_app_off = 0;
@@ -888,6 +897,10 @@ int WJZKernel_tls_open(const char *host) {
                         if (et == 0x002B && eL >= 2 && get16(mb + q + 4) == 0x0304) is13 = 1;
                         else if (et == 0x0017) t_ems = 1;
                         else if (et == 0x0033) { ks = mb + q + 4; ksl = eL; }
+                        else if (et == 0x0010 && eL >= 3) {
+                            const uint8_t *ap = mb + q + 4;
+                            if ((eL >= 5 && ap[0] == 0 && ap[1] == 3 && ap[2] == 2 && ap[3] == 'h' && ap[4] == '2') || (ap[0] == 2 && ap[1] == 'h' && ap[2] == '2')) t_alpn_h2 = 1;
+                        }
                         q += 4 + eL;
                     }
                 }
@@ -1042,6 +1055,23 @@ int WJZKernel_tls_open(const char *host) {
                 if (diff) { dbg("[tls] 服务器 Finished 校验失败\n"); return tls_fail("Finished 不对"); }
                 (void)got_ccs; (void)cipher_gcm; t_ready = 1; dbg("[tls] TLS1.2 握手完成\n"); return 0;
             } else if (mt == 8 && t_tls13) {      /* EncryptedExtensions */
+                /* TLS1.3 的 ALPN 在加密的 EE 扩展里，不在明文 ServerHello */
+                if (ml >= 6) {
+                    int eLen = (mb[0] << 8) | mb[1];
+                    int ep = 2, eEnd = 2 + eLen;
+                    if (eEnd > ml) eEnd = ml;
+                    while (ep + 4 <= eEnd) {
+                        int et = (mb[ep] << 8) | mb[ep + 1];
+                        int el = (mb[ep + 2] << 8) | mb[ep + 3];
+                        ep += 4;
+                        if (ep + el > eEnd) break;
+                        if (et == 0x0010 && el >= 3) {
+                            const uint8_t *ap = mb + ep;
+                            if ((el >= 5 && ap[0] == 0 && ap[1] == 3 && ap[2] == 2 && ap[3] == 'h' && ap[4] == '2') || (ap[0] == 2 && ap[1] == 'h' && ap[2] == '2')) t_alpn_h2 = 1;
+                        }
+                        ep += el;
+                    }
+                }
                 sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
             } else if (mt == 4 && !t_tls13) {     /* NewSessionTicket */
                 sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
@@ -1056,6 +1086,8 @@ int WJZKernel_tls_open(const char *host) {
 }
 
 int WJZKernel_tls_negotiated_version(void) { return t_tls13 ? 0x0304 : 0x0303; }
+int WJZKernel_tls_alpn_h2(void) { return t_alpn_h2; }
+void WJZKernel_tls_set_offer_h2(int on) { t_offer_h2 = on ? 1 : 0; }
 int WJZKernel_tls_ready(void) { return t_ready; }
 
 int WJZKernel_tls_write(const void *data, int len) {
