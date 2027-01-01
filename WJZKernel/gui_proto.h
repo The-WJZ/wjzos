@@ -112,6 +112,7 @@ typedef struct {
 #define WJZ_SYS_GUI_NOTE_OPEN   45
 #define WJZ_SYS_GUI_NOTE_TAKE   46
 #define WJZ_SYS_GUI_REQUEST     47
+#define WJZ_SYS_TLS_VERSION    60
 #define WJZ_SYS_MON_INFO       48
 #define WJZ_SYS_GUI_RUN_PKG    49
 #define WJZ_SYS_GUI_COMMIT     50  /* (target_app, ubuf, len) 投递 UTF-8 整串 */

@@ -400,6 +400,7 @@ int wjz_http_get(const char *url, char *out, int cap, int *out_len) {
 }
 
 /* 取最近一次 HTTP 请求的状态码: 返回状态码; err 带回失败原因文本, redirect 带回 3xx 跳转码 */
+int wjz_user_tls_version(void) { return (int)sc6(WJZ_SYS_TLS_VERSION, 0, 0, 0, 0, 0); }
 int wjz_http_last_info(char *err, int cap, int *redirect) {
     int rv = (int)sc6(WJZ_SYS_HTTP_LAST_INFO, (long)(uintptr_t)err, cap,
                       (long)(uintptr_t)(redirect ? redirect : 0), 0, 0);

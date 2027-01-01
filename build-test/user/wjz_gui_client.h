@@ -44,6 +44,7 @@ int  wjz_user_gui_request(int app);
 
 /* 系统监视器：只读统计快照（48）；独立 GUI 包启动（49） */
 int  wjz_mon_info(char *buf, int cap);
+int  wjz_user_tls_version(void);
 int  wjz_gui_run_pkg(int app, const char *id);
 
 #endif

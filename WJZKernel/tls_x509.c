@@ -441,6 +441,63 @@ static int rsa_verify(const uint8_t *nbytes, int nlen, const uint8_t *ebytes, in
     return 0;
 }
 
+
+/* RSA-PSS (MGF1-SHA256, salt len = 32) 验签：TLS 1.3 CertificateVerify */
+static void mgf1_sha256(const uint8_t *seed, int slen, uint8_t *out, int olen) {
+    uint32_t ctr = 0; int off = 0;
+    while (off < olen) {
+        uint8_t buf[128]; int n = 0;
+        if (slen > 100) slen = 100;
+        memcpy(buf, seed, (size_t)slen); n = slen;
+        buf[n++] = (uint8_t)(ctr >> 24); buf[n++] = (uint8_t)(ctr >> 16);
+        buf[n++] = (uint8_t)(ctr >> 8);  buf[n++] = (uint8_t)ctr;
+        uint8_t h[32]; sha256_buf(buf, (size_t)n, h);
+        int take = olen - off; if (take > 32) take = 32;
+        memcpy(out + off, h, (size_t)take); off += take; ctr++;
+    }
+}
+static int rsa_pss_verify(const uint8_t *nbytes, int nlen, const uint8_t *ebytes, int elen,
+                          const uint8_t *sig, int siglen, const uint8_t *hash, int hlen) {
+    Big n, e, sv; bfrom_bytes(&n, nbytes, nlen); bfrom_bytes(&e, ebytes, elen); bfrom_bytes(&sv, sig, siglen);
+    if (!n.n || !(n.d[0] & 1) || !e.n || bcm(&sv, &n) >= 0) return -1;
+    int k = nlen; if (k < 64 || k > 512) return -1;
+    if (siglen > k) return -1;
+    Mont c; mont_init(&c, &n);
+    Big m; mont_pow(&c, &sv, &e, &m);
+    uint8_t em[520]; if (k > (int)sizeof(em)) return -1;
+    bto_bytes(&m, em, k);
+    if (em[k - 1] != 0xBC) return -1;
+    int emBits = bbits(&n) - 1;
+    int emLen = (emBits + 7) / 8;
+    if (emLen != k) { /* left-most bytes must be zero */
+        if (emLen > k) return -1;
+    }
+    int dbLen = k - hlen - 1;
+    if (dbLen < hlen + 2) return -1;
+    const uint8_t *H = em + dbLen;
+    uint8_t dbMask[520];
+    mgf1_sha256(H, hlen, dbMask, dbLen);
+    uint8_t DB[520];
+    for (int i = 0; i < dbLen; i++) DB[i] = (uint8_t)(em[i] ^ dbMask[i]);
+    int topClear = 8 * k - emBits;
+    if (topClear > 0) {
+        uint8_t mask = (uint8_t)(0xFF >> topClear);
+        if ((em[0] & (uint8_t)(~mask)) != 0) return -1;
+        DB[0] &= mask;
+    }
+    int sep = dbLen - hlen - 1;
+    if (sep < 0) return -1;
+    for (int i = 0; i < sep; i++) if (DB[i] != 0) return -1;
+    if (DB[sep] != 0x01) return -1;
+    const uint8_t *salt = DB + sep + 1;
+    uint8_t m2[8 + 32 + 32]; memset(m2, 0, 8);
+    memcpy(m2 + 8, hash, (size_t)hlen);
+    memcpy(m2 + 8 + hlen, salt, 32);
+    uint8_t Hp[32]; sha256_buf(m2, (size_t)(8 + hlen + 32), Hp);
+    uint8_t diff = 0; for (int i = 0; i < 32; i++) diff |= (uint8_t)(Hp[i] ^ H[i]);
+    return diff ? -1 : 0;
+}
+
 /* ═══════════════════════════════════════════════════════════════
  *  ASN.1 / X.509
  * ═══════════════════════════════════════════════════════════════ */
@@ -747,5 +804,68 @@ int WJZKernel_x509_verify(const uint8_t *mb, int ml, const char *host, char *err
         }
     }
     xerr(err,errcap, sigbad ? "证书链根签名不受信任" : "证书链签发者不受信任");
+    return -1;
+}
+
+
+/* TLS 1.3 Certificate 消息: context_len(1)=0, list_len(3), [cert_len(3), DER, ext_len(2), ext]...
+ * 转换为 TLS 1.2 风格 (total3 + entries len3+DER) 后复用 WJZKernel_x509_verify。 */
+int WJZKernel_x509_verify13(const uint8_t *mb, int ml, const char *host, char *err, int errcap) {
+    if (err && errcap > 0) err[0] = 0;
+    if (ml < 4) { xerr(err, errcap, "证书消息为空"); return -1; }
+    int ctx = mb[0];
+    if (ctx != 0 || 1 + ctx + 3 > ml) { xerr(err, errcap, "证书请求上下文错误"); return -1; }
+    int total = (mb[1 + ctx] << 16) | (mb[2 + ctx] << 8) | mb[3 + ctx];
+    int off = 4 + ctx, end = off + total;
+    if (end > ml) { xerr(err, errcap, "证书消息长度错误"); return -1; }
+    static uint8_t conv[32768]; int o = 3;
+    while (off + 3 <= end) {
+        int l = (mb[off] << 16) | (mb[off+1] << 8) | mb[off+2]; off += 3;
+        if (l <= 0 || off + l + 2 > end) { xerr(err, errcap, "证书 DER 越界"); return -1; }
+        if (o + 3 + l > (int)sizeof(conv)) { xerr(err, errcap, "证书链过大"); return -1; }
+        conv[o++] = (uint8_t)(l >> 16); conv[o++] = (uint8_t)(l >> 8); conv[o++] = (uint8_t)l;
+        memcpy(conv + o, mb + off, (size_t)l); o += l;
+        int el = (mb[off + l] << 8) | mb[off + l + 1];
+        off += l + 2 + el;
+    }
+    conv[0] = (uint8_t)((o - 3) >> 16); conv[1] = (uint8_t)((o - 3) >> 8); conv[2] = (uint8_t)(o - 3);
+    return WJZKernel_x509_verify(conv, o, host, err, errcap);
+}
+
+/* TLS 1.3 CertificateVerify 验签: 用证书消息中的叶证书公钥验证 32 字节 transcript hash。
+ * scheme: 0x0804 rsa_pss_rsae_sha256, 0x0403 ecdsa_secp256r1_sha256, 0x0401 rsa_pkcs1_sha256(容错)。 */
+int WJZKernel_x509_cv_verify(const uint8_t *certmsg, int cml, int scheme,
+                             const uint8_t *sig, int siglen, const uint8_t hash[32],
+                             char *err, int errcap) {
+    if (err && errcap > 0) err[0] = 0;
+    if (cml < 4 || certmsg[0] != 0) { xerr(err, errcap, "证书消息格式错误"); return -1; }
+    int off = 4;
+    if (off + 3 > cml) { xerr(err, errcap, "证书消息为空"); return -1; }
+    int cl = (certmsg[off] << 16) | (certmsg[off+1] << 8) | certmsg[off+2]; off += 3;
+    if (cl <= 0 || off + cl > cml) { xerr(err, errcap, "叶证书越界"); return -1; }
+    X509 leaf; char perr[64]; perr[0] = 0;
+    if (parse_x509(certmsg + off, cl, &leaf, perr, (int)sizeof(perr)) != 0) {
+        xerr(err, errcap, "叶证书解析失败"); return -1;
+    }
+    if (scheme == 0x0403) {
+        if (leaf.pub_kind != 1 || leaf.curve != 0) { xerr(err, errcap, "签名算法与叶证书公钥不匹配"); return -1; }
+        if (ecdsa_verify(0, leaf.qx, leaf.qxlen, leaf.qy, leaf.qylen, hash, 32, sig, siglen) != 0) {
+            xerr(err, errcap, "CertificateVerify ECDSA 验签失败"); return -1;
+        }
+        return 0;
+    } else if (scheme == 0x0804) {
+        if (leaf.pub_kind != 2) { xerr(err, errcap, "签名算法与叶证书公钥不匹配"); return -1; }
+        if (rsa_pss_verify(leaf.rn, leaf.rnlen, leaf.re, leaf.relen, sig, siglen, hash, 32) != 0) {
+            xerr(err, errcap, "CertificateVerify RSA-PSS 验签失败"); return -1;
+        }
+        return 0;
+    } else if (scheme == 0x0401) {
+        if (leaf.pub_kind != 2) { xerr(err, errcap, "签名算法与叶证书公钥不匹配"); return -1; }
+        if (rsa_verify(leaf.rn, leaf.rnlen, leaf.re, leaf.relen, sig, siglen, 256, hash, 32) != 0) {
+            xerr(err, errcap, "CertificateVerify RSA 验签失败"); return -1;
+        }
+        return 0;
+    }
+    xerr(err, errcap, "不支持的 CertificateVerify 签名算法");
     return -1;
 }

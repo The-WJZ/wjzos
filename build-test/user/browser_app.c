@@ -1391,7 +1391,7 @@ static void fill_status_label(void) {
     if (g_is_tls)
         snprintf(g_status_label + strlen(g_status_label),
                  sizeof(g_status_label) - strlen(g_status_label),
-                 "  ·  HTTPS: TLS1.2 证书链已校验");
+                 wjz_user_tls_version() == 0x0304 ? "  ·  HTTPS: TLS1.3 证书链已校验" : "  ·  HTTPS: TLS1.2 证书链已校验");
 }
 
 static unsigned status_color(void) {

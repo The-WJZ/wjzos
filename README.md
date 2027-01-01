@@ -64,7 +64,7 @@ qemu-system-x86_64 -M q35,usb=on -m 512 \
 - 内置浏览器 v5（外链脚本/外部样式表、增强 CSS/DOM）：在 v4 基础上支持 `<script src>` 外链脚本按文档顺序下载并由 QuickJS 执行（相对 URL/`../`/查询串、3500ms 超时、加载失败红字显示且不阻断正文），`<link rel="stylesheet">` 最多 6 个外部样式表（每个截断 2048B），后代选择器与精确 class 匹配、background/rgb()/visibility/opacity/多方向 padding/margin/border、display 近似，以及 document.title/querySelector(#id)/createElement/addEventListener/元素 style、setAttribute/getAttribute/appendChild 等最小 DOM API。支持非 200 状态码横幅、基础 CSS 与盒模型子集（color/font-weight/font-size:px/text-align:center/background-color/display:none|block|inline/margin/padding/border/width/height/text-decoration/font-style，tag/.class/#id/复合选择器）、`hr`、`<img>` 解码 BMP 24/32 位与 PNG 8-bit RGB/RGBA 并真实着色（失败保留占位）、h1–h6 排版；内联 `<script>` 由 QuickJS 执行，最小 DOM 桥支持 `document.write`、`getElementById().textContent/innerHTML`、`console.log`，脚本错误红字显示且不阻断正文；HTTPS 使用极简 TLS 1.2，新增 X.509 证书链校验（6 个内置根 CA、ECDSA P-256/P-384 与 RSA PKCS#1 v1.5 验签、有效期、CA 约束、SAN/CN 主机名），失败阻断握手并显示“证书校验失败: …”，界面标注“HTTPS: TLS1.2 证书链已校验”；不支持 CRL/OCSP/证书透明、RSA-PSS/SHA-1/Ed25519，无完整盒模型/浮动/flex。
 - 观察项：全量回归中监视器应用曾出现 1 次用户态异常帧（RIP=0），重试与最终回归未复现，静态审查 syscall 48/monitor 无越界，风险评级中低（见 `worklines/monitorfix/REPORT.md`）。
 - 商店应用需从应用商店服务器下载后才能运行；无 ext2 盘时装进内存盘，重启丢失。
-- ISO：`wjzos-0.1.22.iso`，137,414,656 字节（约 131.1 MB），SHA-256 `d8aa4b3b7e54910de01e2e00e4f0ff7e6225f5b418bd4d26d8439ea6aeeabd9b`，以发布包内 `SHA256SUMS.txt` 为准。
+- ISO：`wjzos-0.1.22.iso`，137,414,656 字节（约 131.1 MB），SHA-256 `4ddcfc975f96ad2c93f6405fbedb2f8c87af992c8bb32fd197286ed082fb94a9`，以发布包内 `SHA256SUMS.txt` 为准。
 
 ---
 

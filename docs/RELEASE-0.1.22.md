@@ -54,13 +54,13 @@
 - **Node.js**：本版不交付 Node.js；用户已确认改用 **QuickJS 单线程脚本引擎**作为脚本运行时交付（**不是 Node.js**，仅支持 ES2023 语言核心、无 Node 标准库与 npm），已上机实测通过并上架应用商店。
 - **Firefox / Gecko**：当前 0.1.22 基线不可行（动态 ELF 装载、BSD socket 网络层、真实线程、图形 / 内存预算四道硬缺口），用户已确认改为打磨自有内置浏览器 v4 路线；见 `worklines/firefox/REPORT-continue.md`。
 - **观察项**：全量回归中监视器应用曾出现 1 次用户态异常帧（RIP=0），本轮重试与最终回归未复现；静态审查 syscall 48/monitor 无越界，风险评级中低。见 `worklines/monitorfix/REPORT.md`。
-- **内置浏览器 v5 限制**：JS 仍是最小 DOM 桥（内联与外链脚本、document.write、getElementById/querySelector(#id) 的 textContent/innerHTML、console.log/error/warn、style/属性/事件回调与 DOMContentLoaded/load 触发），不是完整 DOM 运行时，无完整事件冒泡、布局引擎或 canvas；外部样式表最多 6 个且各截断 2048 字节；CSS 仍为子集，无浮动/flex/grid 完整布局，`>`/`+`/`~` 与属性/伪类选择器未实现严格语义；**TLS 仍为 1.2（证书链已校验），不实现 TLS 1.3 与 HTTP/2（ALPN/HPACK），不支持 CRL/OCSP/CT、RSA-PSS/SHA-1/Ed25519**。图片仅支持 BMP 24/32 与 PNG 8-bit RGB/RGBA（zlib stored 块）；CSS 为子集，无完整盒模型/浮动/flex；HTTPS 使用极简 TLS 1.2，证书链已校验（内置 6 根 CA、ECDSA/RSA 验签、有效期、CA 约束、SAN/CN 主机名），但不做 CRL/OCSP/CT，不支持 RSA-PSS/SHA-1/Ed25519/名称约束。
+- **内置浏览器 v5 限制**：JS 仍是最小 DOM 桥（内联与外链脚本、document.write、getElementById/querySelector(#id) 的 textContent/innerHTML、console.log/error/warn、style/属性/事件回调与 DOMContentLoaded/load 触发），不是完整 DOM 运行时，无完整事件冒泡、布局引擎或 canvas；外部样式表最多 6 个且各截断 2048 字节；CSS 仍为子集，无浮动/flex/grid 完整布局，`>`/`+`/`~` 与属性/伪类选择器未实现严格语义；**TLS 1.2 与真实 TLS 1.3 并存（ClientHello supported_versions/key_share X25519、HKDF、AES-128-GCM、EncryptedExtensions/Certificate/CertificateVerify/Finished，支持 RSA-PSS-SHA256 / ECDSA P-256 验签与内置根 CA/主机名校验；失败阻断并显示证书错误）；仍不实现 HTTP/2（ALPN/HPACK），不支持 CRL/OCSP/CT、Ed25519**。图片仅支持 BMP 24/32 与 PNG 8-bit RGB/RGBA（zlib stored 块）；CSS 为子集，无完整盒模型/浮动/flex；HTTPS 使用极简 TLS 1.2，证书链已校验（内置 6 根 CA、ECDSA/RSA 验签、有效期、CA 约束、SAN/CN 主机名），但不做 CRL/OCSP/CT，不支持 RSA-PSS/SHA-1/Ed25519/名称约束。
 
 ## 四、ISO 校验和
 
 - ISO 文件：`wjzos-0.1.22.iso`
 - 字节数：`137414656`（约 131.1 MB）
-- SHA-256：`d8aa4b3b7e54910de01e2e00e4f0ff7e6225f5b418bd4d26d8439ea6aeeabd9b`
+- SHA-256：`4ddcfc975f96ad2c93f6405fbedb2f8c87af992c8bb32fd197286ed082fb94a9`
 - 引导：BIOS + EFI 双 El Torito（`-b /boot/grub/i386-pc/eltorito.img`、`-e /efi.img` 校验通过）
 - 校验方式：在发布包目录执行 `sha256sum -c SHA256SUMS.txt`（Windows 可用 `certutil -hashfile wjzos-0.1.22.iso SHA256` 人工核对）。
 

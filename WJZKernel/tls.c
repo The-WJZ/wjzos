@@ -17,6 +17,7 @@
 #include "net.h"
 #include <stdint.h>
 #include <string.h>
+#include <stdio.h>
 
 extern void serial_putc(char c);
 
@@ -127,6 +128,7 @@ static void sha256_final(sha256_t *c, uint8_t out[32]) {
         out[i * 4 + 3] = (uint8_t)c->h[i];
     }
 }
+static void sha256_buf(const void *d, size_t n, uint8_t out[32]) { sha256_t c; sha256_init(&c); sha256_update(&c, d, n); sha256_final(&c, out); }
 
 /* ═══════════════════════════════════════════════════════════════
  *  HMAC-SHA256 / TLS PRF
@@ -544,8 +546,17 @@ static int      t_ems;
 static int      t_enc_out, t_enc_in;
 static uint64_t t_seq_out, t_seq_in;
 static uint8_t  t_ckey[16], t_skey[16];
-static uint8_t  t_civ[4], t_siv[4];
+static uint8_t  t_civ[12], t_siv[12];
 static uint8_t  t_master[48];
+
+/* TLS 1.3 state */
+static int      t_tls13;
+static uint8_t  t_13_priv[32], t_13_pub[32];
+static uint8_t  t_13_hs[32], t_13_c_hs[32], t_13_s_hs[32];
+static uint8_t  t_13_master[32], t_13_c_ap[32], t_13_s_ap[32];
+static uint8_t  t_13_cert[8192];
+static int      t_13_cert_len;
+static const char *t_rd_err = "读记录失败";
 static uint8_t  t_client_random[32], t_server_random[32];
 
 static sha256_t t_hs;
@@ -580,53 +591,85 @@ static void put24(uint8_t *p, int v) { p[0] = (uint8_t)(v >> 16); p[1] = (uint8_
 static int  get16(const uint8_t *p) { return (p[0] << 8) | p[1]; }
 static int  get24(const uint8_t *p) { return (p[0] << 16) | (p[1] << 8) | p[2]; }
 
-/* 发送一条记录 (handshake/ccs/alert 用, 按当前加密状态) */
+/* 发送一条记录 (TLS 1.2 显式 nonce / TLS 1.3 AEAD + inner content type) */
 static int send_record(int type, const uint8_t *data, int len) {
+    if (t_tls13) {
+        uint8_t inner[REC_MAX + 1];
+        if (len < 0 || len + 1 > (int)sizeof(inner)) return -1;
+        memcpy(inner, data, (size_t)len); inner[len] = (uint8_t)type;
+        uint8_t rec[REC_MAX + 8 + 32];
+        rec[0] = 23; rec[1] = 3; rec[2] = 3;
+        int clen = len + 1 + 16;
+        put16(rec + 3, clen);
+        uint8_t nonce[12];
+        memcpy(nonce, t_civ, 12);
+        for (int i = 0; i < 8; i++) nonce[4 + i] ^= (uint8_t)(t_seq_out >> (56 - i * 8));
+        uint8_t tag[16];
+        if (gcm_crypt(t_ckey, nonce, rec, 5, inner, len + 1, rec + 5, NULL, tag) != 0) return -1;
+        memcpy(rec + 5 + len + 1, tag, 16);
+        t_seq_out++;
+        return tcp_write_all(rec, 5 + clen, 5000);
+    }
     uint8_t rec[REC_MAX + 8 + 32];
     int off = 0;
     rec[off++] = (uint8_t)type;
-    /* 兼容: 加密前的第一条握手记录 (ClientHello) 用 0x0301, 跟主流客户端一致 */
     put16(rec + off, (type == 22 && !t_enc_out) ? 0x0301 : 0x0303); off += 2;
-    off += 2;                                  /* 长度稍后回填 */
-
+    off += 2;
     if (t_enc_out) {
-        /* 记录里只带 8 字节显式 nonce (= 序列号), 4 字节 salt 来自 key_block */
         for (int i = 0; i < 8; i++) rec[off + i] = (uint8_t)(t_seq_out >> (56 - i * 8));
         uint8_t nonce[12], aad[13], tag[16];
         memcpy(nonce, t_civ, 4);
         memcpy(nonce + 4, rec + off, 8);
         off += 8;
-        aad[0] = (uint8_t)(t_seq_out >> 56); aad[1] = (uint8_t)(t_seq_out >> 48);
-        aad[2] = (uint8_t)(t_seq_out >> 40); aad[3] = (uint8_t)(t_seq_out >> 32);
-        aad[4] = (uint8_t)(t_seq_out >> 24); aad[5] = (uint8_t)(t_seq_out >> 16);
-        aad[6] = (uint8_t)(t_seq_out >> 8);  aad[7] = (uint8_t)t_seq_out;
-        aad[8] = (uint8_t)type;
-        aad[9] = 3; aad[10] = 3;
-        put16(aad + 11, len);
-
+        for (int i = 0; i < 8; i++) aad[i] = (uint8_t)(t_seq_out >> (56 - i * 8));
+        aad[8] = (uint8_t)type; aad[9] = 3; aad[10] = 3; put16(aad + 11, len);
         gcm_crypt(t_ckey, nonce, aad, 13, data, len, rec + off, NULL, tag);
-        off += len;
-        memcpy(rec + off, tag, 16);
-        off += 16;
-        t_seq_out++;
+        off += len; memcpy(rec + off, tag, 16); off += 16; t_seq_out++;
     } else {
-        memcpy(rec + off, data, (size_t)len);
-        off += len;
+        memcpy(rec + off, data, (size_t)len); off += len;
     }
-
     put16(rec + 3, off - 5);
     return tcp_write_all(rec, off, 5000);
 }
 
 static int read_record(int *type, uint8_t *out, int max) {
     uint8_t hdr[5];
-    if (tcp_read_full(hdr, 5, 8000) != 0) return -1;
+    if (tcp_read_full(hdr, 5, 8000) != 0) { t_rd_err = "读TLS记录头超时"; return -1; }
     int t = hdr[0];
     int len = get16(hdr + 3);
-    if (len <= 0 || len > REC_MAX) return -1;
-
+    if (len <= 0 || len > REC_MAX) { t_rd_err = "TLS记录长度非法"; return -1; }
     uint8_t buf[REC_MAX];
-    if (tcp_read_full(buf, len, 8000) != 0) return -1;
+    if (tcp_read_full(buf, len, 8000) != 0) { t_rd_err = "读TLS记录体超时"; return -1; }
+
+    if (t_tls13) {
+        if (t_enc_in && t == 23) {
+            if (len < 17) return -1;
+            uint8_t nonce[12];
+            memcpy(nonce, t_siv, 12);
+            for (int i = 0; i < 8; i++) nonce[4 + i] ^= (uint8_t)(t_seq_in >> (56 - i * 8));
+            uint8_t inner[REC_MAX];
+            int plen = len - 16;
+            if (gcm_crypt(t_skey, nonce, hdr, 5, buf, plen, inner, buf + plen, NULL) != 0) {
+                dbg("[tls13] 记录解密/校验失败\n");
+                t_rd_err = "TLS1.3 记录解密/校验失败";
+                return -1;
+            }
+            int idx = plen - 1;
+            while (idx >= 0 && inner[idx] == 0) idx--;
+            if (idx < 0) return -1;
+            int inner_type = inner[idx];
+            if (idx > max) return -1;
+            memcpy(out, inner, (size_t)idx);
+            t_seq_in++;
+            *type = inner_type;
+            return idx;
+        }
+        /* 未加密阶段 (ServerHello / 兼容 CCS) 明文透传 */
+        if (len > max) return -1;
+        memcpy(out, buf, (size_t)len);
+        *type = t;
+        return len;
+    }
 
     if (t_enc_in) {
         if (len < 8 + 16) return -1;
@@ -634,18 +677,12 @@ static int read_record(int *type, uint8_t *out, int max) {
         memcpy(nonce, t_siv, 4);
         memcpy(nonce + 4, buf, 8);
         uint8_t aad[13];
-        aad[0] = (uint8_t)(t_seq_in >> 56); aad[1] = (uint8_t)(t_seq_in >> 48);
-        aad[2] = (uint8_t)(t_seq_in >> 40); aad[3] = (uint8_t)(t_seq_in >> 32);
-        aad[4] = (uint8_t)(t_seq_in >> 24); aad[5] = (uint8_t)(t_seq_in >> 16);
-        aad[6] = (uint8_t)(t_seq_in >> 8);  aad[7] = (uint8_t)t_seq_in;
-        aad[8] = (uint8_t)t;
-        aad[9] = hdr[1]; aad[10] = hdr[2];
-        put16(aad + 11, len - 8 - 16);
-
+        for (int i = 0; i < 8; i++) aad[i] = (uint8_t)(t_seq_in >> (56 - i * 8));
+        aad[8] = (uint8_t)t; aad[9] = hdr[1]; aad[10] = hdr[2];
         int plen = len - 8 - 16;
+        put16(aad + 11, plen);
         if (plen > max) return -1;
-        if (gcm_crypt(t_skey, nonce, aad, 13, buf + 8, plen, out,
-                      buf + 8 + plen, NULL) != 0) {
+        if (gcm_crypt(t_skey, nonce, aad, 13, buf + 8, plen, out, buf + 8 + plen, NULL) != 0) {
             dbg("[tls] 记录解密/校验失败\n");
             return -1;
         }
@@ -653,7 +690,6 @@ static int read_record(int *type, uint8_t *out, int max) {
         *type = t;
         return plen;
     }
-
     if (len > max) return -1;
     memcpy(out, buf, (size_t)len);
     *type = t;
@@ -675,60 +711,94 @@ static int build_client_hello(uint8_t *body, int max) {
     uint8_t *p = body;
     p[0] = 3; p[1] = 3; p += 2;
     memcpy(p, t_client_random, 32); p += 32;
-    *p++ = 0;                                  /* session id */
-
-    /* 密码套件: ECDHE_RSA/ECDSA + AES128-GCM + SHA256 */
-    put16(p, 4); p += 2;
+    *p++ = 0;                                  /* session id (empty) */
+    /* TLS 1.3 AES-128-GCM-SHA256 + TLS 1.2 ECDHE AES-128-GCM */
+    put16(p, 6); p += 2;
+    put16(p, 0x1301); p += 2;
     put16(p, 0xC02F); p += 2;
     put16(p, 0xC02B); p += 2;
-
-    *p++ = 1; *p++ = 0;                        /* 不压缩 */
-
+    *p++ = 1; *p++ = 0;                        /* compression null */
     uint8_t *ext_len = p; p += 2;
 
     /* server_name */
     int hl = (int)strlen(HOST);
-    put16(p, 0x0000); p += 2;
-    put16(p, hl + 5); p += 2;
-    put16(p, hl + 3); p += 2;
-    *p++ = 0;
-    put16(p, hl); p += 2;
+    put16(p, 0x0000); p += 2; put16(p, hl + 5); p += 2;
+    put16(p, hl + 3); p += 2; *p++ = 0; put16(p, hl); p += 2;
     memcpy(p, HOST, (size_t)hl); p += hl;
 
     /* supported_groups: x25519 */
-    put16(p, 0x000A); p += 2;
-    put16(p, 4); p += 2;
-    put16(p, 2); p += 2;
-    put16(p, 0x001D); p += 2;
+    put16(p, 0x000A); p += 2; put16(p, 4); p += 2; put16(p, 2); p += 2; put16(p, 0x001D); p += 2;
 
-    /* ec_point_formats: uncompressed */
-    put16(p, 0x000B); p += 2;
-    put16(p, 2); p += 2;
-    *p++ = 1; *p++ = 0;
+    /* ec_point_formats */
+    put16(p, 0x000B); p += 2; put16(p, 2); p += 2; *p++ = 1; *p++ = 0;
 
-    /* signature_algorithms */
+    /* signature_algorithms: RSA-PSS SHA256 first (TLS 1.3), then ECDSA P-256 / TLS1.2 PKCS1 */
     put16(p, 0x000D); p += 2;
-    put16(p, 12); p += 2;
-    put16(p, 10); p += 2;
+    put16(p, 12); p += 2; put16(p, 10); p += 2;
+    put16(p, 0x0804); p += 2;   /* rsa_pss_rsae_sha256 */
+    put16(p, 0x0403); p += 2;   /* ecdsa_secp256r1_sha256 */
     put16(p, 0x0401); p += 2;   /* rsa_pkcs1_sha256 */
     put16(p, 0x0501); p += 2;   /* rsa_pkcs1_sha384 */
-    put16(p, 0x0403); p += 2;   /* ecdsa_secp256r1_sha256 */
     put16(p, 0x0503); p += 2;   /* ecdsa_secp384r1_sha384 */
-    put16(p, 0x0804); p += 2;   /* rsa_pss_rsae_sha256 */
 
-    /* extended_master_secret (RFC 7627) */
-    put16(p, 0x0017); p += 2;
-    put16(p, 0); p += 2;
+    /* supported_versions: TLS 1.3, TLS 1.2 */
+    put16(p, 0x002B); p += 2; put16(p, 5); p += 2;
+    *p++ = 4; put16(p, 0x0304); p += 2; put16(p, 0x0303); p += 2;
 
+    /* key_share: x25519 */
+    put16(p, 0x0033); p += 2; put16(p, 38); p += 2;
+    put16(p, 36); p += 2; put16(p, 0x001D); p += 2; put16(p, 32); p += 2;
+    memcpy(p, t_13_pub, 32); p += 32;
+
+    /* extended_master_secret (TLS1.2) */
+    put16(p, 0x0017); p += 2; put16(p, 0); p += 2;
     /* renegotiation_info */
-    put16(p, 0xFF01); p += 2;
-    put16(p, 1); p += 2;
-    *p++ = 0;
+    put16(p, 0xFF01); p += 2; put16(p, 1); p += 2; *p++ = 0;
 
     put16(ext_len, (int)(p - ext_len - 2));
     int total = (int)(p - body);
     (void)max;
     return total;
+}
+
+/* ── TLS 1.3 HKDF helpers ── */
+extern int WJZKernel_x509_verify13(const uint8_t *mb, int ml, const char *host, char *err, int errcap);
+extern int WJZKernel_x509_cv_verify(const uint8_t *certmsg, int cml, int scheme,
+                                    const uint8_t *sig, int siglen, const uint8_t hash[32],
+                                    char *err, int errcap);
+static void hkdf_extract(const uint8_t salt[32], const uint8_t *ikm, int ilen, uint8_t out[32]) {
+    hmac_sha256(salt, 32, ikm, (size_t)ilen, out);
+}
+static void hkdf_expand(const uint8_t prk[32], const uint8_t *info, int ilen, uint8_t *out, int olen) {
+    uint8_t t[64]; int tlen = 0, off = 0; uint8_t ctr = 1;
+    while (off < olen) {
+        uint8_t buf[160]; int n = 0;
+        if (tlen > 0) { memcpy(buf, t, (size_t)tlen); n = tlen; }
+        if (ilen > 120) ilen = 120;
+        memcpy(buf + n, info, (size_t)ilen); n += ilen;
+        buf[n++] = ctr++;
+        hmac_sha256(prk, 32, buf, (size_t)n, t); tlen = 32;
+        int take = olen - off; if (take > 32) take = 32;
+        memcpy(out + off, t, (size_t)take); off += take;
+    }
+}
+static void hkdf_expand_label(const uint8_t secret[32], const char *label,
+                              const uint8_t *ctx, int clen, uint8_t *out, int olen) {
+    uint8_t info[160]; int n = 0; int ll = (int)strlen(label);
+    info[n++] = (uint8_t)(olen >> 8); info[n++] = (uint8_t)olen;
+    int fl = 6 + ll; info[n++] = (uint8_t)fl;
+    memcpy(info + n, "tls13 ", 6); n += 6;
+    memcpy(info + n, label, (size_t)ll); n += ll;
+    info[n++] = (uint8_t)clen;
+    if (clen > 0) { memcpy(info + n, ctx, (size_t)clen); n += clen; }
+    hkdf_expand(secret, info, n, out, olen);
+}
+static void tls13_derive(const uint8_t secret[32], const char *label, const uint8_t th[32], uint8_t out[32]) {
+    hkdf_expand_label(secret, label, th, 32, out, 32);
+}
+static void tls13_traffic_keys(const uint8_t secret[32], uint8_t key[16], uint8_t iv[12]) {
+    hkdf_expand_label(secret, "key", NULL, 0, key, 16);
+    hkdf_expand_label(secret, "iv", NULL, 0, iv, 12);
 }
 
 extern int WJZKernel_x509_verify(const uint8_t *mb, int ml, const char *host, char *err, int errcap);
@@ -745,28 +815,24 @@ static int tls_fail(const char *why) {
 int WJZKernel_tls_open(const char *host) {
     t_ready = 0;
     t_last_err[0] = 0;
-    t_enc_out = t_enc_in = 0; t_ems = 0;
+    t_enc_out = t_enc_in = 0; t_ems = 0; t_tls13 = 0;
     t_seq_out = t_seq_in = 0;
     t_app_len = t_app_off = 0;
-    t_hslen = 0;
+    t_hslen = 0; t_13_cert_len = 0;
+    memset(t_civ, 0, sizeof(t_civ)); memset(t_siv, 0, sizeof(t_siv));
     HOST = host;
 
     sha256_init(&t_hs);
     tls_random(t_client_random, 32);
-
-    uint8_t body[512];
-    int blen = build_client_hello(body, (int)sizeof(body));
-    dbg("[tls] ClientHello -> ");
-    dbg(host);
-    dbg("\n");
-    if (s_dbg) {
-        dbg("[tls] blen=");
-        serial_putc((char)('0' + blen / 100));
-        serial_putc((char)('0' + (blen / 10) % 10));
-        serial_putc((char)('0' + blen % 10));
-        dbg(" hex=");
-        dbg_hex(body, blen < 120 ? blen : 120);
+    tls_random(t_13_priv, 32);
+    {
+        static const uint8_t base[32] = {9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+        x25519_scalarmult(t_13_pub, t_13_priv, base);
     }
+
+    uint8_t body[640];
+    int blen = build_client_hello(body, (int)sizeof(body));
+    dbg("[tls] ClientHello(TLS1.3+1.2) -> "); dbg(host); dbg("\n");
     if (send_handshake(1, body, blen) != 0) return tls_fail("发 ClientHello 失败");
 
     int sent_key = 0;
@@ -779,25 +845,18 @@ int WJZKernel_tls_open(const char *host) {
         int type;
         uint8_t payload[REC_MAX];
         int n = read_record(&type, payload, (int)sizeof(payload));
-        if (n < 0) return tls_fail("读记录失败");
+        if (n < 0) return tls_fail(t_rd_err);
 
         if (type == 21) {
-            if (n >= 2) {
-                dbg("[tls] 收到 alert ");
-                dbg_hex(payload, 2);
-            }
-            return tls_fail("服务器发来 alert");
+            if (n >= 2) { dbg("[tls] 收到 alert "); dbg_hex(payload, 2); }
+            { char am[48]; int ac = (n >= 2) ? payload[1] : -1; snprintf(am, sizeof(am), "服务器发来 alert %d", ac); return tls_fail(am); }
         }
         if (type == 20) {
-            got_ccs = 1;
-            t_enc_in = 1;
-            t_seq_in = 0;
-            dbg("[tls] CCS\n");
-            continue;
+            if (t_tls13) { dbg("[tls13] 忽略兼容 CCS\n"); continue; }
+            got_ccs = 1; t_enc_in = 1; t_seq_in = 0; dbg("[tls] CCS\n"); continue;
         }
         if (type != 22) continue;
 
-        /* 累积握手消息 */
         if (t_hslen + n > HS_MAX) return tls_fail("握手缓冲溢出");
         memcpy(t_hsbuf + t_hslen, payload, (size_t)n);
         t_hslen += n;
@@ -817,128 +876,176 @@ int WJZKernel_tls_open(const char *host) {
                 int p = 35 + sid;
                 if (p + 2 > ml) return tls_fail("ServerHello 解析失败");
                 int cipher = get16(mb + p);
-                if (cipher == 0xC02F || cipher == 0xC02B) cipher_gcm = 1;
-                else if (cipher == 0x009C) cipher_gcm = 2;
-                else return tls_fail("服务器选了不支持的密码套件");
-                /* 扫扩展, 看服务器是否同意 extended_master_secret (0x0017)
-                 * 布局: cipher(2) compression(1) ext_total(2) ... */
                 int q = p + 3;
+                int is13 = 0; const uint8_t *ks = NULL; int ksl = 0;
                 if (q + 2 <= ml) {
                     int el = get16(mb + q); q += 2;
                     if (q + el > ml) el = ml - q;
                     int end = q + el;
                     while (q + 4 <= end) {
                         int et = get16(mb + q), eL = get16(mb + q + 2);
-                        if (et == 0x0017) t_ems = 1;
+                        if (q + 4 + eL > end) break;
+                        if (et == 0x002B && eL >= 2 && get16(mb + q + 4) == 0x0304) is13 = 1;
+                        else if (et == 0x0017) t_ems = 1;
+                        else if (et == 0x0033) { ks = mb + q + 4; ksl = eL; }
                         q += 4 + eL;
                     }
                 }
-                dbg("[tls] ServerHello ver=");
-                dbg_hex(mb, 2);
-                if (ver != 0x0303) return tls_fail("不是 TLS 1.2");
-                /* transcript 里要记整条 ServerHello */
                 sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
-            } else if (mt == 11) {               /* Certificate: 校验证书链 */
-                {
+                if (is13) {
+                    if (cipher != 0x1301) return tls_fail("TLS1.3 服务器选了不支持的套件");
+                    if (ver != 0x0303) return tls_fail("TLS1.3 ServerHello legacy version 错误");
+                    if (!ks || ksl < 4) return tls_fail("TLS1.3 缺少 key_share");
+                    if (get16(ks) != 0x001D || get16(ks + 2) != 32) return tls_fail("TLS1.3 key_share 不是 x25519");
+                    uint8_t shared[32];
+                    x25519_scalarmult(shared, t_13_priv, ks + 4);
+                    uint8_t zeros[32]; memset(zeros, 0, 32);
+                    uint8_t empty_h[32]; sha256_buf("", 0, empty_h);
+                    uint8_t early[32], derived[32];
+                    hkdf_extract(zeros, zeros, 32, early);
+                    hkdf_expand_label(early, "derived", empty_h, 32, derived, 32);
+                    hkdf_extract(derived, shared, 32, t_13_hs);
+                    uint8_t th[32]; sha256_t tmp = t_hs; sha256_final(&tmp, th);
+                    tls13_derive(t_13_hs, "c hs traffic", th, t_13_c_hs);
+                    tls13_derive(t_13_hs, "s hs traffic", th, t_13_s_hs);
+                    tls13_traffic_keys(t_13_s_hs, t_skey, t_siv);
+                    tls13_traffic_keys(t_13_c_hs, t_ckey, t_civ);
+                    t_tls13 = 1; t_enc_in = 1; t_seq_in = 0; t_seq_out = 0;
+                    dbg("[tls13] ServerHello OK, handshake keys derived\n");
+                } else {
+                    if (cipher == 0xC02F || cipher == 0xC02B) cipher_gcm = 1;
+                    else if (cipher == 0x009C) cipher_gcm = 2;
+                    else return tls_fail("服务器选了不支持的密码套件");
+                    if (ver != 0x0303) return tls_fail("不是 TLS 1.2");
+                }
+            } else if (mt == 11) {               /* Certificate */
+                if (t_tls13) {
+                    char cerr[128]; cerr[0] = 0;
+                    if (WJZKernel_x509_verify13(mb, ml, HOST, cerr, (int)sizeof(cerr)) != 0) {
+                        char msg[176]; int i = 0; const char *pre = "证书校验失败: ";
+                        while (*pre && i < 175) msg[i++] = *pre++;
+                        int j = 0; while (cerr[j] && i < 175) msg[i++] = cerr[j++]; msg[i] = 0;
+                        dbg("[tls13] cert verify failed: "); dbg(cerr); dbg("\n");
+                        return tls_fail(msg);
+                    }
+                    if (ml > (int)sizeof(t_13_cert)) return tls_fail("TLS1.3 证书消息过大");
+                    memcpy(t_13_cert, mb, (size_t)ml); t_13_cert_len = ml;
+                    dbg("[tls13] 证书链校验通过\n");
+                    sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
+                } else {
                     char cerr[128]; cerr[0] = 0;
                     if (WJZKernel_x509_verify(mb, ml, HOST, cerr, (int)sizeof(cerr)) != 0) {
-                        char msg[176]; int i=0;
-                        const char *pre = "证书校验失败: ";
+                        char msg[176]; int i=0; const char *pre = "证书校验失败: ";
                         while (*pre && i<175) msg[i++]=*pre++;
                         int j=0; while (cerr[j] && i<175) msg[i++]=cerr[j++];
-                        msg[i]=0;
-                        dbg("[tls] cert verify failed: "); dbg(cerr); dbg("\n");
+                        msg[i]=0; dbg("[tls] cert verify failed: "); dbg(cerr); dbg("\n");
                         return tls_fail(msg);
                     }
                     dbg("[tls] 证书链校验通过\n");
+                    sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
                 }
+            } else if (mt == 15 && t_tls13) {     /* CertificateVerify */
+                if (ml < 4) return tls_fail("CertificateVerify 太短");
+                int scheme = get16(mb); int siglen = get16(mb + 2);
+                if (4 + siglen > ml) return tls_fail("CertificateVerify 长度错误");
+                uint8_t th[32]; sha256_t tmp = t_hs; sha256_final(&tmp, th);
+                uint8_t content[64 + 33 + 1 + 32]; int cn = 0;
+                memset(content, 0x20, 64); cn = 64;
+                const char *lbl = "TLS 1.3, server CertificateVerify";
+                memcpy(content + cn, lbl, 33); cn += 33;
+                content[cn++] = 0;
+                memcpy(content + cn, th, 32); cn += 32;
+                uint8_t cvh[32]; sha256_buf(content, (size_t)cn, cvh);
+                char cerr[128]; cerr[0] = 0;
+                if (WJZKernel_x509_cv_verify(t_13_cert, t_13_cert_len, scheme, mb + 4, siglen, cvh, cerr, (int)sizeof(cerr)) != 0) {
+                    char msg[176]; int i=0; const char *pre = "证书校验失败: ";
+                    while (*pre && i<175) msg[i++]=*pre++;
+                    int j=0; while (cerr[j] && i<175) msg[i++]=cerr[j++]; msg[i]=0;
+                    return tls_fail(msg);
+                }
+                dbg("[tls13] CertificateVerify 验签通过\n");
                 sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
-            } else if (mt == 12) {               /* ServerKeyExchange */
-                if (ml < 4 + 32) return tls_fail("密钥交换消息太短");
-                int ct = mb[0];
-                int curve = get16(mb + 1);
-                int klen = mb[3];
-                if (ct != 3 || curve != 0x001D || klen != 32)
-                    return tls_fail("服务器没用 x25519");
-                memcpy(server_pub, mb + 4, 32);
-                if (s_dbg) { dbg("[tls] SKE pub="); dbg_hex(server_pub, 32); }
-                have_pub = 1;
-                sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
-            } else if (mt == 14) {               /* ServerHelloDone */
+            } else if (mt == 20 && t_tls13) {     /* server Finished / client? */
+                if (t_ready) { sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml)); }
+                else {
+                    if (ml < 32) return tls_fail("TLS1.3 Finished 太短");
+                    uint8_t th[32]; sha256_t tmp = t_hs; sha256_final(&tmp, th);
+                    uint8_t fk[32], expect[32];
+                    hkdf_expand_label(t_13_s_hs, "finished", NULL, 0, fk, 32);
+                    hmac_sha256(fk, 32, th, 32, expect);
+                    uint8_t diff = 0; for (int i=0;i<32;i++) diff |= (uint8_t)(mb[i]^expect[i]);
+                    if (diff) return tls_fail("TLS1.3 服务器 Finished 校验失败");
+                    sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
+                    uint8_t th2[32]; tmp = t_hs; sha256_final(&tmp, th2);
+                    uint8_t zeros[32]; memset(zeros, 0, 32);
+                    uint8_t empty_h[32]; sha256_buf("", 0, empty_h);
+                    uint8_t derived[32];
+                    hkdf_expand_label(t_13_hs, "derived", empty_h, 32, derived, 32);
+                    hkdf_extract(derived, zeros, 32, t_13_master);
+                    tls13_derive(t_13_master, "c ap traffic", th2, t_13_c_ap);
+                    tls13_derive(t_13_master, "s ap traffic", th2, t_13_s_ap);
+                    uint8_t cfk[32], cver[32];
+                    hkdf_expand_label(t_13_c_hs, "finished", NULL, 0, cfk, 32);
+                    hmac_sha256(cfk, 32, th2, 32, cver);
+                    if (send_handshake(20, cver, 32) != 0) return tls_fail("发 TLS1.3 Finished 失败");
+                    tls13_traffic_keys(t_13_c_ap, t_ckey, t_civ);
+                    tls13_traffic_keys(t_13_s_ap, t_skey, t_siv);
+                    t_seq_out = 0; t_seq_in = 0;
+                    t_ready = 1; dbg("[tls13] 握手完成 (AES-128-GCM / X25519)\n");
+                    return 0;
+                }
+            } else if (mt == 12) {               /* ServerKeyExchange (TLS1.2) */
+                if (t_tls13) { sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml)); }
+                else {
+                    if (ml < 4 + 32) return tls_fail("密钥交换消息太短");
+                    int ct = mb[0]; int curve = get16(mb + 1); int klen = mb[3];
+                    if (ct != 3 || curve != 0x001D || klen != 32) return tls_fail("服务器没用 x25519");
+                    memcpy(server_pub, mb + 4, 32); have_pub = 1;
+                    if (s_dbg) { dbg("[tls] SKE pub="); dbg_hex(server_pub, 32); }
+                    sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
+                }
+            } else if (mt == 14 && !t_tls13) {    /* ServerHelloDone */
                 sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
                 if (!have_pub) return tls_fail("没拿到服务器公钥");
-
-                /* 客户端密钥交换 */
                 uint8_t priv[32], pub[32], pre[32];
                 tls_random(priv, 32);
                 x25519_scalarmult(pub, priv, (const uint8_t[]){
-                    9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-                    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0});
+                    9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0});
                 x25519_scalarmult(pre, priv, server_pub);
-
-                uint8_t cke[33];
-                cke[0] = 32;
-                memcpy(cke + 1, pub, 32);
+                uint8_t cke[33]; cke[0] = 32; memcpy(cke + 1, pub, 32);
                 if (send_handshake(16, cke, 33) != 0) return tls_fail("发 CKE 失败");
-
-                /* 主密钥 + 密钥块 */
                 uint8_t seed[64];
                 if (t_ems) {
-                    /* RFC 7627: 用握手消息 (含 ClientKeyExchange) 的哈希当种子 */
-                    sha256_t tmp = t_hs;
-                    sha256_final(&tmp, seed);
+                    sha256_t tmp = t_hs; sha256_final(&tmp, seed);
                     tls_prf(pre, 32, "extended master secret", seed, 32, t_master, 48);
                 } else {
-                    memcpy(seed, t_client_random, 32);
-                    memcpy(seed + 32, t_server_random, 32);
+                    memcpy(seed, t_client_random, 32); memcpy(seed + 32, t_server_random, 32);
                     tls_prf(pre, 32, "master secret", seed, 64, t_master, 48);
                 }
-                memcpy(seed, t_server_random, 32);
-                memcpy(seed + 32, t_client_random, 32);
-                uint8_t kb[40];
-                tls_prf(t_master, 48, "key expansion", seed, 64, kb, 40);
-                memcpy(t_ckey, kb, 16);
-                memcpy(t_skey, kb + 16, 16);
-                memcpy(t_civ, kb + 32, 4);
-                memcpy(t_siv, kb + 36, 4);
-
-                /* CCS */
-                uint8_t ccs = 1;
-                if (send_record(20, &ccs, 1) != 0) return tls_fail("发 CCS 失败");
-                t_enc_out = 1;
-                t_seq_out = 0;
-
-                /* Finished */
+                memcpy(seed, t_server_random, 32); memcpy(seed + 32, t_client_random, 32);
+                uint8_t kb[40]; tls_prf(t_master, 48, "key expansion", seed, 64, kb, 40);
+                memcpy(t_ckey, kb, 16); memcpy(t_skey, kb + 16, 16);
+                memcpy(t_civ, kb + 32, 4); memcpy(t_siv, kb + 36, 4);
+                uint8_t ccs = 1; if (send_record(20, &ccs, 1) != 0) return tls_fail("发 CCS 失败");
+                t_enc_out = 1; t_seq_out = 0;
                 uint8_t th[32], verify[12], fin[12];
-                sha256_t tmp = t_hs;
-                sha256_final(&tmp, th);
+                sha256_t tmp = t_hs; sha256_final(&tmp, th);
                 tls_prf(t_master, 48, "client finished", th, 32, verify, 12);
                 memcpy(fin, verify, 12);
                 if (send_handshake(20, fin, 12) != 0) return tls_fail("发 Finished 失败");
-                sent_key = 1;
-                dbg("[tls] 已发 CKE/CCS/Finished\n");
-            } else if (mt == 20 && sent_key) {   /* server Finished */
-                uint8_t th[32], verify[12];
-                sha256_t tmp = t_hs;
-                sha256_final(&tmp, th);
+                sent_key = 1; dbg("[tls] 已发 CKE/CCS/Finished\n");
+            } else if (mt == 20 && !t_tls13 && sent_key) {
+                uint8_t th[32], verify[12]; sha256_t tmp = t_hs; sha256_final(&tmp, th);
                 tls_prf(t_master, 48, "server finished", th, 32, verify, 12);
                 if (ml < 12) return tls_fail("Finished 太短");
-                uint8_t diff = 0;
-                for (int i = 0; i < 12; i++) diff |= (uint8_t)(mb[i] ^ verify[i]);
-                if (diff) {
-                    dbg("[tls] 服务器 Finished 校验失败\n");
-                    dbg_hex(mb, 12);
-                    dbg_hex(verify, 12);
-                    return tls_fail("Finished 不对");
-                }
-                (void)got_ccs; (void)cipher_gcm;
-                t_ready = 1;
-                dbg("[tls] 握手完成\n");
-                return 0;
-            } else if (mt == 4) {                /* NewSessionTicket */
+                uint8_t diff = 0; for (int i=0;i<12;i++) diff |= (uint8_t)(mb[i]^verify[i]);
+                if (diff) { dbg("[tls] 服务器 Finished 校验失败\n"); return tls_fail("Finished 不对"); }
+                (void)got_ccs; (void)cipher_gcm; t_ready = 1; dbg("[tls] TLS1.2 握手完成\n"); return 0;
+            } else if (mt == 8 && t_tls13) {      /* EncryptedExtensions */
+                sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
+            } else if (mt == 4 && !t_tls13) {     /* NewSessionTicket */
                 sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
             }
-
             off += 4 + ml;
         }
         if (off > 0) {
@@ -948,6 +1055,7 @@ int WJZKernel_tls_open(const char *host) {
     }
 }
 
+int WJZKernel_tls_negotiated_version(void) { return t_tls13 ? 0x0304 : 0x0303; }
 int WJZKernel_tls_ready(void) { return t_ready; }
 
 int WJZKernel_tls_write(const void *data, int len) {
@@ -996,6 +1104,7 @@ int WJZKernel_tls_read(void *buf, int max) {
 
 void WJZKernel_tls_close(void) {
     t_ready = 0;
+    t_tls13 = 0;
     t_enc_out = t_enc_in = 0;
     t_app_len = t_app_off = 0;
 }

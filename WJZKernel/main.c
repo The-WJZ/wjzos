@@ -1494,6 +1494,8 @@ uint64_t syscall_handler(uint64_t *regs) {
         break;
     }
 
+    case WJZKERNEL_SYS_TLS_VERSION: { extern int WJZKernel_tls_negotiated_version(void); regs[14] = (uint64_t)WJZKernel_tls_negotiated_version(); break; }
+
     case WJZKERNEL_SYS_MON_INFO: {   /* 48: (ubuf, cap) 只读任务/内存快照 */
         if (c < sizeof(wjz_mon_header_t) || !WJZKernel_user_range_ok(a, c)) {
             regs[14] = (uint64_t)WJZKERNEL_ERR_INVAL; break;
