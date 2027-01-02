@@ -176,6 +176,8 @@ qemu-system-x86_64 -M q35,usb=on -m 512 \
 
 ## 📁 项目结构
 
+> 2027-01-02 整理的目录职责索引与当前发布/工作区说明见 [docs/PROJECT-STRUCTURE.md](docs/PROJECT-STRUCTURE.md)。下方保留原始全量目录说明。
+
 ```
 wjzos/
 ├── WJZKernel/               # 自研微内核 (替代 Linux)
