@@ -59,7 +59,11 @@ enum {
     WJZ_GUI_OP_DIM        = 5,  /* x,y,w,h; a=num, b=den */
     WJZ_GUI_OP_RRECT_GRAD = 6,  /* x,y,w,h; a=radius, b=ctop, c=cbottom */
     WJZ_GUI_OP_RRECT_FILL = 7,  /* x,y,w,h; a=radius, b=rgb */
-    WJZ_GUI_OP_RRECT_BLEND= 8   /* x,y,w,h; a=radius, b=rgb, c=alpha */
+    WJZ_GUI_OP_RRECT_BLEND= 8,  /* x,y,w,h; a=radius, b=rgb, c=alpha */
+    /* x,y,w,h 为目标矩形；a=src_w, b=src_h, c=flags（bit0=1 最近邻，bit0=0 双线性）。
+     * payload 紧跟 40 字节 wjz_gui_cmd_t 头之后，是 src_w*src_h 个 RGB565
+     * 小端像素（每像素 2 字节）。 */
+    WJZ_GUI_OP_IMG       = 9
 };
 
 typedef struct {

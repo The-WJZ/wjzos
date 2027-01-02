@@ -1592,6 +1592,8 @@ static void show_error(const char *msg) {
     g_dirty = 1;
 }
 
+#include "browser_gfx.c"
+
 static void load_url(const char *url) {
     char full[MAX_URL];
     snprintf(full, sizeof(full), "%s", url);
@@ -1635,15 +1637,44 @@ static void load_url(const char *url) {
     g_url_len = (int)strlen(g_url);
     g_clear_on_type = 1;
     g_extcss[0] = 0; g_nlinkcss = 0; g_extscript = 0;
-    int dom_len = run_inline_scripts(g_raw, out_len);
-    load_external_css();
-    html_to_text(g_dom, dom_len);
-    append_js_outputs();
-    reflow(W - 64);
-    fetch_img_dims();
+    g_gfx_on = 0;
+    /* 图形化模式判定：内联 <style> 总量 ≥ 4KB 的“重样式”页面走图形化引擎；否则保持文本管线 */
+    int gfx_cand = gfx_css_hint_bytes(g_raw, out_len) >= 4096;
+    int dom_len = 0;
+    if (gfx_cand) {
+        dom_len = out_len;
+        if (dom_len > (int)sizeof(g_dom) - 1) dom_len = (int)sizeof(g_dom) - 1;
+        memcpy(g_dom, g_raw, (unsigned long)dom_len);
+        g_dom[dom_len] = 0;
+        g_dom_len = dom_len;
+    } else {
+        dom_len = run_inline_scripts(g_raw, out_len);
+        load_external_css();
+        html_to_text(g_dom, dom_len);
+        append_js_outputs();
+        reflow(W - 64);
+        fetch_img_dims();
+    }
+    if (gfx_cand) {
+        if (!gfx_try_build()) {
+            /* 规则不足等：回退文本排版管线（g_raw 未被图形化路径改写） */
+            dom_len = run_inline_scripts(g_raw, out_len);
+            load_external_css();
+            html_to_text(g_dom, dom_len);
+            append_js_outputs();
+            reflow(W - 64);
+            fetch_img_dims();
+        }
+    }
     fill_status_label();
     if (g_status == 204 && out_len <= 0)
         snprintf(g_status_msg, sizeof(g_status_msg), "%s · 服务器未返回正文（204）", g_status_label);
+    else if (g_gfx_on)
+        snprintf(g_status_msg, sizeof(g_status_msg), "%s · 图形化 %d字节 规则%d 节点%d 图%d(%d,%dx%d,%04x) 链%d",
+                 g_status_label, out_len, g_ngrule, g_gn_nodes, g_ngimg,
+                 g_ngimg > 0 ? (int)g_gimgok[0] : -1,
+                 g_ngimg > 0 ? (int)g_gimgw[0] : 0, g_ngimg > 0 ? (int)g_gimgh[0] : 0,
+                 g_ngimg > 0 ? (unsigned)g_gimgpx[0][ (g_gimgw[0]*g_gimgh[0])/2 ] : 0u, g_nglink);
     else
         snprintf(g_status_msg, sizeof(g_status_msg), "%s · 已加载 %d 字节 · %d 行 · 链接 %d 个 · 脚本 %d 个",
                  g_status_label, out_len, g_nlines, g_nlinks, g_nscript + g_extscript);
@@ -1756,6 +1787,11 @@ static void draw_page(void) {
     /* 状态横幅：区分 2xx/3xx/4xx/5xx 与网络错误 */
     if (g_status_label[0]) {
         wjz_ui_text(32, BANNER_Y, g_status_label, 1, status_color(), 0xFFFFFFu);
+    }
+
+    if (g_gfx_on) {
+        gfx_paint();
+        return;
     }
 
     if (g_nlines == 0) {
@@ -1984,6 +2020,18 @@ static void handle_mouse(int x, int y, int buttons, int prev, int wheel) {
                 return;
             }
             g_editing = 0;
+            return;
+        }
+        if (g_gfx_on) {
+            g_editing = 0;
+            const char *gh = gfx_click_at(x, y);
+            if (gh && gh[0]) {
+                char target[MAX_URL];
+                url_join(g_cur_url, gh, target, sizeof(target));
+                navigate(target, 1);
+                return;
+            }
+            g_dirty = 1;
             return;
         }
         int lid = -1;

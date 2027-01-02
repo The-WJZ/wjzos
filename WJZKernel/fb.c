@@ -79,6 +79,17 @@ static uint32_t pack_rgb(const WJZKernel_FB *fb, uint32_t rgb) {
            pack_channel(b, fb->blue_size, fb->blue_pos);
 }
 
+/* RGB565 小端像素解包：5/6/5 位通道扩到 8 位，返回 0x00RRGGBB */
+static uint32_t fb565_unpack(uint32_t v) {
+    uint32_t r = (v >> 11) & 31u;
+    uint32_t g = (v >> 5)  & 63u;
+    uint32_t b =  v        & 31u;
+    r = (r << 3) | (r >> 2);
+    g = (g << 2) | (g >> 4);
+    b = (b << 3) | (b >> 2);
+    return (r << 16) | (g << 8) | b;
+}
+
 /* 把 framebuffer 里的字段还原成 8 位通道 (pack_channel 的逆运算) */
 static uint32_t unpack_channel(uint32_t v, uint8_t size, uint8_t pos) {
     uint32_t mask;
@@ -441,6 +452,94 @@ void WJZKernel_fb_blit_1bpp(uint32_t x, uint32_t y, const uint8_t *glyph,
                 ((volatile uint32_t *)(void *)row)[px] = pixel;
             } else {
                 volatile uint8_t *p = row + (uint64_t)px * 3;
+                p[0] = (uint8_t)(pixel & 0xFF);
+                p[1] = (uint8_t)((pixel >> 8) & 0xFF);
+                p[2] = (uint8_t)((pixel >> 16) & 0xFF);
+            }
+        }
+    }
+}
+
+/* 把 sw x sh 的 RGB565 小端位图缩放铺到目标矩形 (dx,dy,dw,dh)。
+ * 单线程内核上下文，全程整数定点，不用浮点；源索引严格 clamp，绝不越界读 src。 */
+void WJZKernel_fb_blit_565(int dx, int dy, int dw, int dh, const uint8_t *src,
+                           int sw, int sh, int smooth) {
+    WJZKernel_FB *fb = g_fb_ptr;
+    int x0, y0, x1, y1;
+
+    if (!fb || !fb->valid || !src) return;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+
+    /* 目标矩形裁剪到屏内 [0,width)x[0,height)；源映射仍按原始 dw/dh 对齐 */
+    x0 = dx; y0 = dy; x1 = dx + dw; y1 = dy + dh;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)fb->width)  x1 = (int)fb->width;
+    if (y1 > (int)fb->height) y1 = (int)fb->height;
+    if (x1 <= x0 || y1 <= y0) return;
+    fb_mark_dirty((uint32_t)x0, (uint32_t)y0,
+                  (uint32_t)(x1 - x0), (uint32_t)(y1 - y0));
+
+    for (int iy = y0; iy < y1; iy++) {
+        volatile uint8_t *row = (volatile uint8_t *)(uintptr_t)fb->addr +
+                                (uint64_t)iy * fb->pitch;
+        for (int ix = x0; ix < x1; ix++) {
+            uint32_t rgb;
+
+            if (smooth == 0) {
+                /* 最近邻：中心对齐取整，索引 clamp 到源图范围内 */
+                int sx = (int)(((long)(2 * (ix - dx) + 1) * sw) / (2L * dw));
+                int sy = (int)(((long)(2 * (iy - dy) + 1) * sh) / (2L * dh));
+                if (sx < 0) sx = 0; else if (sx > sw - 1) sx = sw - 1;
+                if (sy < 0) sy = 0; else if (sy > sh - 1) sy = sh - 1;
+                uint32_t idx = (uint32_t)sy * (uint32_t)sw + (uint32_t)sx;
+                uint32_t v = (uint32_t)src[idx * 2u] |
+                             ((uint32_t)src[idx * 2u + 1u] << 8);
+                rgb = fb565_unpack(v);
+            } else {
+                /* 双线性：8 位小数定点，中心对齐 */
+                int fx = (int)(((long)(2 * (ix - dx) + 1) * sw * 256L) / (2L * dw)) - 128;
+                int fy = (int)(((long)(2 * (iy - dy) + 1) * sh * 256L) / (2L * dh)) - 128;
+                int fxmax = (sw - 1) * 256, fymax = (sh - 1) * 256;
+                if (fx < 0) fx = 0; else if (fx > fxmax) fx = fxmax;
+                if (fy < 0) fy = 0; else if (fy > fymax) fy = fymax;
+                uint32_t xa = (uint32_t)(fx >> 8), xb = xa + 1;
+                uint32_t ya = (uint32_t)(fy >> 8), yb = ya + 1;
+                if (xb > (uint32_t)(sw - 1)) xb = (uint32_t)(sw - 1);
+                if (yb > (uint32_t)(sh - 1)) yb = (uint32_t)(sh - 1);
+                uint32_t wx = (uint32_t)(fx & 255), wy = (uint32_t)(fy & 255);
+
+                /* 四个样本（左上/右上/左下/右下）的 8 位通道 */
+                uint32_t ra[4], ga[4], ba[4];
+                for (int k = 0; k < 4; k++) {
+                    uint32_t sx = (k & 1) ? xb : xa;
+                    uint32_t sy = (k & 2) ? yb : ya;
+                    uint32_t idx = sy * (uint32_t)sw + sx;
+                    uint32_t v = (uint32_t)src[idx * 2u] |
+                                 ((uint32_t)src[idx * 2u + 1u] << 8);
+                    uint32_t s = fb565_unpack(v);
+                    ra[k] = (s >> 16) & 0xFF;
+                    ga[k] = (s >> 8)  & 0xFF;
+                    ba[k] =  s        & 0xFF;
+                }
+                /* 先 x 方向两行插值，再 y 方向；两级各右移 8 位 */
+                uint32_t r0 = ra[0] * (256u - wx) + ra[1] * wx;
+                uint32_t r1 = ra[2] * (256u - wx) + ra[3] * wx;
+                uint32_t g0 = ga[0] * (256u - wx) + ga[1] * wx;
+                uint32_t g1 = ga[2] * (256u - wx) + ga[3] * wx;
+                uint32_t b0 = ba[0] * (256u - wx) + ba[1] * wx;
+                uint32_t b1 = ba[2] * (256u - wx) + ba[3] * wx;
+                uint32_t r = (r0 * (256u - wy) + r1 * wy) >> 16;
+                uint32_t g = (g0 * (256u - wy) + g1 * wy) >> 16;
+                uint32_t b = (b0 * (256u - wy) + b1 * wy) >> 16;
+                rgb = (r << 16) | (g << 8) | b;
+            }
+
+            uint32_t pixel = pack_rgb(fb, rgb);
+            if (fb->bpp == 32) {
+                ((volatile uint32_t *)(void *)row)[ix] = pixel;
+            } else {                                   /* 24bpp */
+                volatile uint8_t *p = row + (uint64_t)ix * 3;
                 p[0] = (uint8_t)(pixel & 0xFF);
                 p[1] = (uint8_t)((pixel >> 8) & 0xFF);
                 p[2] = (uint8_t)((pixel >> 16) & 0xFF);

@@ -184,6 +184,16 @@ void wjz_ui_rrect_blend(int x, int y, int w, int h, int r, unsigned rgb, int alp
     c->a = (uint32_t)r; c->b = rgb; c->c = (uint32_t)alpha;
 }
 
+void wjz_ui_img(int x, int y, int w, int h, int sw, int sh, const void *px565, int flags) {
+    if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || !px565) return;
+    uint32_t n = (uint32_t)sw * (uint32_t)sh * 2u;
+    wjz_gui_cmd_t *c = dl_begin(WJZ_GUI_OP_IMG, n);
+    if (!c) return;
+    c->x = x; c->y = y; c->w = w; c->h = h;
+    c->a = (uint32_t)sw; c->b = (uint32_t)sh; c->c = (uint32_t)flags;
+    u_memcpy((uint8_t *)c + sizeof(wjz_gui_cmd_t), px565, n);
+}
+
 /* 内核 Rust FFI 里用到的空操作 / 桌面辅助 */
 void wjz_ui_cursor(int mode, int x, int y) { (void)mode; (void)x; (void)y; }
 void wjz_ui_enter(void) { }

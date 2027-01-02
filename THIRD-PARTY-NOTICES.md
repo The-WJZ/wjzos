@@ -194,6 +194,7 @@ WJZOS 本体（内核、引导、终端、自研用户态应用）采用 **MIT**
 - [x] **图标素材**：`icos/` 99 个 `.ico` 已核对未进入发行物（0 个 .ico 于 initrd/iso/esp/ui-build，源码无引用），仅开发期素材（§7）。
 - [x] **打包核对**：2026-12-30 已核对最终构建 ISO 与 initrd：`iso-tree/licenses/` 17 个文件、`initrd-root/licenses/`（initrd.cpio）17 个文件；`/bin/quickjs` 1,239,480 B、`/etc/hello.js` 397 B、`/etc/nodeshim.js` 约 650 B、`/bin/7zz` 4,070,224 B、`/python/python` 12,142,688 B 均在包内；`licenses/README.md` 列出的 16 份许可文本全部随包，无 §8 开发期工具混入。
 - [x] **内置根 CA 信任锚**：`WJZKernel/tls_roots.h` 内嵌 6 个公开根证书 DER（DigiCert Global Root G2、GTS Root R1、ISRG Root X1/X2、SSL.com TLS ECC/RSA Root CA 2022），取自本机 `ca-bundle.crt`，仅作为信任锚数据，不包含第三方 TLS 库代码；`tls_x509.c` 的 SHA-256/384、大数、ECDSA/RSA 与 ASN.1 解析均为自研实现，未链接 OpenSSL。
+- [x] **图形化渲染引擎与图像解码（自研，无第三方代码）**：`build-test/user/browser_gfx.c`（CSS 解析/布局/绘制）、`build-test/user/img_decode.c`（PNG/BMP/JPEG baseline 解码）、`WJZKernel/fb.c` 的 `WJZKernel_fb_blit_565` 均为本项目自研实现，未链接 libjpeg/libpng/stb 等第三方库；内嵌的放大镜/麦克风/相机/微软四色方块图标为代码内几何绘制，不含外部素材。
 - [x] **源码对应**：官网 `site/index.html` 的 `#licenses` 区块与 `site-public/dist/index.html`（由 `site-public/build-public.py` 生成）已列出 GRUB、CPython、libchewing、7-Zip、Unifont、QuickJS 源码地址及 WJZOS 自身仓库 `https://github.com/The-WJZ/wjzos`。
 
 ## 10. 随包必须附带的许可文件清单（建议放 ISO `/licenses/` 或 initrd `/licenses/`）

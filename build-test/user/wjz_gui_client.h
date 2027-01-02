@@ -20,6 +20,8 @@ void wjz_ui_dim(int x, int y, int w, int h, int num, int den);
 void wjz_ui_rrect_grad(int x, int y, int w, int h, int r, unsigned ct, unsigned cb);
 void wjz_ui_rrect_fill(int x, int y, int w, int h, int r, unsigned rgb);
 void wjz_ui_rrect_blend(int x, int y, int w, int h, int r, unsigned rgb, int alpha);
+/* px565: sw*sh 个 RGB565 小端像素；flags bit0=1 最近邻，bit0=0 双线性 */
+void wjz_ui_img(int x, int y, int w, int h, int sw, int sh, const void *px565, int flags);
 
 /* 事件与系统辅助（C 应用直接用这几个） */
 int  wjz_user_wait_event(wjz_gui_event_t *ev);

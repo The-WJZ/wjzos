@@ -1,7 +1,7 @@
 # WJZOS 0.1.22 发布说明
 
 - **版本**：0.1.22（`WJZKernel/WJZKernel.h`：`WJZ_VERSION "0.1.22"`）
-- **计划发布日期**：2027-01-01（Asia/Shanghai）；**资产刷新**：2027-01-02（浏览器 v6）
+- **计划发布日期**：2027-01-01（Asia/Shanghai）；**资产刷新**：2027-01-02（浏览器 v6 → v7 图形化渲染引擎 + JPEG 解码）
 - **打包脚本**：`tools/make_release.py`；源码备份脚本：`tools/backup_source.py`
 
 > ISO 字节数与 SHA-256 已按最终候选 ISO 填入；`tools/make_release.py` 打包时会复算并写入发布包副本与 `SHA256SUMS.txt`。
@@ -19,6 +19,12 @@
   - CSS 增强：选择器优先级按 `#id` > `.class`/后代 > `tag` 三档分层应用（同元素 `#id` 规则不再被后面的 `.class` 覆盖）；`border` 颜色支持任意 hex / `rgb()` / 命名颜色（此前仅 red/blue）；`border-radius` 不再被误当边框绘制；`background: linear-gradient(...)` 取第一个颜色作纯色兜底；伪类选择器（`:hover`/`:focus` 等）按前缀基础选择器近似。
   - JS/DOM 增强：`className` / `setAttribute('class', …)` 真正回写 DOM class 属性（后续 CSS 立即生效）；`querySelector` 支持 `#id` / `.class` / `tag` / `tag.class`，`querySelectorAll` / `getElementsByClassName` 返回匹配元素数组；新增 `innerText`、`getAttribute('class')`。
   - 边界（如实）：浏览器仍是同步单线程（页面加载/渲染期间界面不响应点击，加载完成后才重绘）；HTTP/2 未实现多流并发与服务器推送，HPACK 动态表按序处理；DOM 元素索引只收录带 `id` 的元素（无 id 元素不能通过 `querySelectorAll` 返回）；无完整盒模型 / 浮动 / flex / grid 布局与事件冒泡；内核内部跟随的 3xx 最终地址不回填地址栏（地址栏显示用户请求/点击的 URL）；JS 对同一元素多次 `style` 回写只应用第一次；`document.createElement` 产生的节点不进入 DOM 树。
+- **内置浏览器 v7（图形化渲染引擎 + JPEG/PNG/BMP 真实解码）**：
+  - 新增 `build-test/user/browser_gfx.c` 图形化布局/绘制引擎：内联 `<style>` 或外链 CSS ≥4096 字节且 ≥25 条规则时启用（小 CSS 页保持文本管线以兼容既有 COLOR_PROBES 回归）；DOM 树 1400 节点、三档特指度 CSS（#id > .class/后代 > tag）、@media 1024×768、var() 展开；块/行内/flex 行/absolute/fixed 布局、min-height/max-height 夹紧、z-index 层叠（含继承）、圆角矩形、rgba 半透明混色、线性渐变、边框环、input 占位、图标（放大镜/麦克风/相机/微软四色方块）、真实位图显示。
+  - `build-test/user/img_decode.c` JPEG baseline 解码修复：DHT 建表按表内位置排序并映射真实符号（修复乱序 AC 表导致色度 DC Huffman 失步）、EXTEND 负数公式 `-(1<<n)+1`、AC 反量化按 zigzag 序下标、ZRL 推进 16、YCbCr→RGB 系数、PNG 输出放大/缩小像素区间映射；主机自测 `test_decode.exe` ALL PASS，tmb.jpg(1366×768 4:2:0) 0.131–0.142s、wall.jpg(1920×1200 4:4:4) 0.410–0.425s（≤0.5s，DCT 域缩放至 188 宽）。
+  - 内核新增 `OP_IMG`(WJZ_GUI_OP_IMG=9) 合成显示原语 `WJZKernel_fb_blit_565`（`WJZKernel/fb.c`，修复非零偏移采样绝对坐标 bug 改为相对坐标）。
+  - 实测（单 QEMU，最终 ISO）：`browser https://cn.bing.com/` 主文档 222,501 B、外链 CSS 14,708 B、资源 1,194 B、壁纸 JPEG 185,571 B 共 4 笔经真实 HTTP/2（`h2=1`，无回退/失败）取回；像素断言：绿色横幅 757、白搜索框 34,808、天空 102,499、暗山 58,712、雪 45,452、导航白字 705、四色 logo 各 121 像素；点击“图片”→302→200 新页面 262,142 B 经 HTTP/2、地址栏差 175，后退 226,205 B 图形化恢复地址栏差 0、前进恢复第二页差 0（`worklines/final/verify/only_https-v9.out` → `RESULT PASS`）；本地 `/gfx` 确定性测页像素探针覆盖渐变/搜索框/红色 PNG 解码显示/两张半透明圆角卡片/黄描边/蓝链接/四色 logo（`browser22-final.out` → `RESULT PASS`）。
+  - 边界（如实）：图形化引擎为子集实现，未达 iPad Safari 级还原；未实现圆角裁剪、overflow 裁剪、滚动、box-shadow、粗体字重、grid、float、伪类与 SVG 路径解析；必应首页仍有零星斜线状黑点残影与搜索框右侧“?”残影，首屏之下的热点卡片/底栏未呈现；progressive JPEG(SOF2)、WebP/AVIF/GIF/TIFF、12bit/算术编码不支持；同步单线程加载，节点上限 1400。
 - **QuickJS 单线程 JS 引擎（不是 Node.js）**：新增终端 `quickjs [脚本.js | -e 表达式]`，initrd `/bin/quickjs`（1,239,480 B，static-pie），附示例 `/etc/hello.js` 与 `/etc/nodeshim.js`，上机实测旧脚本、`-e` 与 Node 风格兼容层均通过；兼容层提供 console.error/warn、process.argv/env/exit/cwd/platform、CommonJS module.exports 及 require('fs') 的 readFileSync/writeFileSync/existsSync/readdirSync、require('os') 的 platform/cwd（仍明确不是 Node.js，无 npm/多线程）；应用商店同步上架 `quickjs`（可 `store install quickjs`）。内核 linux_abi readv/writev 补齐普通文件支持（musl stdio `fread` 依赖）。
 - **应用商店扩容**：可下载安装的独立 ring-3 应用共 10 项（`build-test/reg_server.py` 的 `STORE_APPS`）：
   - files（文件）、notes（备忘录）、calc（计算器）、browser（浏览器 v5）
@@ -50,6 +56,8 @@
 | 终端可点击交互：`help` 命令名点击填入并执行；`ls` 目录项（含 `..`）点击 `cd`（含空格路径自动加引号）并清屏刷新；普通文件不触发；与桌面/键盘不冲突 | 通过（A/B/C/D 空格/F + 输入修复） | `worklines/regression/REPORT-main-0.1.22.md` 第八章；`worklines/click/REPORT.md` §8/§9 |
 | 内置浏览器 v6 必应端到端：首页 226,177 B 经真实 HTTP/2（h2=1）取回并完整渲染（绿色 TLS1.3 横幅 / 蓝色链接 / 底部 `已加载 226177 字节 · 63 行`）；点击链接→302→200 新页面经 HTTP/2 渲染、地址栏同步；后退 / 前进再次经 HTTP/2 并恢复地址栏（像素签名一致） | `ONLY_HTTPS` 全项通过 | `worklines/final/verify/bing-assert4.out`、`bing-final-01-home.png`、`bing-final-02-clicked.png`、`bing-final-03-back.png`、`bing-final-04-forward.png`、串口 `browser3.log` |
 | 内置浏览器 v6 CSS/JS 增强：选择器优先级（#id > .class > tag）、hex 边框色、渐变取首色兜底、radius 不误画边框、伪类前缀、className 回写、querySelector/querySelectorAll 索引 | 全部通过（像素探针 + JS 日志，见 `b3-v6.png`） | `worklines/final/verify/browser21.out`（`css_v6`）、`b3-v6.png` |
+| 内置浏览器 v7 图形化必应端到端（ONLY_HTTPS）：壁纸 JPEG(185,571 B)/外链 CSS/主文档 4 笔真实 HTTP/2（h2=1 无回退），壁纸/白圆角搜索框/白字导航/四色 logo 像素断言通过；点击“图片”→302→200→HTTP/2 渲染、后退/前进图形化恢复 | `RESULT PASS`（`only_https-v9.out`） | `worklines/final/verify/only_https-v9.out`、`bing-final-01-home.png`、`bing-final-02-clicked.png`、`bing-final-03-back.png`、`bing-final-04-forward.png`、`gfx-bing9-final.png` |
+| 内置浏览器 v7 本地 `/gfx` 图形化测页（渐变/白圆角搜索框/红色 64×32 PNG 解码为 120×60 显示/半透明圆角卡片/#ffd54f 描边/#4fc3f7 链接/四色 logo） + 全量回归 `RESULT PASS` | 通过（像素探针） | `worklines/final/verify/browser22-final.out`、`b3-gfx.png`、`gfx-gfx8-final.png`；主机解码 `verify/imgdecode_test/td.out`（ALL PASS） |
 | 内置浏览器 v5：外链脚本/外部样式表、复杂 CSS 页面与外网 HTTPS 正例均通过（`browser17.out` RESULT PASS；`b3-extscript.png` 可见外链 JS 日志与样式生效，`b3-complex.png` 可见后代选择器/盒模型/rgb 背景） | `RESULT PASS` | `worklines/final/verify/browser17.out`、`b3-extscript.png`、`b3-complex.png` |
 | 内置浏览器 v4：404/500 红横幅、302→200 绿横幅、204 专属提示、`/page`、CSS 样式页、内联脚本/DOM/图片、公网 `example.com` HTTP 200 与 HTTPS 200（横幅 `HTTPS: TLS1.2 证书链已校验`）、本地自签 HTTPS 负例阻断并显示 `证书校验失败: …`；QuickJS 旧测试与 Node 兼容层通过 | `RESULT PASS`，逐张截图核对通过 | `worklines/final/verify/browser9.out`、`b3-example_https.png`、`b3-badhttps.png`、`b3-script.png`；主机单测 `worklines/final/verify/certs/x509test.exe`（example.com 链 verify=0；错误主机名 `证书主机名不匹配`；域名匹配的自签证书 `证书链签发者不受信任`） |
 | CPython `os.mkdir` 与中文目录点击端到端：`os.mkdir('pyabc')`→`PYABC`、点击 ASCII 目录进入 `/pyabc`、中文 `测试目录` 点击 `cd "测试目录"`、空白不误触 | 通过 | `worklines/mkdirfix/REPORT.md`、`worklines/final/verify/browser7d.out` |
@@ -63,14 +71,15 @@
 - **Node.js**：本版不交付 Node.js；用户已确认改用 **QuickJS 单线程脚本引擎**作为脚本运行时交付（**不是 Node.js**，仅支持 ES2023 语言核心、无 Node 标准库与 npm），已上机实测通过并上架应用商店。
 - **Firefox / Gecko**：当前 0.1.22 基线不可行（动态 ELF 装载、BSD socket 网络层、真实线程、图形 / 内存预算四道硬缺口），用户已确认改为打磨自有内置浏览器 v4 路线；见 `worklines/firefox/REPORT-continue.md`。
 - **观察项**：全量回归中监视器应用曾出现 1 次用户态异常帧（RIP=0），本轮重试与最终回归未复现；静态审查 syscall 48/monitor 无越界，风险评级中低。见 `worklines/monitorfix/REPORT.md`。
+- **内置浏览器 v7 限制**：图形化引擎仅在内联 <style>/外链 CSS 足够大时启用，是 CSS/布局子集（无圆角裁剪/overflow/滚动/box-shadow/粗体/grid/float/伪类/SVG 路径）；必应首页仍有零星点阵/“?”残影，首屏下热点卡片与底栏未绘制；JPEG 仅 baseline（SOF0/1，8bit），不支持 SOF2/12bit/算术编码、WebP/AVIF/GIF/TIFF；单线程同步加载。
 - **内置浏览器 v6 限制**：JS 仍是最小 DOM 桥（内联与外链脚本、document.write、getElementById/querySelector(#id/.class/tag)、querySelectorAll/getElementsByClassName（仅索引带 id 的元素）、textContent/innerText/innerHTML、className、console.log/error/warn、style/属性/事件回调与 DOMContentLoaded/load 触发），不是完整 DOM 运行时，无完整事件冒泡、布局引擎、canvas 或 `document.createElement` 入树；外部样式表最多 6 个且各截断 2048 字节；CSS 仍为子集（无浮动/flex/grid 完整布局，`>`/`+`/`~` 与属性/伪类选择器按近似语义处理，优先级只分 id/class/tag 三档）；**传输层 TLS 1.3 与 TLS 1.2 并存（ClientHello supported_versions/key_share X25519+P-256、HKDF、AES-128-GCM、EncryptedExtensions/Certificate/CertificateVerify/Finished，RSA-PSS-SHA256 / ECDSA P-256/P-384 验签，内置根 CA/主机名/SAN/有效期/CA 约束校验；失败阻断并显示证书错误）；HTTP/2 客户端（ALPN h2、Connection Preface/SETTINGS ACK、HEADERS/CONTINUATION/DATA、HPACK 静态表 62 项+增量动态表+Huffman 头值解码、流/连接 WINDOW_UPDATE、PING/RST_STREAM/GOAWAY，失败新连接回退 HTTP/1.1；未支持多流并发与服务器推送，主文档缓冲 256 KB 超限截断）；不支持 CRL/OCSP/CT、Ed25519、SHA-1**。浏览器为同步单线程加载，页面未加载完成前界面不响应点击；内核内部跟随 3xx 的最终 URL 不回填地址栏（地址栏显示请求/点击的 URL，横幅注明 302 已跟随）；同一元素多次 JS `style` 回写只应用第一次。图片仅支持 BMP 24/32 与 PNG 8-bit RGB/RGBA（zlib stored 块）。
 
 ## 四、ISO 校验和
 
 - ISO 文件：`wjzos-0.1.22.iso`
-- 字节数：`137437184`（约 131.1 MB）
-- SHA-256：`5e3141a7167b3d3a1bc78b344b77aadea0fbcb367711bfb5e0fe06cecbc836ea`
-- 资产更新时间：2027-01-02（v0.1.22 标签资产刷新，含浏览器 v6：TLS1.3 + 真实 HTTP/2 + HPACK 完整化 + CSS/JS 增强）
+- 字节数：`137443328`（约 131.1 MB）
+- SHA-256：`85102bdb068ce3cb9eb192dd575d46cef9b460cdcbf17b595c23505d8d631283`
+- 资产更新时间：2027-01-02（v0.1.22 标签资产刷新，含浏览器 v7：图形化渲染引擎 + JPEG/PNG/BMP 真实解码 + TLS1.3 + 真实 HTTP/2 + HPACK 完整化）
 - 引导：BIOS + EFI 双 El Torito（`-b /boot/grub/i386-pc/eltorito.img`、`-e /efi.img` 校验通过）
 - 校验方式：在发布包目录执行 `sha256sum -c SHA256SUMS.txt`（Windows 可用 `certutil -hashfile wjzos-0.1.22.iso SHA256` 人工核对）。
 

@@ -29,6 +29,8 @@ extern int  wjz_ui_poll(int timeout_ms, int *type, unsigned *key, int *ch,
                         int *x, int *y, int *buttons, int *wheel);
 extern void wjz_ui_enter(void);
 extern void wjz_ui_leave(void);
+extern void WJZKernel_fb_blit_565(int dx, int dy, int dw, int dh, const uint8_t *src,
+                                 int sw, int sh, int smooth);
 
 typedef struct {
     int used;
@@ -549,6 +551,17 @@ static void gui_draw_text(const wjz_gui_cmd_t *cmd, const uint8_t *payload, int 
     }
 }
 
+/* OP_IMG: 把 payload 里的 RGB565 小端位图缩放绘制到目标矩形 */
+static void gui_draw_img(const wjz_gui_cmd_t *cmd, const uint8_t *payload) {
+    int sw = (int)cmd->a, sh = (int)cmd->b;
+    if (sw <= 0 || sh <= 0) return;
+    /* payload 需要的字节数；超出本条指令剩余空间直接返回，防越界 */
+    uint32_t need = (uint32_t)sw * (uint32_t)sh * 2u;
+    if (need > cmd->size - sizeof(wjz_gui_cmd_t)) return;
+    WJZKernel_fb_blit_565(cmd->x, cmd->y, cmd->w, cmd->h, payload, sw, sh,
+                          (cmd->c & 1) ? 0 : 1);
+}
+
 void wjz_gui_render(int sid) {
     if (sid < 0 || sid >= WJZ_GUI_MAX_CLIENTS) return;
     gui_client_t *c = &g_clients[sid];
@@ -586,6 +599,9 @@ void wjz_gui_render(int sid) {
             break;
         case WJZ_GUI_OP_RRECT_BLEND:
             gui_rrect_blend(cmd.x, cmd.y, cmd.w, cmd.h, (int)cmd.a, cmd.b, (int)cmd.c);
+            break;
+        case WJZ_GUI_OP_IMG:
+            gui_draw_img(&cmd, base + off + sizeof(cmd));
             break;
         default:
             break;

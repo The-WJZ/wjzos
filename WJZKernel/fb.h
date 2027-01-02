@@ -44,6 +44,11 @@ void WJZKernel_fb_blit_1bpp(uint32_t x, uint32_t y, const uint8_t *glyph,
                             uint32_t gw, uint32_t gh,
                             uint32_t fg, uint32_t bg);
 
+/* 把 sw x sh 的 RGB565 小端位图缩放铺到目标矩形 (dx,dy,dw,dh)。
+ * smooth==0 最近邻；smooth!=0 双线性。索引全程 clamp，不会越界读 src。 */
+void WJZKernel_fb_blit_565(int dx, int dy, int dw, int dh, const uint8_t *src,
+                           int sw, int sh, int smooth);
+
 /* 整屏上移 pixels 行, 底部用黑色填充 */
 void WJZKernel_fb_scroll_up(uint32_t pixels);
 

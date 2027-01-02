@@ -55,8 +55,9 @@ fi
 
 if [ -f user/browser_app.c ]; then
   echo "===== 编译 browser 用户态应用 ====="
+  $CCX $CFLAGS -c user/img_decode.c -o ui-build/img_decode.o
   $CCX $CFLAGS -c user/browser_app.c -o ui-build/browser_app.o
-  link_c_app 5 wjz_c_main browser "ui-build/browser_app.o"
+  link_c_app 5 wjz_c_main browser "ui-build/browser_app.o ui-build/img_decode.o"
 fi
 if [ -f user/keyboard_app.c ]; then
   echo "===== 编译 keyboard 用户态应用 ====="
