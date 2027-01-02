@@ -869,3 +869,36 @@ int WJZKernel_x509_cv_verify(const uint8_t *certmsg, int cml, int scheme,
     xerr(err, errcap, "不支持的 CertificateVerify 签名算法");
     return -1;
 }
+
+/* P-256 ECDH: peer64 = X||Y (各 32 字节大端)，输出 32 字节共享秘密 x 坐标。
+ * 复用 X.509 验签里的 P-256 域运算，供 TLS1.2 在服务器选择 secp256r1 时使用。 */
+int WJZKernel_p256_ecdh(const uint8_t *priv, const uint8_t *peer64, uint8_t *out32) {
+    Curve c; if (curve_init(&c, 0) != 0) return -1;
+    Big d, X, Y; bfrom_bytes(&d, priv, 32);
+    bfrom_bytes(&X, peer64, 32); bfrom_bytes(&Y, peer64 + 32, 32);
+    if (!d.n || bcm(&d, &c.n) >= 0) return -1;
+    if (bcm(&X, &c.p) >= 0 || bcm(&Y, &c.p) >= 0) return -1;
+    Big y2, x2, x3, ax, rhs, tmp, a;
+    fp_sqr(&c, &Y, &y2); fp_sqr(&c, &X, &x2); fp_mul(&c, &x2, &X, &x3);
+    curve_a(&c, &a); fp_mul(&c, &a, &X, &ax); fp_add(&c, &ax, &c.b, &tmp); fp_add(&c, &x3, &tmp, &rhs);
+    if (bcm(&y2, &rhs) != 0) return -1;
+    JP R; ec_mul_affine(&c, &d, &X, &Y, &R);
+    if (R.inf) return -1;
+    Big rx; ec_to_affine_x(&c, &R, &rx);
+    bto_bytes(&rx, out32, 32);
+    return 0;
+}
+
+/* 由 32 字节私钥生成 P-256 未压缩点（不含 0x04 前缀，X||Y 各 32 字节）。 */
+int WJZKernel_p256_pubkey(const uint8_t *priv, uint8_t *pub64) {
+    Curve c; if (curve_init(&c, 0) != 0) return -1;
+    Big d; bfrom_bytes(&d, priv, 32);
+    if (!d.n || bcm(&d, &c.n) >= 0) return -1;
+    JP R; ec_mul_affine(&c, &d, &c.gx, &c.gy, &R);
+    if (R.inf) return -1;
+    Big zi, zi2, zi3, rx, ry;
+    fp_inv(&c, &R.Z, &zi); fp_sqr(&c, &zi, &zi2); fp_mul(&c, &zi2, &zi, &zi3);
+    fp_mul(&c, &R.X, &zi2, &rx); fp_mul(&c, &R.Y, &zi3, &ry);
+    bto_bytes(&rx, pub64, 32); bto_bytes(&ry, pub64 + 32, 32);
+    return 0;
+}

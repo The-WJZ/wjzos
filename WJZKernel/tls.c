@@ -582,7 +582,7 @@ static int tcp_read_full(uint8_t *p, int n, int timeout_ms) {
     while (off < n) {
         int r = WJZKernel_net_tcp_recv(p + off, n - off, timeout_ms);
         if (r > 0) { off += r; continue; }
-        return -1;
+        return (r == 0) ? -2 : -1;  /* -2 超时, -1 对端关闭/重置 */
     }
     return 0;
 }
@@ -635,12 +635,14 @@ static int send_record(int type, const uint8_t *data, int len) {
 
 static int read_record(int *type, uint8_t *out, int max) {
     uint8_t hdr[5];
-    if (tcp_read_full(hdr, 5, 8000) != 0) { t_rd_err = "读TLS记录头超时"; return -1; }
+    int rr = tcp_read_full(hdr, 5, 15000);
+    if (rr != 0) { t_rd_err = (rr == -2) ? "读TLS记录头超时" : "服务器关闭或重置了TLS连接(读头)"; return -1; }
     int t = hdr[0];
     int len = get16(hdr + 3);
     if (len <= 0 || len > REC_MAX) { t_rd_err = "TLS记录长度非法"; return -1; }
     uint8_t buf[REC_MAX];
-    if (tcp_read_full(buf, len, 8000) != 0) { t_rd_err = "读TLS记录体超时"; return -1; }
+    rr = tcp_read_full(buf, len, 15000);
+    if (rr != 0) { t_rd_err = (rr == -2) ? "读TLS记录体超时" : "服务器关闭或重置了TLS连接(读体)"; return -1; }
 
     if (t_tls13) {
         if (t_enc_in && t == 23) {
@@ -727,8 +729,9 @@ static int build_client_hello(uint8_t *body, int max) {
     put16(p, hl + 3); p += 2; *p++ = 0; put16(p, hl); p += 2;
     memcpy(p, HOST, (size_t)hl); p += hl;
 
-    /* supported_groups: x25519 */
-    put16(p, 0x000A); p += 2; put16(p, 4); p += 2; put16(p, 2); p += 2; put16(p, 0x001D); p += 2;
+    /* supported_groups: x25519 + secp256r1 */
+    put16(p, 0x000A); p += 2; put16(p, 6); p += 2; put16(p, 4); p += 2;
+    put16(p, 0x001D); p += 2; put16(p, 0x0017); p += 2;
 
     /* ec_point_formats */
     put16(p, 0x000B); p += 2; put16(p, 2); p += 2; *p++ = 1; *p++ = 0;
@@ -811,6 +814,7 @@ static void tls13_traffic_keys(const uint8_t secret[32], uint8_t key[16], uint8_
 
 extern int WJZKernel_x509_verify(const uint8_t *mb, int ml, const char *host, char *err, int errcap);
 static char t_last_err[192];
+static int  t_last_ver = 0x0303;
 const char *WJZKernel_tls_last_error(void) { return t_last_err; }
 static int tls_fail(const char *why) {
     { int i=0; if (why) while (why[i] && i<191) { t_last_err[i]=why[i]; i++; } t_last_err[i]=0; }
@@ -846,7 +850,8 @@ int WJZKernel_tls_open(const char *host) {
 
     int sent_key = 0;
     int got_ccs = 0;
-    uint8_t server_pub[32];
+    uint8_t server_pub[64];
+    int server_curve = 0;
     int have_pub = 0;
     int cipher_gcm = 0;
 
@@ -1004,29 +1009,50 @@ int WJZKernel_tls_open(const char *host) {
                     tls13_traffic_keys(t_13_c_ap, t_ckey, t_civ);
                     tls13_traffic_keys(t_13_s_ap, t_skey, t_siv);
                     t_seq_out = 0; t_seq_in = 0;
-                    t_ready = 1; dbg("[tls13] 握手完成 (AES-128-GCM / X25519)\n");
+                    t_ready = 1; t_last_ver = 0x0304; dbg("[tls13] 握手完成 (AES-128-GCM / X25519)\n");
                     return 0;
                 }
             } else if (mt == 12) {               /* ServerKeyExchange (TLS1.2) */
                 if (t_tls13) { sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml)); }
                 else {
-                    if (ml < 4 + 32) return tls_fail("密钥交换消息太短");
+                    if (ml < 4) return tls_fail("密钥交换消息太短");
                     int ct = mb[0]; int curve = get16(mb + 1); int klen = mb[3];
-                    if (ct != 3 || curve != 0x001D || klen != 32) return tls_fail("服务器没用 x25519");
-                    memcpy(server_pub, mb + 4, 32); have_pub = 1;
-                    if (s_dbg) { dbg("[tls] SKE pub="); dbg_hex(server_pub, 32); }
+                    if (ct != 3) return tls_fail("服务器密钥交换类型不是 named_curve");
+                    if (curve == 0x001D) {
+                        if (klen != 32 || ml < 4 + 32) return tls_fail("x25519 公钥长度不对");
+                        memcpy(server_pub, mb + 4, 32); server_curve = curve; have_pub = 1;
+                        if (s_dbg) { dbg("[tls] SKE x25519 pub="); dbg_hex(server_pub, 32); }
+                    } else if (curve == 0x0017) {
+                        if (klen != 65 || ml < 4 + 65 || mb[4] != 0x04) return tls_fail("secp256r1 公钥长度不对");
+                        memcpy(server_pub, mb + 5, 64); server_curve = curve; have_pub = 1;
+                        dbg("[tls] SKE secp256r1 pub 已接收\n");
+                    } else return tls_fail("服务器选了不支持的椭圆曲线");
                     sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
                 }
             } else if (mt == 14 && !t_tls13) {    /* ServerHelloDone */
                 sha256_update(&t_hs, t_hsbuf + off, (size_t)(4 + ml));
                 if (!have_pub) return tls_fail("没拿到服务器公钥");
-                uint8_t priv[32], pub[32], pre[32];
-                tls_random(priv, 32);
-                x25519_scalarmult(pub, priv, (const uint8_t[]){
-                    9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0});
-                x25519_scalarmult(pre, priv, server_pub);
-                uint8_t cke[33]; cke[0] = 32; memcpy(cke + 1, pub, 32);
-                if (send_handshake(16, cke, 33) != 0) return tls_fail("发 CKE 失败");
+                uint8_t priv[32], pub[65], pre[32];
+                uint8_t cke[70]; int cke_len = 0;
+                if (server_curve == 0x0017) {
+                    extern int WJZKernel_p256_pubkey(const uint8_t *priv, uint8_t *pub64);
+                    extern int WJZKernel_p256_ecdh(const uint8_t *priv, const uint8_t *peer64, uint8_t *out32);
+                    int kg = -1;
+                    for (int tries = 0; tries < 8 && kg != 0; tries++) {
+                        tls_random(priv, 32);
+                        kg = WJZKernel_p256_pubkey(priv, pub + 1);
+                    }
+                    if (kg != 0) return tls_fail("生成 P-256 客户端密钥失败");
+                    pub[0] = 0x04;
+                    if (WJZKernel_p256_ecdh(priv, server_pub, pre) != 0) return tls_fail("P-256 ECDH 计算失败");
+                    cke[0] = 65; memcpy(cke + 1, pub, 65); cke_len = 66;
+                } else {
+                    x25519_scalarmult(pub, priv, (const uint8_t[]){
+                        9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0});
+                    x25519_scalarmult(pre, priv, server_pub);
+                    cke[0] = 32; memcpy(cke + 1, pub, 32); cke_len = 33;
+                }
+                if (send_handshake(16, cke, cke_len) != 0) return tls_fail("发 CKE 失败");
                 uint8_t seed[64];
                 if (t_ems) {
                     sha256_t tmp = t_hs; sha256_final(&tmp, seed);
@@ -1053,7 +1079,7 @@ int WJZKernel_tls_open(const char *host) {
                 if (ml < 12) return tls_fail("Finished 太短");
                 uint8_t diff = 0; for (int i=0;i<12;i++) diff |= (uint8_t)(mb[i]^verify[i]);
                 if (diff) { dbg("[tls] 服务器 Finished 校验失败\n"); return tls_fail("Finished 不对"); }
-                (void)got_ccs; (void)cipher_gcm; t_ready = 1; dbg("[tls] TLS1.2 握手完成\n"); return 0;
+                (void)got_ccs; (void)cipher_gcm; t_ready = 1; t_last_ver = 0x0303; dbg("[tls] TLS1.2 握手完成\n"); return 0;
             } else if (mt == 8 && t_tls13) {      /* EncryptedExtensions */
                 /* TLS1.3 的 ALPN 在加密的 EE 扩展里，不在明文 ServerHello */
                 if (ml >= 6) {
@@ -1085,7 +1111,7 @@ int WJZKernel_tls_open(const char *host) {
     }
 }
 
-int WJZKernel_tls_negotiated_version(void) { return t_tls13 ? 0x0304 : 0x0303; }
+int WJZKernel_tls_negotiated_version(void) { return t_ready ? (t_tls13 ? 0x0304 : 0x0303) : t_last_ver; }
 int WJZKernel_tls_alpn_h2(void) { return t_alpn_h2; }
 void WJZKernel_tls_set_offer_h2(int on) { t_offer_h2 = on ? 1 : 0; }
 int WJZKernel_tls_ready(void) { return t_ready; }

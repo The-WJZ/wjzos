@@ -46,7 +46,7 @@ extern int wjz_net_ready(void);
 #define LINE_H 24
 #define MAX_VISIBLE 26
 #define MAX_URL 192
-#define RAW_CAP 32768
+#define RAW_CAP 262144
 #define TXT_CAP 16384
 #define MAX_LINES 512
 #define MAX_LINKS 20
@@ -97,6 +97,7 @@ static int  g_redirect;               /* 链路里的 3xx 跳转码（0 = 无跳
 static char g_fail[96];               /* 内核带回的失败原因 */
 static char g_status_label[96];       /* 页面顶部横幅文字 */
 static int  g_is_tls;                 /* 本次 URL 是否 https:// */
+static int  g_page_tls_ver;           /* 主文档请求实际协商的 TLS 版本（不受后续子资源影响） */
 
 static char g_cur_url[MAX_URL];      /* 当前页面 URL */
 static char g_hist[HIST_CAP][MAX_URL];
@@ -168,8 +169,29 @@ static int is_block_tag(const char *tag, int n) {
     return 0;
 }
 
+static void add_utf8_cp(unsigned int cp) {
+    if (cp < 0x80) add_txt((char)cp);
+    else if (cp < 0x800) { add_txt((char)(0xC0 | (cp >> 6))); add_txt((char)(0x80 | (cp & 0x3F))); }
+    else if (cp < 0x10000) { add_txt((char)(0xE0 | (cp >> 12))); add_txt((char)(0x80 | ((cp >> 6) & 0x3F))); add_txt((char)(0x80 | (cp & 0x3F))); }
+    else { add_txt((char)(0xF0 | (cp >> 18))); add_txt((char)(0x80 | ((cp >> 12) & 0x3F))); add_txt((char)(0x80 | ((cp >> 6) & 0x3F))); add_txt((char)(0x80 | (cp & 0x3F))); }
+}
 static void decode_entity(const char *s, int len, int *used) {
     *used = 0;
+    if (len >= 3 && s[0] == '#') {
+        unsigned int cp = 0; int k = 1, any = 0, hex = 0;
+        if (k < len && (s[k] == 'x' || s[k] == 'X')) { hex = 1; k++; }
+        for (; k < len && k < 12; k++) {
+            char c = s[k];
+            if (c == ';') break;
+            int v = -1;
+            if (c >= '0' && c <= '9') v = c - '0';
+            else if (hex && c >= 'a' && c <= 'f') v = c - 'a' + 10;
+            else if (hex && c >= 'A' && c <= 'F') v = c - 'A' + 10;
+            if (v < 0) { any = 0; break; }
+            cp = cp * (hex ? 16u : 10u) + (unsigned int)v; any = 1;
+        }
+        if (any && k < len && s[k] == ';' && cp <= 0x10FFFF && cp != 0) { add_utf8_cp(cp); *used = k + 1; return; }
+    }
     if (len >= 4 && strncmp(s, "amp;", 4) == 0) { add_txt('&'); *used = 4; }
     else if (len >= 3 && strncmp(s, "lt;", 3) == 0) { add_txt('<'); *used = 3; }
     else if (len >= 3 && strncmp(s, "gt;", 3) == 0) { add_txt('>'); *used = 3; }
@@ -259,12 +281,13 @@ static void hidden_close(const char *tag, int tn) {
  * ??: color / font-weight / font-size(px) / text-align(center) / display:none
  * ???: tag?.class?tag.class?body?*??????/????? @??? */
 typedef struct { unsigned int color, bgcol, brdcol; unsigned char has_col, has_bg, has_brd, bold, big, center, code, hidden, pad, mt, italic, underline; } Sty;
-#define MAX_CSS 64
+#define MAX_CSS 128
 #define CSS_SEL_MAX 48
 static char g_css_sel[MAX_CSS][CSS_SEL_MAX];
 static Sty  g_css_sty[MAX_CSS];
+static unsigned char g_css_spec[MAX_CSS];   /* 简化优先级: 1=标签/通配, 2=类/后代, 3=#id */
 static int  g_ncss;
-static char g_extcss[4096];       /* <link rel=stylesheet> 下载汇总 */
+static char g_extcss[16384];       /* <link rel=stylesheet> 下载汇总（最多 6 张，支持较大样式表） */
 static int  g_nlinkcss, g_extscript;
 
 static Sty g_stk[16];
@@ -359,6 +382,17 @@ static void apply_decl(const char *d, int len, Sty *st) {
         } else if ((kn == 10 && ci_equal_n(d + ks, "background", 10)) ||
                    (kn == 16 && ci_equal_n(d + ks, "background-color", 16))) {
             unsigned int c = parse_color(d + vs);
+            /* 渐变/图片底: 不支持渐变绘制, 取第一个颜色做纯色兜底(如 linear-gradient(90deg,#fff,#eef)) */
+            if (!c) {
+                for (int t = 0; t < vn && !c; t++) {
+                    char ch = vbuf[t];
+                    if (ch == '#' || (ch == 'r' && t + 4 <= vn && vbuf[t+1] == 'g' && vbuf[t+2] == 'b' && vbuf[t+3] == '(')) {
+                        char probe[48]; int pl2 = vn - t; if (pl2 > 47) pl2 = 47;
+                        memcpy(probe, vbuf + t, (unsigned long)pl2); probe[pl2] = 0;
+                        c = parse_color(probe);
+                    }
+                }
+            }
             if (c) { st->bgcol = c; st->has_bg = 1; }
         } else if (kn == 7 && ci_equal_n(d + ks, "display", 7)) {
             if (strstr(vbuf, "none")) st->hidden = 1;
@@ -378,10 +412,29 @@ static void apply_decl(const char *d, int len, Sty *st) {
             while (*q >= '0' && *q <= '9') px = px * 10 + (*q++ - '0');
             if (px > 0) st->pad = (unsigned char)(px >= 24 ? 24 : (px >= 8 ? 8 : 4));
             if (kn == 6 && ci_equal_n(d + ks, "margin", 6) && strstr(vbuf, "top")) st->mt = 1;
-        } else if (kn >= 6 && ci_equal_n(d + ks, "border", 6)) {
+        } else if (kn >= 6 && ci_equal_n(d + ks, "border", 6) && !(kn == 13 && ci_equal_n(d + ks, "border-radius", 13))) {
             int px = 0; const char *q = vbuf;
             while (*q >= '0' && *q <= '9') px = px * 10 + (*q++ - '0');
-            if (px > 0) { st->has_brd = 1; st->brdcol = 0x64748Bu; if (strstr(vbuf, "red")) st->brdcol = 0xDC2626u; if (strstr(vbuf, "blue")) st->brdcol = 0x2563EBu; }
+            if (px > 0) {
+                st->has_brd = 1; st->brdcol = 0x64748Bu;
+                /* 边框颜色: 从 border: 1px solid #7c3aed / rgb(...) / red 里取真实颜色(逐 token 试 parse_color) */
+                for (int t = 0; t < vn; ) {
+                    while (t < vn && vbuf[t] == ' ') t++;
+                    int ts = t;
+                    if (t + 4 <= vn && vbuf[t] == 'r' && vbuf[t+1] == 'g' && vbuf[t+2] == 'b' && vbuf[t+3] == '(') {
+                        t += 4; while (t < vn && vbuf[t] != ')') t++;
+                        if (t < vn) t++;
+                    } else {
+                        while (t < vn && vbuf[t] != ' ') t++;
+                    }
+                    int tl = t - ts;
+                    if (tl > 0 && tl < 32) {
+                        char tok[36]; memcpy(tok, vbuf + ts, (unsigned long)tl); tok[tl] = 0;
+                        unsigned int cc = parse_color(tok);
+                        if (cc) { st->brdcol = cc; break; }
+                    }
+                }
+            }
         }
     }
 }
@@ -407,15 +460,30 @@ static void parse_css(const char *s, int n) {
             while (x < y && (s[x] == ' ' || s[x] == '\t' || s[x] == '\n' || s[x] == '\r')) x++;
             while (y > x && (s[y - 1] == ' ' || s[y - 1] == '\t' || s[y - 1] == '\n' || s[y - 1] == '\r')) y--;
             int sl = y - x;
+            /* 简化伪类/属性选择器：a:hover / .btn:focus / input[type=...] 取前缀基础选择器，避免整条规则丢弃 */
+            for (int k = 0; k < sl; k++) {
+                char c = s[x + k];
+                if (c == ':' || c == '[') { sl = k; break; }
+            }
+            while (sl > 0 && (s[x + sl - 1] == ' ' || s[x + sl - 1] == '\t')) sl--;
             if (sl > 0 && sl < CSS_SEL_MAX && g_ncss < MAX_CSS) {
                 int ok = 1;
                 for (int k = 0; k < sl; k++) {
                     char c = s[x + k];
-                    if (c == '+' || c == '~' || c == '[' || c == ':' || c == '@') ok = 0;
+                    if (c == '+' || c == '~' || c == '@') ok = 0;
                 }
                 if (ok) {
-                    for (int k = 0; k < sl; k++) { char c = s[x + k]; if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a'); g_css_sel[g_ncss][k] = c; }
+                    for (int k = 0; k < sl; k++) { char c = s[x + k]; if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 32); g_css_sel[g_ncss][k] = c; }
                     g_css_sel[g_ncss][sl] = 0;
+                    {
+                        int has_id = 0, has_cls = 0;
+                        for (int k = 0; k < sl; k++) {
+                            char c = g_css_sel[g_ncss][k];
+                            if (c == '#') has_id = 1;
+                            else if (c == '.' || c == ' ' || c == '>') has_cls = 1;
+                        }
+                        g_css_spec[g_ncss] = (unsigned char)(has_id ? 3 : (has_cls ? 2 : 1));
+                    }
                     Sty st; memset(&st, 0, sizeof(st));
                     apply_decl(s + bs, be - bs, &st);
                     g_css_sty[g_ncss++] = st;
@@ -532,21 +600,24 @@ static void sty_compute(const char *tag, const char *attr_src, int attr_len, Sty
     char cls[64]; cls[0] = 0;
     char eid[48]; eid[0] = 0;
     if (attr_src) { extract_attr(attr_src, attr_len, "class", cls, sizeof(cls)); extract_attr(attr_src, attr_len, "id", eid, sizeof(eid)); }
-    for (int i = 0; i < g_ncss; i++) {
-        if (css_selector_match(g_css_sel[i], tag, cls, eid)) {
-            Sty r = g_css_sty[i];
-            if (r.has_col) { st.color = r.color; st.has_col = 1; }
-            if (r.bold) st.bold = 1;
-            if (r.big) st.big = 1;
-            if (r.center) st.center = 1;
-            if (r.code) st.code = 1;
-            if (r.has_bg) { st.bgcol = r.bgcol; st.has_bg = 1; }
-            if (r.hidden) st.hidden = 1;
-            if (r.pad) st.pad = r.pad;
-            if (r.mt) st.mt = 1;
-            if (r.has_brd) { st.has_brd = 1; st.brdcol = r.brdcol; }
-            if (r.italic) st.italic = 1;
-            if (r.underline) st.underline = 1;
+    for (int pass = 1; pass <= 3; pass++) {
+        for (int i = 0; i < g_ncss; i++) {
+            if (g_css_spec[i] != pass) continue;
+            if (css_selector_match(g_css_sel[i], tag, cls, eid)) {
+                Sty r = g_css_sty[i];
+                if (r.has_col) { st.color = r.color; st.has_col = 1; }
+                if (r.bold) st.bold = 1;
+                if (r.big) st.big = 1;
+                if (r.center) st.center = 1;
+                if (r.code) st.code = 1;
+                if (r.has_bg) { st.bgcol = r.bgcol; st.has_bg = 1; }
+                if (r.hidden) st.hidden = 1;
+                if (r.pad) st.pad = r.pad;
+                if (r.mt) st.mt = 1;
+                if (r.has_brd) { st.has_brd = 1; st.brdcol = r.brdcol; }
+                if (r.italic) st.italic = 1;
+                if (r.underline) st.underline = 1;
+            }
         }
     }
     char inline_st[200];
@@ -690,6 +761,28 @@ static void html_to_text(const char *h, int n) {
                 continue;
             }
 
+            if (strcmp(tag, "input") == 0 && !close) {
+                char ty[24], ph[96], ti[96], al[96];
+                ty[0] = ph[0] = ti[0] = al[0] = 0;
+                extract_attr(h + ts, tag_len, "type", ty, sizeof(ty));
+                if (!(ty[0] && (ci_equal_n(ty, "hidden", 6) || ci_equal_n(ty, "checkbox", 8) || ci_equal_n(ty, "radio", 5)))) {
+                    extract_attr(h + ts, tag_len, "placeholder", ph, sizeof(ph));
+                    extract_attr(h + ts, tag_len, "title", ti, sizeof(ti));
+                    extract_attr(h + ts, tag_len, "aria-label", al, sizeof(al));
+                    if (ci_equal_n(ty, "submit", 6)) {
+                        if (g_txt_len > 0 && g_txt[g_txt_len - 1] != '\n') add_txt('\n');
+                        add_str("[ "); if (ti[0]) add_str(ti); else if (ph[0]) add_str(ph); else if (al[0]) add_str(al); else add_str("提交"); add_str(" ]");
+                        add_txt('\n'); last_space = 1;
+                    } else if (ph[0] || ti[0] || al[0] || ci_equal_n(ty, "search", 6) || ci_equal_n(ty, "text", 4)) {
+                        if (g_txt_len > 0 && g_txt[g_txt_len - 1] != '\n') add_txt('\n');
+                        add_str("[ 搜索框: ");
+                        if (ph[0]) add_str(ph); else if (ti[0]) add_str(ti); else if (al[0]) add_str(al); else add_str("输入搜索词");
+                        add_str(" ]");
+                        add_txt('\n'); last_space = 1;
+                    }
+                }
+                continue;
+            }
             /* ????? src/alt??????????????? PNG ?????? */
             if (strcmp(tag, "img") == 0 && !close) {
                 char src[128], alt[48];
@@ -1053,7 +1146,7 @@ static void load_external_css(void) {
                 html_entity_decode(href, dec, sizeof(dec));
                 char u[300]; url_join(g_cur_url, dec, u, sizeof(u));
                 if (strstr(u, "http://") == u || strstr(u, "https://") == u) {
-                    static char cssbuf[2048]; int cn = 0;
+                    static char cssbuf[8192]; int cn = 0;
                     if (wjz_user_http_get(u, cssbuf, (int)sizeof(cssbuf) - 1, &cn, 3000) == 0 && cn > 0) {
                         int el = (int)strlen(g_extcss);
                         if (el + cn + 2 < (int)sizeof(g_extcss)) { memcpy(g_extcss + el, cssbuf, (unsigned long)cn); g_extcss[el + cn] = '\n'; g_extcss[el + cn + 1] = 0; g_nlinkcss++; }
@@ -1153,6 +1246,40 @@ static void js_parse_output(const char *out, char *wbuf, int wcap, int *wlen) {
     }
 }
 
+/* 扫描当前 DOM 生成 JS 侧元素索引(供 querySelector/querySelectorAll/getElementsByClassName 用):
+ *   ['id','tag','class'], ...
+ * 只收录带 id 属性的元素(没有 id 的元素在 C 侧无法定位回写, 是明确边界)。 */
+static void dom_registry(char *out, int cap) {
+    int o = 0, cnt = 0;
+    out[0] = 0;
+    int n = g_dom_len;
+    for (int i = 0; i + 2 < n && cnt < 24; i++) {
+        if (g_dom[i] != '<') continue;
+        int c2 = i + 1;
+        if (g_dom[c2] == '/' || g_dom[c2] == '!' || g_dom[c2] == '?') continue;
+        int ts = c2;
+        while (ts < n && ((g_dom[ts] >= 'a' && g_dom[ts] <= 'z') || (g_dom[ts] >= 'A' && g_dom[ts] <= 'Z') || (g_dom[ts] >= '0' && g_dom[ts] <= '9'))) ts++;
+        if (ts == c2) continue;
+        int gt = ts;
+        while (gt < n && g_dom[gt] != '>') gt++;
+        if (gt >= n) break;
+        char id[40], cls[64];
+        if (!extract_attr(g_dom + ts, gt - ts, "id", id, sizeof(id)) || !id[0]) { i = gt; continue; }
+        cls[0] = 0;
+        extract_attr(g_dom + ts, gt - ts, "class", cls, sizeof(cls));
+        char tag[12]; int tl = ts - c2; if (tl > 10) tl = 10;
+        for (int k = 0; k < tl; k++) { char c = g_dom[c2 + k]; if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 32); tag[k] = c; }
+        tag[tl] = 0;
+        for (int k = 0; id[k]; k++) if (id[k] == '\'' || id[k] == '"' || id[k] == '\\') id[k] = '_';
+        for (int k = 0; cls[k]; k++) if (cls[k] == '\'' || cls[k] == '"' || cls[k] == '\\') cls[k] = '_';
+        if (o + 96 < cap) {
+            o += snprintf(out + o, (unsigned long)(cap - o), "%s['%s','%s','%s']", cnt ? "," : "", id, tag, cls);
+            cnt++;
+        }
+        i = gt;
+    }
+}
+
 static void js_run_one(const char *src, int slen, char *wbuf, int wcap, int *wlen) {
     static const char pre[] =
         "function __2(c){var h=c.toString(16);return h.length<2?'0'+h:h;}"
@@ -1160,19 +1287,31 @@ static void js_run_one(const char *src, int slen, char *wbuf, int wcap, int *wle
         "if(c<128)o+=__2(c);else if(c<2048)o+=__2(192|(c>>6))+__2(128|(c&63));"
         "else o+=__2(224|(c>>12))+__2(128|((c>>6)&63))+__2(128|(c&63));}return o;}"
         "var __w='';var __els={};var __ev={};"
-        "function __el(id){if(!__els[id]){__els[id]={id:id||'',_t:'',_h:'',_s:'',style:{},"
+        "function __reg(id){for(var i=0;i<__REG.length;i++)if(__REG[i][0]===id)return __REG[i];return null;}"
+        "function __cl(s,c){if(!c)return false;var a=(' '+String(s)+' ').split(' ');for(var i=0;i<a.length;i++)if(a[i]===c)return true;return false;}"
+        "function __qsall(sel){sel=String(sel);var out=[];var i,r;if(sel.length>1&&sel.charAt(0)==='#'){out.push(__el(sel.substring(1)));return out;}"
+        "if(sel.length>1&&sel.charAt(0)==='.'){var cn=sel.substring(1);for(i=0;i<__REG.length;i++){r=__REG[i];if(r[0]&&__cl(r[2],cn))out.push(__el(r[0]));}return out;}"
+        "var p2=sel.indexOf('.');if(p2>0){var tn=sel.substring(0,p2).toLowerCase(),cn2=sel.substring(p2+1);for(i=0;i<__REG.length;i++){r=__REG[i];if(r[0]&&String(r[1]).toLowerCase()===tn&&__cl(r[2],cn2))out.push(__el(r[0]));}return out;}"
+        "var tl=sel.toLowerCase();for(i=0;i<__REG.length;i++){r=__REG[i];if(r[0]&&String(r[1]).toLowerCase()===tl)out.push(__el(r[0]));}return out;}"
+        "function __el(id){if(!__els[id]){var __r=__reg(id);var __e={id:id||'',tagName:__r?String(__r[1]).toUpperCase():'DIV',_t:'',_h:'',_s:'',_c:__r?__r[2]:'',style:{},"
         "set textContent(v){this._t=String(v);print('@@S:'+__h(this.id)+':'+__h('t')+':'+__h(this._t));},"
         "get textContent(){return this._t;},"
+        "set innerText(v){this._t=String(v);print('@@S:'+__h(this.id)+':'+__h('t')+':'+__h(this._t));},"
+        "get innerText(){return this._t;},"
         "set innerHTML(v){this._h=String(v);print('@@S:'+__h(this.id)+':'+__h('h')+':'+__h(this._h));},"
         "get innerHTML(){return this._h;},"
+        "set className(v){this._c=String(v);print('@@S:'+__h(this.id)+':'+__h('c')+':'+__h(this._c));},"
+        "get className(){return this._c;},"
         "setAttribute:function(n,v){n=String(n).toLowerCase();v=String(v);if(n==='style'){this._s=v;print('@@S:'+__h(this.id)+':'+__h('s')+':'+__h(v));}else if(n==='class'){this.className=v;}return v;},"
-        "getAttribute:function(n){n=String(n).toLowerCase();if(n==='id')return this.id;if(n==='style')return this._s;return null;},"
+        "getAttribute:function(n){n=String(n).toLowerCase();if(n==='id')return this.id;if(n==='style')return this._s;if(n==='class')return this._c;return null;},"
         "addEventListener:function(ev,fn){if(typeof fn==='function'){try{fn({type:ev,target:this});}catch(e){print('@@E:'+__h((e&&e.message)?e.message:e));}}},"
-        "removeEventListener:function(){},appendChild:function(c){return c;}};}return __els[id];}"
+        "removeEventListener:function(){},appendChild:function(c){return c;}};__els[id]=__e;}return __els[id];}"
         "var document={_title:'',title:'',write:function(){for(var i=0;i<arguments.length;i++)__w+=String(arguments[i]);},"
         "getElementById:function(id){return __el(id);},"
-        "querySelector:function(sel){sel=String(sel);var p=sel.indexOf('#');if(p>=0)return __el(sel.substring(p+1));return null;},"
-        "querySelectorAll:function(){return [];},createElement:function(t){return {tagName:String(t).toUpperCase(),style:{},setAttribute:function(){},addEventListener:function(){},appendChild:function(){}};},"
+        "querySelector:function(sel){var __a=__qsall(sel);return __a.length?__a[0]:null;},"
+        "querySelectorAll:function(sel){return __qsall(sel);},"
+        "getElementsByClassName:function(cn){return __qsall('.'+String(cn));},"
+        "createElement:function(t){return {tagName:String(t).toUpperCase(),style:{},setAttribute:function(){},addEventListener:function(){},appendChild:function(){}};},"
         "addEventListener:function(n,f){if(typeof f==='function')__ev[String(n)]=f;},removeEventListener:function(){}};"
         "function __fire(n){if(typeof __ev[n]==='function'){try{__ev[n]({type:n,target:document});}catch(e){print('@@E:'+__h((e&&e.message)?e.message:e));}}}"
         "var console={log:function(){var a=[];for(var i=0;i<arguments.length;i++)a.push(String(arguments[i]));print('@@L:'+__h(a.join(' ')));},"
@@ -1186,15 +1325,20 @@ static void js_run_one(const char *src, int slen, char *wbuf, int wcap, int *wle
         "for(var __id in __els){var __st=__els[__id].style;var __o='';for(var __k in __st){if(__st[__k]){if(__o)__o+=';';__o+=__camel(__k)+':'+__st[__k];}}if(__o)print('@@S:'+__h(__id)+':'+__h('s')+':'+__h(__o));}"
         "__fire('DOMContentLoaded');__fire('load');"
         "if(__w.length)print('@@W:'+__h(__w));";
-    static char script[12000];
-    int n = 0;
+    static char script[16000];
+    static char reg[1400];
+    dom_registry(reg, (int)sizeof(reg));
+    int n = snprintf(script, sizeof(script), "var __REG=[%s];", reg);
+    if (n < 0 || n >= (int)sizeof(script)) n = 0;
     int pl = (int)strlen(pre);
-    if (pl + slen + 320 >= (int)sizeof(script)) slen = (int)sizeof(script) - pl - 320;
+    int ml0 = (int)strlen(mid);
+    int room = (int)sizeof(script) - n - pl - ml0 - 8;
+    if (slen > room) slen = room;
     if (slen < 0) slen = 0;
-    memcpy(script, pre, (unsigned long)pl); n = pl;
+    memcpy(script + n, pre, (unsigned long)pl); n += pl;
     memcpy(script + n, src, (unsigned long)slen); n += slen;
     script[n++] = 10;
-    int ml = (int)strlen(mid);
+    int ml = ml0;
     memcpy(script + n, mid, (unsigned long)ml); n += ml; script[n] = 0;
     static char out[4096];
     int rc = wjz_user_js_eval(script, out, (int)sizeof(out));
@@ -1263,6 +1407,40 @@ static void dom_apply_set(const char *id, const char *prop, const char *val) {
         g_dom_len += al; g_dom[g_dom_len] = 0;
         return;
     }
+    if (prop[0] == 'c') {
+        /* 回写 class 属性(setAttribute('class',..)/className): 已有 class="..." 原地改值, 没有则插入 */
+        int found = -1, fend = -1;
+        for (int k = ts; k + 7 < oe; k++) {
+            if (ci_equal_n(g_dom + k, "class=", 6)) {
+                char q = g_dom[k + 6];
+                if (q == '"' || q == '\'') {
+                    int e2 = k + 7; while (e2 < oe && g_dom[e2] != q) e2++;
+                    if (e2 < oe) { found = k + 7; fend = e2; }
+                    break;
+                }
+            }
+        }
+        char esc[160]; dom_escape_text(val, esc, sizeof(esc));
+        int vl = (int)strlen(esc);
+        if (found >= 0) {
+            int old = fend - found;
+            int delta = vl - old;
+            if (delta > 0 && g_dom_len + delta >= (int)sizeof(g_dom) - 1) return;
+            if (delta > 0) { for (int q = g_dom_len; q >= fend; q--) g_dom[q + delta] = g_dom[q]; }
+            else if (delta < 0) { for (int q = fend; q <= g_dom_len; q++) g_dom[q + delta] = g_dom[q]; }
+            memcpy(g_dom + found, esc, (unsigned long)vl);
+            g_dom_len += delta;
+            g_dom[g_dom_len] = 0;
+        } else {
+            char add[200]; snprintf(add, sizeof(add), " class=\"%s\"", esc);
+            int al = (int)strlen(add);
+            if (g_dom_len + al >= (int)sizeof(g_dom) - 1) return;
+            for (int q = g_dom_len; q >= oe; q--) g_dom[q + al] = g_dom[q];
+            memcpy(g_dom + oe, add, (unsigned long)al);
+            g_dom_len += al; g_dom[g_dom_len] = 0;
+        }
+        return;
+    }
     char close[24]; snprintf(close, sizeof(close), "</%s>", tag);
     int ce = ci_find(g_dom, n, os, close);
     if (ce < 0) return;
@@ -1281,6 +1459,7 @@ static int run_inline_scripts(const char *h, int n) {
     g_dom_len = 0; g_jslog_len = 0; g_jslog[0] = 0; g_jserr[0] = 0;
     g_nscript = 0; g_njmut = 0;
     int i = 0, last = 0;
+    int ext_budget = 6;
     while (i + 8 < n) {
         if (h[i] == '<' && ci_equal_n(h + i + 1, "script", 6) &&
             (h[i + 7] == ' ' || h[i + 7] == '>' || h[i + 7] == '\t' || h[i + 7] == '\r' || h[i + 7] == '\n')) {
@@ -1302,9 +1481,10 @@ static int run_inline_scripts(const char *h, int n) {
             if (has_src) {
                 html_entity_decode(attr, dec, sizeof(dec));
                 char u[300]; url_join(g_cur_url, dec, u, sizeof(u));
-                if (strstr(u, "http://") == u || strstr(u, "https://") == u) {
+                if ((strstr(u, "http://") == u || strstr(u, "https://") == u) && ext_budget > 0) {
+                    ext_budget--;
                     int jn = 0;
-                    if (wjz_user_http_get(u, src, (int)sizeof(src) - 1, &jn, 3500) == 0 && jn > 0) {
+                    if (wjz_user_http_get(u, src, (int)sizeof(src) - 1, &jn, 2500) == 0 && jn > 0) {
                         sl = jn; if (sl > (int)sizeof(src) - 1) sl = (int)sizeof(src) - 1; src[sl] = 0; run_it = 1; g_extscript++;
                     } else {
                         const char *pre = "外链脚本加载失败: "; int o = 0;
@@ -1312,6 +1492,8 @@ static int run_inline_scripts(const char *h, int n) {
                         int q = 0; while (dec[q] && o < (int)sizeof(g_jserr) - 1) g_jserr[o++] = dec[q++];
                         g_jserr[o] = 0;
                     }
+                } else if (strstr(u, "http://") == u || strstr(u, "https://") == u) {
+                    /* 外链脚本预算（最多 6 个）用完：跳过，不算 URL 错误 */
                 } else {
                     snprintf(g_jserr, sizeof(g_jserr), "外链脚本不支持该 URL: %.120s", dec);
                 }
@@ -1391,7 +1573,7 @@ static void fill_status_label(void) {
     if (g_is_tls)
         snprintf(g_status_label + strlen(g_status_label),
                  sizeof(g_status_label) - strlen(g_status_label),
-                 wjz_user_tls_version() == 0x0304 ? "  ·  HTTPS: TLS1.3 证书链已校验" : "  ·  HTTPS: TLS1.2 证书链已校验");
+                 g_page_tls_ver == 0x0304 ? "  ·  HTTPS: TLS1.3 证书链已校验" : "  ·  HTTPS: TLS1.2 证书链已校验");
 }
 
 static unsigned status_color(void) {
@@ -1431,6 +1613,7 @@ static void load_url(const char *url) {
 
     int out_len = 0;
     int rc = wjz_user_http_get(full, g_raw, RAW_CAP - 1, &out_len, 6000);
+    g_page_tls_ver = wjz_user_tls_version();
     g_loading = 0;
     g_status = wjz_http_last_info(g_fail, sizeof(g_fail), &g_redirect);
 
@@ -1447,6 +1630,10 @@ static void load_url(const char *url) {
     g_raw[out_len] = 0;
     strncpy(g_cur_url, full, MAX_URL - 1);
     g_cur_url[MAX_URL - 1] = 0;
+    strncpy(g_url, full, MAX_URL - 1);
+    g_url[MAX_URL - 1] = 0;
+    g_url_len = (int)strlen(g_url);
+    g_clear_on_type = 1;
     g_extcss[0] = 0; g_nlinkcss = 0; g_extscript = 0;
     int dom_len = run_inline_scripts(g_raw, out_len);
     load_external_css();

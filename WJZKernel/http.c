@@ -12,11 +12,24 @@
 #include <string.h>
 
 #define RAW_MAX (512 * 1024)
+static const char H_UA[] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+static const char H_LANG[] = "zh-CN,zh;q=0.9,en;q=0.8";
+
+extern void serial_putc(char c);
+static void http_dbgip(const char *tag, uint32_t ip) {
+    char ips[32];
+    WJZKernel_net_ip_to_str(ip, ips, (int)sizeof(ips));
+    while (*tag) serial_putc(*tag++);
+    for (char *p = ips; *p; p++) serial_putc(*p);
+    serial_putc('\n');
+}
+static void http_dbgstr(const char *s) { while (*s) serial_putc(*s++); }
 
 static char g_raw[RAW_MAX];
 static int  g_last_status;
 static int  g_last_redirect;   /* 跟随跳转链路里最后一个 3xx 状态码; 0 = 无跳转 */
 static char g_last_err[96];
+static int  g_last_h2;         /* 最近一次顶层请求是否真正通过 HTTP/2 取回（HTTP/1.1 回退为 0） */
 
 int WJZKernel_http_last_status(void) {
     return g_last_status;
@@ -193,52 +206,337 @@ static int hpack_int(const uint8_t *b, int len, int *pos, int prefix, int *out) 
     while (*pos < len) { uint8_t c = b[(*pos)++]; v += (c & 0x7f) << m; m += 7; if (!(c & 0x80)) break; }
     *out = v; return 0;
 }
+static const uint32_t huff_code[257] = {
+    0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7,
+    0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec,
+    0xfffffed, 0xfffffee, 0xfffffef, 0xffffff0, 0xffffff1, 0xffffff2, 0x3ffffffe, 0xffffff3,
+    0xffffff4, 0xffffff5, 0xffffff6, 0xffffff7, 0xffffff8, 0xffffff9, 0xffffffa, 0xffffffb,
+    0x14, 0x3f8, 0x3f9, 0xffa, 0x1ff9, 0x15, 0xf8, 0x7fa,
+    0x3fa, 0x3fb, 0xf9, 0x7fb, 0xfa, 0x16, 0x17, 0x18,
+    0x0, 0x1, 0x2, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+    0x1e, 0x1f, 0x5c, 0xfb, 0x7ffc, 0x20, 0xffb, 0x3fc,
+    0x1ffa, 0x21, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62,
+    0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
+    0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72,
+    0xfc, 0x73, 0xfd, 0x1ffb, 0x7fff0, 0x1ffc, 0x3ffc, 0x22,
+    0x7ffd, 0x3, 0x23, 0x4, 0x24, 0x5, 0x25, 0x26,
+    0x27, 0x6, 0x74, 0x75, 0x28, 0x29, 0x2a, 0x7,
+    0x2b, 0x76, 0x2c, 0x8, 0x9, 0x2d, 0x77, 0x78,
+    0x79, 0x7a, 0x7b, 0x7ffe, 0x7fc, 0x3ffd, 0x1ffd, 0xffffffc,
+    0xfffe6, 0x3fffd2, 0xfffe7, 0xfffe8, 0x3fffd3, 0x3fffd4, 0x3fffd5, 0x7fffd9,
+    0x3fffd6, 0x7fffda, 0x7fffdb, 0x7fffdc, 0x7fffdd, 0x7fffde, 0xffffeb, 0x7fffdf,
+    0xffffec, 0xffffed, 0x3fffd7, 0x7fffe0, 0xffffee, 0x7fffe1, 0x7fffe2, 0x7fffe3,
+    0x7fffe4, 0x1fffdc, 0x3fffd8, 0x7fffe5, 0x3fffd9, 0x7fffe6, 0x7fffe7, 0xffffef,
+    0x3fffda, 0x1fffdd, 0xfffe9, 0x3fffdb, 0x3fffdc, 0x7fffe8, 0x7fffe9, 0x1fffde,
+    0x7fffea, 0x3fffdd, 0x3fffde, 0xfffff0, 0x1fffdf, 0x3fffdf, 0x7fffeb, 0x7fffec,
+    0x1fffe0, 0x1fffe1, 0x3fffe0, 0x1fffe2, 0x7fffed, 0x3fffe1, 0x7fffee, 0x7fffef,
+    0xfffea, 0x3fffe2, 0x3fffe3, 0x3fffe4, 0x7ffff0, 0x3fffe5, 0x3fffe6, 0x7ffff1,
+    0x3ffffe0, 0x3ffffe1, 0xfffeb, 0x7fff1, 0x3fffe7, 0x7ffff2, 0x3fffe8, 0x1ffffec,
+    0x3ffffe2, 0x3ffffe3, 0x3ffffe4, 0x7ffffde, 0x7ffffdf, 0x3ffffe5, 0xfffff1, 0x1ffffed,
+    0x7fff2, 0x1fffe3, 0x3ffffe6, 0x7ffffe0, 0x7ffffe1, 0x3ffffe7, 0x7ffffe2, 0xfffff2,
+    0x1fffe4, 0x1fffe5, 0x3ffffe8, 0x3ffffe9, 0xffffffd, 0x7ffffe3, 0x7ffffe4, 0x7ffffe5,
+    0xfffec, 0xfffff3, 0xfffed, 0x1fffe6, 0x3fffe9, 0x1fffe7, 0x1fffe8, 0x7ffff3,
+    0x3fffea, 0x3fffeb, 0x1ffffee, 0x1ffffef, 0xfffff4, 0xfffff5, 0x3ffffea, 0x7ffff4,
+    0x3ffffeb, 0x7ffffe6, 0x3ffffec, 0x3ffffed, 0x7ffffe7, 0x7ffffe8, 0x7ffffe9, 0x7ffffea,
+    0x7ffffeb, 0xffffffe, 0x7ffffec, 0x7ffffed, 0x7ffffee, 0x7ffffef, 0x7fffff0, 0x3ffffee,
+    0x3fffffff,
+};
+static const uint8_t huff_len[257] = {
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
+    6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+    30,
+};
+
+static int16_t huff_ch[600][2];
+static int16_t huff_sy[600];
+static int huff_ready = 0;
+static void huff_init(void) {
+    if (huff_ready) return;
+    for (int i = 0; i < 600; i++) { huff_ch[i][0] = -1; huff_ch[i][1] = -1; huff_sy[i] = -1; }
+    int nodes = 1;
+    for (int i = 0; i < 257; i++) {
+        int node = 0;
+        for (int b = (int)huff_len[i] - 1; b >= 0; b--) {
+            int bit = (huff_code[i] >> b) & 1;
+            if (huff_ch[node][bit] < 0) { huff_ch[node][bit] = (int16_t)nodes; nodes++; }
+            node = huff_ch[node][bit];
+        }
+        huff_sy[node] = (int16_t)i;
+    }
+    huff_ready = 1;
+}
+static int huff_decode(const uint8_t *src, int slen, char *out, int cap) {
+    huff_init();
+    int node = 0, op = 0;
+    for (int i = 0; i < slen; i++) {
+        for (int bit = 7; bit >= 0; bit--) {
+            int b = (src[i] >> bit) & 1;
+            int nx = huff_ch[node][b];
+            if (nx < 0) return -1;
+            node = nx;
+            int sym = huff_sy[node];
+            if (sym >= 0) {
+                if (sym == 256) return -1;
+                if (op < cap - 1) out[op++] = (char)sym;
+                node = 0;
+            }
+        }
+    }
+    out[op] = 0;
+    /* 结尾最多 7 位 1 的填充，未到达 EOS 叶即合法 */
+    return op;
+}
+static const char *h2_st_name[62] = {
+    "",
+    ":authority",
+    ":method",
+    ":method",
+    ":path",
+    ":path",
+    ":scheme",
+    ":scheme",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "accept-ranges",
+    "accept",
+    "access-control-allow-origin",
+    "age",
+    "allow",
+    "authorization",
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-location",
+    "content-range",
+    "content-type",
+    "cookie",
+    "date",
+    "etag",
+    "expect",
+    "expires",
+    "from",
+    "host",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "last-modified",
+    "link",
+    "location",
+    "max-forwards",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "range",
+    "referer",
+    "refresh",
+    "retry-after",
+    "server",
+    "set-cookie",
+    "strict-transport-security",
+    "transfer-encoding",
+    "user-agent",
+    "vary",
+    "via",
+    "www-authenticate",
+};
+static const char *h2_st_val[62] = {
+    "",
+    "",
+    "GET",
+    "POST",
+    "/",
+    "/index.html",
+    "http",
+    "https",
+    "200",
+    "204",
+    "206",
+    "304",
+    "400",
+    "404",
+    "500",
+    "",
+    "gzip, deflate",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+};
+
 static int hpack_str(const uint8_t *b, int len, int *pos, char *out, int cap) {
     if (*pos >= len) return -1;
     int huff = (b[*pos] & 0x80) != 0;
     int sl = 0;
     if (hpack_int(b, len, pos, 7, &sl) != 0 || sl < 0 || *pos + sl > len) return -1;
-    if (huff) { *pos += sl; if (out && cap > 0) out[0] = 0; return 1; }
+    if (out && cap > 0) out[0] = 0;
+    if (huff) {
+        int r = huff_decode(b + *pos, sl, out ? out : (char[1]){0}, out ? cap : 1);
+        *pos += sl;
+        return r < 0 ? -1 : 0;
+    }
     int cp = sl < cap - 1 ? sl : cap - 1;
     if (out && cap > 0) { memcpy(out, b + *pos, (size_t)cp); out[cp] = 0; }
     *pos += sl; return 0;
+}
+#define H2D_MAX 64
+static char h2d_name[H2D_MAX][64];
+static char h2d_val[H2D_MAX][256];
+static int  h2d_size[H2D_MAX];
+static int  h2d_n, h2d_total, h2d_cap;
+static void h2d_reset(void) { h2d_n = 0; h2d_total = 0; h2d_cap = 4096; }
+static void h2d_evict_to(int cap) {
+    while (h2d_n > 0 && h2d_total > cap) { h2d_n--; h2d_total -= h2d_size[h2d_n]; }
+}
+static void h2d_add(const char *name, const char *val) {
+    int nl = (int)strlen(name), vl = (int)strlen(val);
+    int sz = nl + vl + 32;
+    if (sz > h2d_cap) { h2d_n = 0; h2d_total = 0; return; }
+    while (h2d_n > 0 && h2d_total + sz > h2d_cap) { h2d_n--; h2d_total -= h2d_size[h2d_n]; }
+    if (h2d_n >= H2D_MAX) { h2d_n = H2D_MAX - 1; }
+    if (h2d_n > 0) {
+        memmove(h2d_name[1], h2d_name[0], (size_t)h2d_n * sizeof(h2d_name[0]));
+        memmove(h2d_val[1], h2d_val[0], (size_t)h2d_n * sizeof(h2d_val[0]));
+        memmove(h2d_size + 1, h2d_size, (size_t)h2d_n * sizeof(h2d_size[0]));
+    }
+    int nc = nl < 63 ? nl : 63; int vc = vl < 255 ? vl : 255;
+    memcpy(h2d_name[0], name, (size_t)nc); h2d_name[0][nc] = 0;
+    memcpy(h2d_val[0], val, (size_t)vc); h2d_val[0][vc] = 0;
+    h2d_size[0] = nc + vc + 32;
+    h2d_n++; h2d_total += h2d_size[0];
+}
+static int h2_lookup(int idx, char *name, int ncap, char *val, int vcap) {
+    if (idx <= 0) return -1;
+    if (idx <= 61) {
+        if (name && ncap > 0) { strncpy(name, h2_st_name[idx], (size_t)ncap - 1); name[ncap - 1] = 0; }
+        if (val && vcap > 0) { strncpy(val, h2_st_val[idx], (size_t)vcap - 1); val[vcap - 1] = 0; }
+        return 0;
+    }
+    int di = idx - 62;
+    if (di < 0 || di >= h2d_n) return -1;
+    if (name && ncap > 0) { strncpy(name, h2d_name[di], (size_t)ncap - 1); name[ncap - 1] = 0; }
+    if (val && vcap > 0) { strncpy(val, h2d_val[di], (size_t)vcap - 1); val[vcap - 1] = 0; }
+    return 0;
+}
+static int h2_name_is(const char *a, const char *b) {
+    while (*a && *b) {
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+        a++; b++;
+    }
+    return *a == 0 && *b == 0;
+}
+static void h2_header(const char *name, const char *val, int *status, char *loc, int loccap) {
+    if (!name || !name[0]) return;
+    if (strcmp(name, ":status") == 0) { if (val[0]) *status = atoi(val); }
+    else if (h2_name_is(name, "location") && loc && loc[0] == 0 && loccap > 1) {
+        strncpy(loc, val, (size_t)loccap - 1); loc[loccap - 1] = 0;
+    }
 }
 static void h2_hpack_headers(const uint8_t *b, int len, int *status, char *loc, int loccap) {
     int pos = 0;
     while (pos < len) {
         uint8_t c = b[pos];
+        char name[128]; char val[768];
+        name[0] = 0; val[0] = 0;
         if (c & 0x80) {
-            int idx = 0; hpack_int(b, len, &pos, 7, &idx);
-            if (idx >= 8 && idx <= 14) {
-                static const int st[7] = {200,204,206,304,400,404,500};
-                *status = st[idx - 8];
-            }
-            continue;
+            int idx = 0; if (hpack_int(b, len, &pos, 7, &idx) != 0) break;
+            if (h2_lookup(idx, name, (int)sizeof(name), val, (int)sizeof(val)) == 0)
+                h2_header(name, val, status, loc, loccap);
+        } else if (c & 0x40) {
+            int idx = 0; if (hpack_int(b, len, &pos, 6, &idx) != 0) break;
+            if (idx == 0) { if (hpack_str(b, len, &pos, name, (int)sizeof(name)) != 0) break; }
+            else if (h2_lookup(idx, name, (int)sizeof(name), NULL, 0) != 0) break;
+            if (hpack_str(b, len, &pos, val, (int)sizeof(val)) != 0) break;
+            h2d_add(name, val);
+            h2_header(name, val, status, loc, loccap);
+        } else if (c & 0x20) {
+            int sz = 0; if (hpack_int(b, len, &pos, 5, &sz) != 0) break;
+            h2d_cap = sz; if (h2d_cap < 0) h2d_cap = 0; h2d_evict_to(h2d_cap);
+        } else {
+            int idx = 0; if (hpack_int(b, len, &pos, 4, &idx) != 0) break;
+            if (idx == 0) { if (hpack_str(b, len, &pos, name, (int)sizeof(name)) != 0) break; }
+            else if (h2_lookup(idx, name, (int)sizeof(name), NULL, 0) != 0) break;
+            if (hpack_str(b, len, &pos, val, (int)sizeof(val)) != 0) break;
+            h2_header(name, val, status, loc, loccap);
         }
-        int idx = 0; int val_known = 0; int is_status = 0, is_loc = 0;
-        if ((c & 0x40) != 0) hpack_int(b, len, &pos, 6, &idx);
-        else if ((c & 0x20) != 0) { int sz = 0; hpack_int(b, len, &pos, 5, &sz); continue; }
-        else hpack_int(b, len, &pos, 4, &idx);
-        char name[64]; name[0] = 0;
-        if (idx == 0) {
-            int r = hpack_str(b, len, &pos, name, (int)sizeof(name));
-            if (r < 0) break;
-        } else if (idx == 8) is_status = 1;
-        else if (idx == 46) is_loc = 1;
-        char val[512]; int r = hpack_str(b, len, &pos, val, (int)sizeof(val));
-        if (r < 0) break;
-        if (r == 1) continue; /* Huffman 值暂不解码，不影响 :status 索引解码与正文 */
-        if (is_status && val[0]) *status = atoi(val);
-        else if (is_loc && loc && loc[0] == 0) { strncpy(loc, val, (size_t)(loccap - 1)); loc[loccap - 1] = 0; }
     }
 }
 static int http2_fetch(const char *host, int port, const char *path, int tmo_ms) {
     static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    h2d_reset();
     if (WJZKernel_tls_write(preface, 24) != 0) { snprintf(g_h2err,sizeof(g_h2err),"idle"); return -1; }
     if (h2_send_frame(4, 0, 0, NULL, 0) != 0) return -1; /* SETTINGS */
     uint8_t wu[4] = {0x00, 0x10, 0x00, 0x00};
     h2_send_frame(8, 0, 0, wu, 4);                     /* conn WINDOW_UPDATE +1MB */
-    uint8_t hb[1024]; int hn = 0;
+    uint8_t hb[1536]; int hn = 0;
     hb[hn++] = 0x82; /* :method GET */
     hb[hn++] = 0x87; /* :scheme https */
     if (path[0] == '/' && path[1] == 0) hb[hn++] = 0x84;
@@ -251,6 +549,14 @@ static int http2_fetch(const char *host, int port, const char *path, int tmo_ms)
     else snprintf(auth, sizeof(auth), "%s:%d", host, port);
     int al = (int)strlen(auth);
     hb[hn++] = 0x01; hb[hn++] = (uint8_t)al; memcpy(hb + hn, auth, (size_t)al); hn += al;
+    {
+        const char *un = "user-agent"; int ul = (int)strlen(H_UA);
+        hb[hn++] = 0x00; hb[hn++] = 10; memcpy(hb + hn, un, 10); hn += 10;
+        hb[hn++] = (uint8_t)ul; memcpy(hb + hn, H_UA, (size_t)ul); hn += ul;
+        const char *ln = "accept-language"; int ll = (int)strlen(H_LANG);
+        hb[hn++] = 0x00; hb[hn++] = 15; memcpy(hb + hn, ln, 15); hn += 15;
+        hb[hn++] = (uint8_t)ll; memcpy(hb + hn, H_LANG, (size_t)ll); hn += ll;
+    }
     if (h2_send_frame(1, 0x05, 1, hb, hn) != 0) { snprintf(g_h2err,sizeof(g_h2err),"idle"); return -1; } /* HEADERS END_STREAM|END_HEADERS */
 
     int rx = 0, status = 0, done = 0, body_len = 0;
@@ -327,6 +633,7 @@ static int http_once_t(const char *url, char *out, int out_max, int *out_len,
         return -1;
     }
 
+    http_dbgip("[http] resolve -> ", ip);
     if (WJZKernel_net_tcp_connect(ip, port, tmo_ms) != 0) {
         set_err(err, err_max, "连接服务器失败");
         return -1;
@@ -346,17 +653,24 @@ static int http_once_t(const char *url, char *out, int out_max, int *out_len,
     int total = 0;
     int h2_mode = (use_tls && WJZKernel_tls_alpn_h2());
     if (h2_mode) {
+        http_dbgstr("[http2] ALPN h2 协商成功，开始 HTTP/2 帧读取\n");
         g_h2err[0] = 0;
         total = http2_fetch(host, (int)port, path, tmo_ms);
         WJZKernel_tls_close();
         WJZKernel_net_tcp_close();
         if (total <= 0) {
+            g_last_h2 = 0;
+            http_dbgstr("[http2] 失败: ");
+            http_dbgstr(g_h2err[0] ? g_h2err : "无响应");
+            http_dbgstr("\n[http2] 新连接回退 HTTP/1.1\n");
             /* HTTP/2 协商/响应失败: 新连接关闭 ALPN 回退到 HTTP/1.1，不伪装 h2 成功 */
             WJZKernel_tls_set_offer_h2(0);
             int r1 = http_once_t(url, out, out_max, out_len, err, err_max, tmo_ms);
             WJZKernel_tls_set_offer_h2(1);
             return r1;
         }
+        http_dbgstr("[http2] HTTP/2 响应成功\n");
+        g_last_h2 = 1;
         g_raw[total] = 0;
         goto have_raw;
     }
@@ -367,15 +681,16 @@ static int http_once_t(const char *url, char *out, int out_max, int *out_len,
     else
         snprintf(hosthdr, sizeof(hosthdr), "%s:%u", host, (unsigned)port);
 
-    char req[768];
+    char req[1024];
     int rn = snprintf(req, sizeof(req),
         "GET %s HTTP/1.0\r\n"
         "Host: %s\r\n"
-        "User-Agent: WJZOS/0.1\r\n"
-        "Accept: text/html,text/plain,*/*\r\n"
+        "User-Agent: %s\r\n"
+        "Accept: text/html,application/xhtml+xml,text/plain,*/*\r\n"
+        "Accept-Language: %s\r\n"
         "Accept-Encoding: identity\r\n"
         "Connection: close\r\n\r\n",
-        path, hosthdr);
+        path, hosthdr, H_UA, H_LANG);
     if (rn <= 0 || rn >= (int)sizeof(req)) {
         WJZKernel_net_tcp_close();
         set_err(err, err_max, "请求太长");
@@ -506,12 +821,24 @@ int WJZKernel_http_get(const char *url, char *out, int out_max, int *out_len,
     if (!out || out_max <= 1) return -1;
     out[0] = 0;
     if (out_len) *out_len = 0;
-    g_last_status = 0; g_last_redirect = 0; g_last_err[0] = 0;
+    g_last_status = 0; g_last_redirect = 0; g_last_err[0] = 0; g_last_h2 = 0;
     if (!WJZKernel_net_ready()) {
         set_err(err, err_max, "网卡没有就绪");
         return -1;
     }
-    return http_once_t(url, out, out_max, out_len, err, err_max, 5000);
+    int rc = http_once_t(url, out, out_max, out_len, err, err_max, 5000);
+    if (rc != 0 && err && (strstr(err, "超时") || strstr(err, "服务器没有返回内容") || strstr(err, "连接服务器失败"))) {
+        out[0] = 0; if (out_len) *out_len = 0; err[0] = 0;
+        g_last_h2 = 0;
+        rc = http_once_t(url, out, out_max, out_len, err, err_max, 5000);
+    }
+    {
+        char lb[120];
+        snprintf(lb, sizeof(lb), "[http] done rc=%d status=%d bytes=%d h2=%d\n",
+                 rc, g_last_status, out_len ? *out_len : 0, g_last_h2);
+        http_dbgstr(lb);
+    }
+    return rc;
 }
 
 /* 短超时版本: 应用商店拉清单等"连不上就快速回退"的场景用。 */
@@ -520,12 +847,24 @@ int WJZKernel_http_get_timeout(const char *url, char *out, int out_max, int *out
     if (!out || out_max <= 1) return -1;
     out[0] = 0;
     if (out_len) *out_len = 0;
-    g_last_status = 0; g_last_redirect = 0; g_last_err[0] = 0;
+    g_last_status = 0; g_last_redirect = 0; g_last_err[0] = 0; g_last_h2 = 0;
     if (!WJZKernel_net_ready()) {
         set_err(err, err_max, "网卡没有就绪");
         return -1;
     }
-    return http_once_t(url, out, out_max, out_len, err, err_max, tmo_ms);
+    int rc = http_once_t(url, out, out_max, out_len, err, err_max, tmo_ms);
+    if (rc != 0 && err && (strstr(err, "超时") || strstr(err, "服务器没有返回内容") || strstr(err, "连接服务器失败"))) {
+        out[0] = 0; if (out_len) *out_len = 0; err[0] = 0;
+        g_last_h2 = 0;
+        rc = http_once_t(url, out, out_max, out_len, err, err_max, tmo_ms);
+    }
+    {
+        char lb[120];
+        snprintf(lb, sizeof(lb), "[http] done rc=%d status=%d bytes=%d h2=%d\n",
+                 rc, g_last_status, out_len ? *out_len : 0, g_last_h2);
+        http_dbgstr(lb);
+    }
+    return rc;
 }
 
 /* ── 流式下载 ───────────────────────────────────────────────────
